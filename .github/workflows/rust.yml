@@ -63,7 +63,7 @@ jobs:
         with:
           source: .
           files: tests/asterisk/docker-compose.yml
-          targets: asterisk,tests
+          targets: asterisk,sipp-answer,tests
           load: true
           # Bake resolves the context from the repository root, not from the file.
           set: |
@@ -74,7 +74,7 @@ jobs:
         run: docker compose run --rm tests
       - name: Show Asterisk logs
         if: failure()
-        run: docker compose logs --tail 300 asterisk
+        run: docker compose logs --tail 300
 
   semver:
     # Fails when a change breaks the public API without a major version bump.

@@ -1,6 +1,13 @@
 # Asterisk server and tests/integration.rs. See CONTRIBUTING.md.
 name: asterisk-manager-tests
 
+x-sipp: &sipp
+  image: asterisk-manager-tests/sipp
+  build:
+    context: ../..
+    dockerfile: tests/asterisk/Dockerfile
+    target: sipp
+
 services:
   asterisk:
     image: asterisk-manager-tests/asterisk:${ASTERISK_VERSION:-22}
@@ -19,6 +26,25 @@ services:
       timeout: 5s
       retries: 30
 
+  # SIP phones, one per endpoint in pjsip.conf. Those that call or register
+  # repeat it every two seconds, so tests only have to watch the events.
+  sipp-answer:
+    <<: *sipp
+    command: [-sn, uas]
+  sipp-busy:
+    <<: *sipp
+    command: [-sf, /scenarios/busy.xml]
+  sipp-register:
+    <<: *sipp
+    command: [-sf, /scenarios/register.xml, -s, sipp-register, -r, "1", -rp, "2000", "asterisk:5060"]
+    depends_on: &asterisk-ready
+      asterisk:
+        condition: service_healthy
+  sipp-call:
+    <<: *sipp
+    command: [-sf, /scenarios/call.xml, -s, sipp-call, -r, "1", -rp, "2000", "asterisk:5060"]
+    depends_on: *asterisk-ready
+
   tests:
     image: asterisk-manager-tests/tests
     # Only runs when asked for, so `up` starts just the server.
@@ -32,3 +58,11 @@ services:
     depends_on:
       asterisk:
         condition: service_healthy
+      sipp-answer:
+        condition: service_started
+      sipp-busy:
+        condition: service_started
+      sipp-register:
+        condition: service_started
+      sipp-call:
+        condition: service_started

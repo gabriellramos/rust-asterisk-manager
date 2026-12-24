@@ -12,7 +12,8 @@ cargo test --all-features
 
 ## Integration tests
 
-`tests/integration.rs` runs against a real Asterisk server. With Docker, this
+`tests/integration.rs` runs against a real Asterisk server, and SIP
+phones played by [SIPp](https://sipp.sourceforge.net). With Docker, this
 builds and runs everything:
 
 ```sh
@@ -31,6 +32,11 @@ docker compose -f tests/asterisk/docker-compose.yml down
 - `AMI_TEST_PORT` changes the port, if 5038 is already in use. Set it for both commands.
 - The server image has only the modules listed in `tests/asterisk/modules.conf`.
   Add a line there when a test needs another one.
+- To add a SIP scenario, put the XML in `tests/asterisk/sipp`, then add a service
+  in `docker-compose.yml` and an endpoint with the same name in `pjsip.conf`.
+  Include `[service]` in its tags and branches, as the others do: SIPp builds them
+  from the process ID, which is 1 in every container, and Asterisk confuses
+  phones that use the same ones.
 
 Add an integration test when a change depends on what Asterisk sends or accepts.
 Tests run in parallel on the same server, so identify calls by a unique ID.
