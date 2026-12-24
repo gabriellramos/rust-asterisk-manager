@@ -255,6 +255,42 @@ async fn answered_call_emits_typed_events_and_originate_response() {
 
 #[tokio::test]
 #[ignore = "requires a running Asterisk server"]
+async fn originate_sets_every_repeated_variable() {
+    let manager = connect().await;
+    let mut events = manager.all_events_stream().await;
+    let id = &unique_id();
+    let response = manager
+        .send_action_with_headers(
+            "Originate",
+            [
+                ("Channel", "Local/answer@ami-test/n"),
+                ("Application", "Wait"),
+                ("Data", "1"),
+                ("Async", "true"),
+                ("ChannelId", id),
+                ("Variable", "FIRST=456"),
+                ("Variable", "SECOND=a=b: c"),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.response, "Success");
+
+    // Asterisk does not set them in the order they were sent.
+    let mut missing = HashMap::from([("FIRST", "456"), ("SECOND", "a=b: c")]);
+    wait_for(&mut events, |event| {
+        if let Some(fields) = unknown(event, "VarSet").filter(|f| f["Uniqueid"] == *id) {
+            if missing.get(&*fields["Variable"]) == Some(&&*fields["Value"]) {
+                missing.remove(&*fields["Variable"]);
+            }
+        }
+        missing.is_empty().then_some(())
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
 async fn rejected_call_emits_failed_originate_response() {
     let manager = connect().await;
     let mut events = manager.all_events_stream().await;

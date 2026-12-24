@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+-   `Manager::send_action_with_headers`, for actions that take the same header more than once, such as several `Variable` headers in `Originate`. Headers keep their order. ([#11](https://github.com/gabriellramos/rust-asterisk-manager/issues/11))
+
 ### Fixed
 
 -   **Events with a repeated header were lost** (regression in 2.1.3): `Newchannel`, `Hangup` and `PeerStatus` were dropped without a log, and other events arrived without the repeated field. This happened, for example, with two or more variables in `channelvars` (`manager.conf`). The field holds the last value again, as before 2.1.3. ([#16](https://github.com/gabriellramos/rust-asterisk-manager/issues/16))

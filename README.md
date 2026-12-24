@@ -115,6 +115,25 @@ Use the `manager.send_action()` method. It intelligently handles different types
 -   For simple actions like `Ping`, it returns the direct response immediately.
 -   For actions that return a list (e.g., `PJSIPShowEndpoints`), it automatically collects all related events, bundles them into a `CollectedEvents` field in the final `AmiResponse`, and returns after the list is complete.
 
+When an action takes the same header more than once, use `send_action_with_headers`, which also keeps their order:
+
+```rust,no_run
+let response = manager
+    .send_action_with_headers(
+        "Originate",
+        [
+            ("Channel", "PJSIP/100"),
+            ("Context", "default"),
+            ("Exten", "200"),
+            ("Priority", "1"),
+            ("Async", "true"),
+            ("Variable", "CUSTOMER=42"),
+            ("Variable", "CAMPAIGN=summer"),
+        ],
+    )
+    .await?;
+```
+
 ### Consuming Events
 
 The library uses a broadcast channel to fan-out events. To consume them, obtain a stream with `manager.all_events_stream().await`. This allows multiple parts of your application to independently listen to the same AMI events.

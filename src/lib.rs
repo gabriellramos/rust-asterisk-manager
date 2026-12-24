@@ -487,10 +487,73 @@ impl Manager {
 
     pub async fn send_action(&self, mut action: AmiAction) -> Result<AmiResponse, AmiError> {
         let action_id = get_or_set_action_id(&mut action);
+        self.send_message(serialize_ami_action(&action)?, action_id)
+            .await
+    }
 
+    /// Sends any action, with headers that can repeat and keep their order.
+    ///
+    /// Use it when an action accepts the same header more than once, such as
+    /// `Variable` in `Originate`, which [`AmiAction::Custom`] cannot express.
+    /// Responses and event lists work as in [`send_action`](Self::send_action).
+    /// An `ActionID` is added unless `headers` has one.
+    ///
+    /// ```rust,no_run
+    /// # async fn example(manager: asterisk_manager::Manager) -> Result<(), asterisk_manager::AmiError> {
+    /// let response = manager
+    ///     .send_action_with_headers(
+    ///         "Originate",
+    ///         [
+    ///             ("Channel", "PJSIP/100"),
+    ///             ("Context", "default"),
+    ///             ("Exten", "200"),
+    ///             ("Priority", "1"),
+    ///             ("Async", "true"),
+    ///             ("Variable", "CUSTOMER=42"),
+    ///             ("Variable", "CAMPAIGN=summer"),
+    ///         ],
+    ///     )
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn send_action_with_headers<K, V>(
+        &self,
+        action: &str,
+        headers: impl IntoIterator<Item = (K, V)>,
+    ) -> Result<AmiResponse, AmiError>
+    where
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
+        let mut message = format!("Action: {action}\r\n");
+        let mut action_id = None;
+        for (name, value) in headers {
+            let (name, value) = (name.as_ref(), value.as_ref());
+            if name.eq_ignore_ascii_case("ActionID") {
+                action_id = Some(value.to_string());
+            }
+            message.push_str(&format!("{name}: {value}\r\n"));
+        }
+        let action_id = action_id.unwrap_or_else(|| {
+            let new_id = Uuid::new_v4().to_string();
+            message.push_str(&format!("ActionID: {new_id}\r\n"));
+            new_id
+        });
+        message.push_str("\r\n");
+        self.send_message(message, action_id).await
+    }
+
+    /// Sends a serialized action and waits for its response, and for its events
+    /// when the response starts a list.
+    async fn send_message(
+        &self,
+        message: String,
+        action_id: String,
+    ) -> Result<AmiResponse, AmiError> {
         let mut stream = self.all_events_stream().await;
 
-        let initial_response = self.send_initial_request(action.clone()).await?;
+        let initial_response = self.send_initial_request(message, &action_id).await?;
 
         if initial_response
             .fields
@@ -543,20 +606,22 @@ impl Manager {
         }
     }
 
-    async fn send_initial_request(&self, mut action: AmiAction) -> Result<AmiResponse, AmiError> {
-        let action_id = get_or_set_action_id(&mut action);
+    async fn send_initial_request(
+        &self,
+        message: String,
+        action_id: &str,
+    ) -> Result<AmiResponse, AmiError> {
         let (tx, rx) = oneshot::channel();
-        let action_str = serialize_ami_action(&action)?;
 
         {
             let mut inner = self.inner.lock().await;
             if inner.write_tx.is_none() {
                 return Err(AmiError::NotConnected);
             }
-            inner.pending_responses.insert(action_id.clone(), tx);
+            inner.pending_responses.insert(action_id.to_string(), tx);
             let writer = inner.write_tx.as_ref().unwrap();
-            if writer.send(action_str).await.is_err() {
-                inner.pending_responses.remove(&action_id);
+            if writer.send(message).await.is_err() {
+                inner.pending_responses.remove(action_id);
                 return Err(AmiError::ConnectionClosed);
             }
         }
@@ -2094,5 +2159,68 @@ mod tests {
         let description = describe_dropped(&messages[1], "no ActionID or Event header");
         assert!(description.contains("Phone"));
         assert!(!description.contains("secret"));
+    }
+
+    /// Runs `send_action_with_headers` and returns the message it writes and the
+    /// response it returns for the given ActionID.
+    async fn send_headers(headers: Vec<(&'static str, &'static str)>) -> (String, AmiResponse) {
+        let manager = Manager::new();
+        let (write_tx, mut write_rx) = mpsc::channel(1);
+        manager.inner.lock().await.write_tx = Some(write_tx);
+        let dispatch_tx = spawn_test_dispatcher(manager.inner.clone());
+
+        let request = tokio::spawn(async move {
+            manager
+                .send_action_with_headers("Originate", headers)
+                .await
+                .unwrap()
+        });
+        let message = write_rx.recv().await.unwrap();
+        let action_id = message
+            .lines()
+            .find_map(|line| {
+                line.split_once(": ")
+                    .filter(|h| h.0.eq_ignore_ascii_case("ActionID"))
+            })
+            .expect("missing ActionID")
+            .1;
+        dispatch_tx
+            .send(format!(
+                "Response: Success\r\nActionID: {action_id}\r\n\r\n"
+            ))
+            .await
+            .unwrap();
+        let response = timeout(Duration::from_secs(2), request).await;
+        (message, response.expect("no response").unwrap())
+    }
+
+    #[tokio::test]
+    async fn test_send_action_with_headers_keeps_repeated_headers_in_order() {
+        let (message, response) = send_headers(vec![
+            ("Channel", "PJSIP/100"),
+            ("Variable", "B=1"),
+            ("Variable", "A=2"),
+            ("Variable", "B=3"),
+        ])
+        .await;
+        let action_id = response.action_id.unwrap();
+        assert_eq!(
+            message,
+            format!(
+                "Action: Originate\r\nChannel: PJSIP/100\r\nVariable: B=1\r\nVariable: A=2\r\n\
+                 Variable: B=3\r\nActionID: {action_id}\r\n\r\n"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_send_action_with_headers_uses_the_given_action_id() {
+        let (message, response) =
+            send_headers(vec![("actionid", "mine"), ("Channel", "PJSIP/100")]).await;
+        assert_eq!(response.action_id.as_deref(), Some("mine"));
+        assert_eq!(
+            message,
+            "Action: Originate\r\nactionid: mine\r\nChannel: PJSIP/100\r\n\r\n"
+        );
     }
 }
