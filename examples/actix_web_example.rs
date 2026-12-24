@@ -56,9 +56,7 @@ async fn ensure_manager_connected(app_state: &AppState) -> Result<(), Box<AmiErr
         }
 
         attempts += 1;
-        info!(
-            "[RECONNECT] Trying to reconnect to AMI... attempt {attempts}"
-        );
+        info!("[RECONNECT] Trying to reconnect to AMI... attempt {attempts}");
 
         match manager_guard
             .connect_and_login(app_state.manager_options.clone())
@@ -191,9 +189,8 @@ async fn get_calls(data: web::Data<AppState>) -> impl Responder {
                     if event_type == Some("CoreShowChannel") {
                         if let Ok(value) = serde_json::to_value(fields) {
                             if let Some(uid) = value.get("Uniqueid") {
-                                let is_duplicate = calls.iter().any(|c: &Value| {
-                                    c.get("Uniqueid") == Some(uid)
-                                });
+                                let is_duplicate =
+                                    calls.iter().any(|c: &Value| c.get("Uniqueid") == Some(uid));
 
                                 if !is_duplicate {
                                     calls.push(value);
@@ -281,9 +278,7 @@ async fn main() -> std::io::Result<()> {
             info!("[EVENT_TASK] Starting event collection cycle...");
 
             if let Err(e) = ensure_manager_connected(&app_state_for_task).await {
-                error!(
-                    "[EVENT_TASK] Failed to ensure manager connection: {e}. Retrying in 5s..."
-                );
+                error!("[EVENT_TASK] Failed to ensure manager connection: {e}. Retrying in 5s...");
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 continue;
             }

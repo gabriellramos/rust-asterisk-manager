@@ -233,7 +233,7 @@ For complete examples of both approaches, see:
 
 ## 🤝 Contributing
 
-Contributions are very welcome\! If you find a bug, have a suggestion for improvement, or want to add support for more actions and events, feel free to open an [Issue](https://github.com/gabriellramos/rust-asterisk-manager/issues) or a [Pull Request](https://github.com/gabriellramos/rust-asterisk-manager/pulls).
+Contributions are very welcome\! If you find a bug, have a suggestion for improvement, or want to add support for more actions and events, feel free to open an [Issue](https://github.com/gabriellramos/rust-asterisk-manager/issues) or a [Pull Request](https://github.com/gabriellramos/rust-asterisk-manager/pulls). See [CONTRIBUTING.md](CONTRIBUTING.md) for the checks and how to run the tests against a real Asterisk server.
 
 ## 📜 License
 

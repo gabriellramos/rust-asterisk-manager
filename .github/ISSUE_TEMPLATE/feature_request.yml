@@ -1,0 +1,19 @@
+name: Feature request
+description: Suggest an action, event or improvement
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: For an AMI action or event, link its page on https://docs.asterisk.org.
+  - type: textarea
+    id: workaround
+    attributes:
+      label: Current workaround

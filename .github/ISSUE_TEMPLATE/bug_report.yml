@@ -1,0 +1,42 @@
+name: Bug report
+description: Something does not work as documented
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Security problem?** Do not open an issue. See [SECURITY.md](https://github.com/gabriellramos/rust-asterisk-manager/blob/master/SECURITY.md).
+  - type: textarea
+    id: behavior
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How to reproduce
+      description: A minimal code sample, plus the AMI messages involved if you have them. Remove passwords, phone numbers and host names.
+      render: rust
+    validations:
+      required: true
+  - type: input
+    id: crate-version
+    attributes:
+      label: asterisk-manager version
+      placeholder: 2.1.3
+    validations:
+      required: true
+  - type: input
+    id: asterisk-version
+    attributes:
+      label: Asterisk version
+      description: Output of `asterisk -V`
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Output with `RUST_LOG=asterisk_manager=trace`, without sensitive data.
+      render: text
