@@ -292,7 +292,20 @@ impl<'de> Deserialize<'de> for AmiEvent {
     where
         D: Deserializer<'de>,
     {
-        let value = serde_json::Value::deserialize(deserializer)?;
+        let mut value = serde_json::Value::deserialize(deserializer)?;
+
+        // The parser collects repeated headers in an array, but event fields hold
+        // a single string: keep the last value.
+        for field in value
+            .as_object_mut()
+            .into_iter()
+            .flat_map(|m| m.values_mut())
+        {
+            if let Value::Array(values) = field {
+                *field = values.pop().unwrap_or_default();
+            }
+        }
+
         let map_obj = value
             .as_object()
             .ok_or_else(|| serde::de::Error::custom("AmiEvent: Expected a JSON object/map"))?;
@@ -489,11 +502,19 @@ impl Manager {
 
             let collection_result = tokio::time::timeout(Duration::from_secs(10), async {
                 use tokio_stream::StreamExt;
-                while let Some(Ok(event)) = stream.next().await {
+                loop {
+                    let event = match stream.next().await {
+                        Some(Ok(event)) => event,
+                        // Some of the lost events may belong to this list.
+                        Some(Err(BroadcastStreamRecvError::Lagged(count))) => {
+                            return Err(broadcast::error::RecvError::Lagged(count).into());
+                        }
+                        None => return Err(AmiError::ConnectionClosed),
+                    };
                     if let AmiEvent::UnknownEvent { event_type, fields } = &event {
                         if fields.get("ActionID").map(|id| id.as_str()) == Some(&action_id) {
                             if event_type.ends_with("Complete") {
-                                break;
+                                return Ok(());
                             }
                             collected_events.push(event.clone());
                         }
@@ -502,9 +523,7 @@ impl Manager {
             })
             .await;
 
-            if collection_result.is_err() {
-                return Err(AmiError::Timeout);
-            }
+            collection_result.map_err(|_| AmiError::Timeout)??;
 
             let mut final_fields = initial_response.fields;
             final_fields.insert(
@@ -807,28 +826,61 @@ fn spawn_dispatcher_task(
 
                     if let Some(action_id) = value_msg.get("ActionID").and_then(|v| v.as_str()) {
                         if let Some(responder) = inner.pending_responses.remove(action_id) {
-                            if let Ok(resp) = serde_json::from_value::<AmiResponse>(value_msg) {
-                                let _ = responder.send(Ok(resp));
+                            match AmiResponse::deserialize(&value_msg) {
+                                Ok(resp) => {
+                                    let _ = responder.send(Ok(resp));
+                                }
+                                Err(e) => {
+                                    log::warn!("{}", describe_dropped(&value_msg, &e.to_string()))
+                                }
                             }
                         } else if value_msg.get("Event").is_some() {
                             log::trace!(
                                 "Received delayed event with ActionID {action_id}, broadcasting to event stream"
                             );
-                            if let Ok(event) = serde_json::from_value::<AmiEvent>(value_msg) {
-                                let _ = inner.event_broadcaster.send(event);
-                            }
+                            broadcast_event(&inner.event_broadcaster, &value_msg);
                         } else {
                             log::warn!("Received unmatched message with ActionID {action_id}");
                         }
                     } else if value_msg.get("Event").is_some() {
-                        if let Ok(event) = serde_json::from_value::<AmiEvent>(value_msg) {
-                            let _ = inner.event_broadcaster.send(event);
-                        }
+                        broadcast_event(&inner.event_broadcaster, &value_msg);
+                    } else {
+                        log::warn!(
+                            "{}",
+                            describe_dropped(&value_msg, "no ActionID or Event header")
+                        );
                     }
                 }
             }
         }
     });
+}
+
+fn broadcast_event(event_broadcaster: &broadcast::Sender<AmiEvent>, message: &Value) {
+    match AmiEvent::deserialize(message) {
+        Ok(event) => {
+            let _ = event_broadcaster.send(event);
+        }
+        Err(e) => log::warn!("{}", describe_dropped(message, &e.to_string())),
+    }
+}
+
+/// Describes a message that could not be delivered. Lists the header names but
+/// not their values, which can hold phone numbers or secrets.
+fn describe_dropped(message: &Value, reason: &str) -> String {
+    let event = message
+        .get("Event")
+        .and_then(Value::as_str)
+        .unwrap_or("none");
+    let headers: Vec<&str> = message
+        .as_object()
+        .into_iter()
+        .flat_map(|fields| fields.keys().map(String::as_str))
+        .collect();
+    format!(
+        "Dropped AMI message: {reason} (event: {event}, headers: {})",
+        headers.join(", ")
+    )
 }
 
 fn parse_ami_protocol_message(raw_data: &str) -> Result<Vec<serde_json::Value>, AmiError> {
@@ -1921,5 +1973,126 @@ mod tests {
             Ok(Err(_)) => {}
             Err(_) => panic!("expected EOF connection lost after shutdown"),
         }
+    }
+
+    /// Sends `raw` through the dispatcher and returns the event it broadcasts.
+    async fn dispatch_event(raw: &str) -> AmiEvent {
+        let manager = Manager::new();
+        let mut stream = manager.all_events_stream().await;
+        let dispatch_tx = spawn_test_dispatcher(manager.inner.clone());
+        dispatch_tx.send(raw.to_string()).await.unwrap();
+        timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("event was dropped")
+            .unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_typed_events_with_repeated_header_are_delivered() {
+        let repeated = "ChanVariable: FOO=1\r\nChanVariable: BAR=2\r\n\r\n";
+
+        let event = dispatch_event(&format!(
+            "Event: Newchannel\r\nChannel: SIP/100\r\nUniqueid: 1\r\n{repeated}"
+        ))
+        .await;
+        assert!(matches!(event, AmiEvent::Newchannel(data)
+            if data.uniqueid == "1" && data.other["ChanVariable"] == "BAR=2"));
+
+        let event = dispatch_event(&format!(
+            "Event: Hangup\r\nChannel: SIP/100\r\nUniqueid: 1\r\nCause: 16\r\n{repeated}"
+        ))
+        .await;
+        assert!(matches!(event, AmiEvent::Hangup(data)
+            if data.cause.as_deref() == Some("16") && data.other["ChanVariable"] == "BAR=2"));
+
+        let event = dispatch_event(&format!(
+            "Event: PeerStatus\r\nPeer: SIP/100\r\nPeerStatus: Registered\r\n{repeated}"
+        ))
+        .await;
+        assert!(matches!(event, AmiEvent::PeerStatus(data)
+            if data.peer == "SIP/100" && data.other["ChanVariable"] == "BAR=2"));
+    }
+
+    #[tokio::test]
+    async fn test_unknown_event_keeps_last_value_of_repeated_header() {
+        let event =
+            dispatch_event("Event: Newstate\r\nChanVariable: FOO=1\r\nChanVariable: BAR=2\r\n\r\n")
+                .await;
+        assert!(matches!(event, AmiEvent::UnknownEvent { fields, .. }
+            if fields["ChanVariable"] == "BAR=2"));
+    }
+
+    #[tokio::test]
+    async fn test_event_list_with_lost_events_is_an_error() {
+        let manager = Manager::new_with_buffer(2);
+        let (write_tx, mut write_rx) = mpsc::channel(1);
+        manager.inner.lock().await.write_tx = Some(write_tx);
+
+        let request = tokio::spawn({
+            let manager = manager.clone();
+            async move {
+                manager
+                    .send_action(AmiAction::Custom {
+                        action: "CoreShowChannels".to_string(),
+                        params: HashMap::new(),
+                        action_id: Some("list".to_string()),
+                    })
+                    .await
+            }
+        });
+        write_rx.recv().await.unwrap();
+
+        // More events than the buffer holds, all before the caller can read them.
+        {
+            let mut inner = manager.inner.lock().await;
+            let fields = |event: &str| {
+                HashMap::from([
+                    ("Event".to_string(), event.to_string()),
+                    ("ActionID".to_string(), "list".to_string()),
+                ])
+            };
+            for event in ["CoreShowChannel"; 5]
+                .into_iter()
+                .chain(["CoreShowChannelsComplete"])
+            {
+                let _ = inner.event_broadcaster.send(AmiEvent::UnknownEvent {
+                    event_type: event.to_string(),
+                    fields: fields(event),
+                });
+            }
+            let response = serde_json::from_value(serde_json::json!({
+                "Response": "Success",
+                "ActionID": "list",
+                "EventList": "start",
+            }))
+            .unwrap();
+            let responder = inner.pending_responses.remove("list").unwrap();
+            responder.send(Ok(response)).unwrap();
+        }
+
+        let result = request.await.unwrap();
+        assert!(
+            matches!(result, Err(AmiError::EventStreamLagged(_))),
+            "unexpected result: {result:?}"
+        );
+    }
+
+    #[test]
+    fn test_dropped_message_description_has_no_values() {
+        let messages = parse_ami_protocol_message(
+            "Event: Newchannel\r\nChannel: SIP/secret\r\n\r\nPhone: secret\r\n\r\n",
+        )
+        .unwrap();
+
+        let error = serde_json::from_value::<AmiEvent>(messages[0].clone()).unwrap_err();
+        let description = describe_dropped(&messages[0], &error.to_string());
+        assert!(description.contains("Newchannel"));
+        assert!(description.contains("missing field `Uniqueid`"));
+        assert!(!description.contains("secret"));
+
+        let description = describe_dropped(&messages[1], "no ActionID or Event header");
+        assert!(description.contains("Phone"));
+        assert!(!description.contains("secret"));
     }
 }
