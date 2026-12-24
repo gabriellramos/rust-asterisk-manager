@@ -1,0 +1,5 @@
+# Only these files reach the build, so nothing else invalidates its cache.
+*
+!Cargo.toml
+!src
+!tests

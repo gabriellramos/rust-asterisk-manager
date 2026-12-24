@@ -1,12 +1,11 @@
 //! Integration tests against a real Asterisk server.
 //!
 //! They are ignored by default because they need the server described in
-//! `tests/asterisk/docker-compose.yml`. To run them:
+//! `tests/asterisk/docker-compose.yml`. To run them
+//! (`CONTRIBUTING.md` has more options):
 //!
 //! ```sh
-//! docker compose -f tests/asterisk/docker-compose.yml up -d --wait
-//! cargo test --test integration -- --ignored
-//! docker compose -f tests/asterisk/docker-compose.yml down
+//! docker compose -f tests/asterisk/docker-compose.yml run --rm --build tests
 //! ```
 
 use asterisk_manager::{AmiAction, AmiError, AmiEvent, AmiResponse, Manager, ManagerOptions};

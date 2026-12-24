@@ -12,16 +12,25 @@ cargo test --all-features
 
 ## Integration tests
 
-`tests/integration.rs` runs against a real Asterisk server, which needs Docker:
+`tests/integration.rs` runs against a real Asterisk server. With Docker, this
+builds and runs everything:
 
 ```sh
-docker compose -f tests/asterisk/docker-compose.yml up -d --wait
+docker compose -f tests/asterisk/docker-compose.yml run --rm --build tests
+```
+
+While changing the code, it is faster to keep the server up and use Cargo:
+
+```sh
+docker compose -f tests/asterisk/docker-compose.yml up -d --build --wait
 cargo test --test integration -- --ignored
 docker compose -f tests/asterisk/docker-compose.yml down
 ```
 
 - `ASTERISK_VERSION` selects the Asterisk version (default `22`). CI covers 20, 22 and 24.
 - `AMI_TEST_PORT` changes the port, if 5038 is already in use. Set it for both commands.
+- The server image has only the modules listed in `tests/asterisk/modules.conf`.
+  Add a line there when a test needs another one.
 
 Add an integration test when a change depends on what Asterisk sends or accepts.
 Tests run in parallel on the same server, so identify calls by a unique ID.
