@@ -614,6 +614,8 @@ async fn manager_reports_the_loss_and_reconnects_by_itself() {
             !manager.is_authenticated().await
         })
         .await;
+        // The watchdog fails a few times before the server is back.
+        sleep(Duration::from_secs(3)).await;
         proxy.set(Network::Up);
         eventually("reconnect", async || manager.is_authenticated().await).await;
 
