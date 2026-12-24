@@ -18,7 +18,10 @@ fn main() {
     fields.insert("Event".to_string(), "ContactStatus".to_string());
     fields.insert("AOR".to_string(), "1000021005".to_string());
     fields.insert("ContactStatus".to_string(), "Removed".to_string());
-    fields.insert("URI".to_string(), "sip:1000021005@10.0.0.1:5060".to_string());
+    fields.insert(
+        "URI".to_string(),
+        "sip:1000021005@10.0.0.1:5060".to_string(),
+    );
 
     let original = AmiEvent::UnknownEvent {
         event_type: "ContactStatus".to_string(),
@@ -44,10 +47,13 @@ fn main() {
             println!("✅ SUCCESS: Event round-trip completed successfully!");
             println!("   - Event type: {} (preserved)", event_type);
             println!("   - AOR: {:?} (preserved)", fields.get("AOR"));
-            println!("   - ContactStatus: {:?} (preserved)", fields.get("ContactStatus"));
+            println!(
+                "   - ContactStatus: {:?} (preserved)",
+                fields.get("ContactStatus")
+            );
             println!("   - URI: {:?} (preserved)", fields.get("URI"));
             println!("\n✅ All fields preserved correctly!");
-            
+
             // Verify assertions
             assert_eq!(event_type, "ContactStatus");
             assert_eq!(fields.get("AOR"), Some(&"1000021005".to_string()));

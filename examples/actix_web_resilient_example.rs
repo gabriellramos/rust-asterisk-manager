@@ -439,9 +439,7 @@ async fn main() -> std::io::Result<()> {
                 }
                 Err(e) => {
                     // The resilient stream handles reconnection, so errors here are just logged
-                    error!(
-                        "[EVENT_TASK] Error in event stream (will auto-recover): {e:?}"
-                    );
+                    error!("[EVENT_TASK] Error in event stream (will auto-recover): {e:?}");
                 }
             }
         }

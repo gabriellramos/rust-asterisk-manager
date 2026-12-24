@@ -78,8 +78,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or(5039),
             host: std::env::var("AMI_HOST_2").unwrap_or_else(|_| "127.0.0.1".to_string()),
             username: std::env::var("AMI_USERNAME_2").unwrap_or_else(|_| "admin2".to_string()),
-            password: std::env::var("AMI_PASSWORD_2")
-                .unwrap_or_else(|_| "password2".to_string()),
+            password: std::env::var("AMI_PASSWORD_2").unwrap_or_else(|_| "password2".to_string()),
             events: true,
         },
         buffer_size: 2048,
@@ -147,8 +146,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             info!(
                 "Status check - Manager1: {}, Manager2: {}",
-                if auth1 { "✓ authenticated" } else { "✗ not authenticated" },
-                if auth2 { "✓ authenticated" } else { "✗ not authenticated" }
+                if auth1 {
+                    "✓ authenticated"
+                } else {
+                    "✗ not authenticated"
+                },
+                if auth2 {
+                    "✓ authenticated"
+                } else {
+                    "✗ not authenticated"
+                }
             );
         }
     });

@@ -147,9 +147,15 @@ impl<'de> Deserialize<'de> for AmiResponse {
             .unwrap_or_default()
             .to_string();
 
-        let action_id = map.get("ActionID").and_then(|v| v.as_str()).map(String::from);
+        let action_id = map
+            .get("ActionID")
+            .and_then(|v| v.as_str())
+            .map(String::from);
 
-        let message = map.get("Message").and_then(|v| v.as_str()).map(String::from);
+        let message = map
+            .get("Message")
+            .and_then(|v| v.as_str())
+            .map(String::from);
 
         let command_output = map.get("Output").and_then(|v| match v {
             Value::Array(arr) => Some(
@@ -1338,10 +1344,7 @@ mod tests {
                     fields.get("ActionID").map(|s| s.as_str()),
                     Some(orphaned_action_id)
                 );
-                assert_eq!(
-                    fields.get("Response").map(|s| s.as_str()),
-                    Some("Success")
-                );
+                assert_eq!(fields.get("Response").map(|s| s.as_str()), Some("Success"));
             }
             _ => panic!(
                 "Expected UnknownEvent(OriginateResponse), got {:?}",
@@ -1359,8 +1362,7 @@ mod tests {
 
         // Simulate a message with ActionID but NO Event field and no pending responder.
         // This should NOT be broadcast — only logged as a warning.
-        let raw =
-            "Response: Success\r\nActionID: orphaned-no-event\r\nMessage: Done\r\n\r\n";
+        let raw = "Response: Success\r\nActionID: orphaned-no-event\r\nMessage: Done\r\n\r\n";
         let parsed = parse_ami_protocol_message(raw).unwrap();
         assert_eq!(parsed.len(), 1);
         assert!(parsed[0].get("Event").is_none());
@@ -1372,21 +1374,20 @@ mod tests {
         // Consume any existing events
         while let Ok(Some(_)) =
             tokio::time::timeout(Duration::from_millis(50), stream2.next()).await
-        {
-        }
+        {}
 
         // The dispatcher would drop this message (no pending responder, no Event field).
         // Verify no event was received.
-        let result =
-            tokio::time::timeout(Duration::from_millis(100), stream.next()).await;
-        assert!(result.is_err(), "should timeout — no event should be broadcast");
+        let result = tokio::time::timeout(Duration::from_millis(100), stream.next()).await;
+        assert!(
+            result.is_err(),
+            "should timeout — no event should be broadcast"
+        );
     }
 
     // --- Dispatcher-level tests: exercise spawn_dispatcher_task through its channel ---
 
-    fn spawn_test_dispatcher(
-        inner: Arc<Mutex<InnerManager>>,
-    ) -> mpsc::Sender<String> {
+    fn spawn_test_dispatcher(inner: Arc<Mutex<InnerManager>>) -> mpsc::Sender<String> {
         let (dispatch_tx, dispatch_rx) = mpsc::channel::<String>(64);
         spawn_dispatcher_task(inner, dispatch_rx);
         dispatch_tx
@@ -1431,10 +1432,7 @@ mod tests {
         match received {
             AmiEvent::UnknownEvent { event_type, fields } => {
                 assert_eq!(event_type, "OriginateResponse");
-                assert_eq!(
-                    fields.get("Response").map(|s| s.as_str()),
-                    Some("Failure")
-                );
+                assert_eq!(fields.get("Response").map(|s| s.as_str()), Some("Failure"));
                 assert_eq!(
                     fields.get("ActionID").map(|s| s.as_str()),
                     Some("req_12594026-441c-4293-918c-655353029eeb_2a11d1e1-1ce9-42fb-8fce-12e859791fe7")
@@ -1443,10 +1441,7 @@ mod tests {
                     fields.get("Channel").map(|s| s.as_str()),
                     Some("PJSIP/1000001001@sbc-trunk")
                 );
-                assert_eq!(
-                    fields.get("Reason").map(|s| s.as_str()),
-                    Some("0")
-                );
+                assert_eq!(fields.get("Reason").map(|s| s.as_str()), Some("0"));
                 assert_eq!(
                     fields.get("Uniqueid").map(|s| s.as_str()),
                     Some("call-12594026-441c-4293-918c-655353029eeb-2a11d1e1-1ce9-42fb-8fce-12e859791fe7")
@@ -1516,9 +1511,7 @@ mod tests {
         let dispatch_tx = spawn_test_dispatcher(manager.inner.clone());
 
         // Send a Response message with matching ActionID
-        let raw = format!(
-            "Response: Success\r\nActionID: {action_id}\r\nMessage: Pong\r\n\r\n"
-        );
+        let raw = format!("Response: Success\r\nActionID: {action_id}\r\nMessage: Pong\r\n\r\n");
         dispatch_tx.send(raw).await.unwrap();
 
         // The pending responder should receive the response
@@ -1532,8 +1525,7 @@ mod tests {
         assert_eq!(resp.action_id.as_deref(), Some(action_id));
 
         // The event stream should NOT receive this response
-        let result =
-            tokio::time::timeout(Duration::from_millis(100), stream.next()).await;
+        let result = tokio::time::timeout(Duration::from_millis(100), stream.next()).await;
         assert!(
             result.is_err(),
             "Response consumed by pending should not be broadcast to event stream"
@@ -1648,10 +1640,7 @@ mod tests {
                 assert_eq!(event_type, "OriginateResponse");
                 assert_eq!(fields.get("Response").map(|s| s.as_str()), Some("Failure"));
                 assert_eq!(fields.get("Reason").map(|s| s.as_str()), Some("5"));
-                assert_eq!(
-                    fields.get("ActionID").map(|s| s.as_str()),
-                    Some(action_id)
-                );
+                assert_eq!(fields.get("ActionID").map(|s| s.as_str()), Some(action_id));
             }
             other => panic!("Expected delayed OriginateResponse, got {:?}", other),
         }
@@ -1705,10 +1694,7 @@ mod tests {
         // Crucial: OriginateResponse has BOTH Event and Response
         assert_eq!(parsed[0]["Event"], "OriginateResponse");
         assert_eq!(parsed[0]["Response"], "Failure");
-        assert_eq!(
-            parsed[0]["ActionID"],
-            "req_test-123"
-        );
+        assert_eq!(parsed[0]["ActionID"], "req_test-123");
         assert!(parsed[0].get("Channel").is_some());
         assert!(parsed[0].get("Reason").is_some());
     }
@@ -1776,14 +1762,20 @@ mod tests {
 
         // Serialize to JSON
         let json = serde_json::to_string(&original).unwrap();
-        
+
         // Deserialize back
         let deserialized: AmiEvent = serde_json::from_str(&json).unwrap();
-        
+
         // Verify it's still UnknownEvent with correct event_type
         match deserialized {
-            AmiEvent::UnknownEvent { event_type, fields: deserialized_fields } => {
-                assert_eq!(event_type, "ContactStatus", "Event type should be preserved");
+            AmiEvent::UnknownEvent {
+                event_type,
+                fields: deserialized_fields,
+            } => {
+                assert_eq!(
+                    event_type, "ContactStatus",
+                    "Event type should be preserved"
+                );
                 assert_eq!(
                     deserialized_fields.get("AOR").map(|s| s.as_str()),
                     Some("1000021005"),
@@ -1795,7 +1787,10 @@ mod tests {
                     "Fields should be preserved"
                 );
             }
-            _ => panic!("Expected AmiEvent::UnknownEvent after deserialization, got {:?}", deserialized),
+            _ => panic!(
+                "Expected AmiEvent::UnknownEvent after deserialization, got {:?}",
+                deserialized
+            ),
         }
     }
 
@@ -1803,14 +1798,17 @@ mod tests {
     fn test_unknown_event_kafka_scenario() {
         // Simulate the exact scenario from the bug report:
         // Library creates UnknownEvent -> Serialize to Kafka -> Deserialize from Kafka
-        
+
         // 1. Library creates UnknownEvent when receiving an event from Asterisk
         let mut fields = HashMap::new();
         fields.insert("Event".to_string(), "ContactStatus".to_string());
         fields.insert("AOR".to_string(), "1000021005".to_string());
         fields.insert("ContactStatus".to_string(), "Removed".to_string());
-        fields.insert("URI".to_string(), "sip:1000021005@10.0.0.1:5060".to_string());
-        
+        fields.insert(
+            "URI".to_string(),
+            "sip:1000021005@10.0.0.1:5060".to_string(),
+        );
+
         let original = AmiEvent::UnknownEvent {
             event_type: "ContactStatus".to_string(),
             fields: fields.clone(),
@@ -1824,15 +1822,33 @@ mod tests {
 
         // 4. Verify all data is preserved
         match deserialized {
-            AmiEvent::UnknownEvent { event_type, fields: deserialized_fields } => {
+            AmiEvent::UnknownEvent {
+                event_type,
+                fields: deserialized_fields,
+            } => {
                 assert_eq!(event_type, "ContactStatus");
-                assert_eq!(deserialized_fields.get("AOR"), Some(&"1000021005".to_string()));
-                assert_eq!(deserialized_fields.get("ContactStatus"), Some(&"Removed".to_string()));
-                assert_eq!(deserialized_fields.get("URI"), Some(&"sip:1000021005@10.0.0.1:5060".to_string()));
+                assert_eq!(
+                    deserialized_fields.get("AOR"),
+                    Some(&"1000021005".to_string())
+                );
+                assert_eq!(
+                    deserialized_fields.get("ContactStatus"),
+                    Some(&"Removed".to_string())
+                );
+                assert_eq!(
+                    deserialized_fields.get("URI"),
+                    Some(&"sip:1000021005@10.0.0.1:5060".to_string())
+                );
                 // The Event field should also be preserved in fields
-                assert_eq!(deserialized_fields.get("Event"), Some(&"ContactStatus".to_string()));
+                assert_eq!(
+                    deserialized_fields.get("Event"),
+                    Some(&"ContactStatus".to_string())
+                );
             }
-            _ => panic!("Expected UnknownEvent with ContactStatus, got {:?}", deserialized),
+            _ => panic!(
+                "Expected UnknownEvent with ContactStatus, got {:?}",
+                deserialized
+            ),
         }
     }
 
@@ -1878,7 +1894,10 @@ mod tests {
             .expect("reader should deliver the corrupt block")
             .expect("block should be sent");
         assert!(first.contains("Event: Newexten"));
-        assert!(first.contains('\u{fffd}'), "corrupt bytes must be lossy-decoded");
+        assert!(
+            first.contains('\u{fffd}'),
+            "corrupt bytes must be lossy-decoded"
+        );
 
         // Second block: the Hangup that immediately followed in the stream must
         // still be delivered -- this is the event the bug was dropping.
