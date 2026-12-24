@@ -20,7 +20,7 @@ cargo test --test integration -- --ignored
 docker compose -f tests/asterisk/docker-compose.yml down
 ```
 
-- `ASTERISK_VERSION` selects the image tag (default `22`). CI covers 20, 22 and 24.
+- `ASTERISK_VERSION` selects the Asterisk version (default `22`). CI covers 20, 22 and 24.
 - `AMI_TEST_PORT` changes the port, if 5038 is already in use. Set it for both commands.
 
 Add an integration test when a change depends on what Asterisk sends or accepts.

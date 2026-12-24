@@ -1,7 +1,7 @@
 # Asterisk server for tests/integration.rs. See CONTRIBUTING.md.
 services:
   asterisk:
-    image: andrius/asterisk:${ASTERISK_VERSION:-22}
+    image: andrius/asterisk:${ASTERISK_VERSION:-22}-alpine
     ports:
       - "127.0.0.1:${AMI_TEST_PORT:-5038}:5038"
     volumes:
