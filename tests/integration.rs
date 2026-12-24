@@ -51,13 +51,13 @@ fn unique_id() -> String {
     format!("it-{}", uuid::Uuid::new_v4())
 }
 
-/// Originates `exten` with `id` as the ActionID and as the channel's unique ID,
+/// Originates a call to `channel` with `id` as the ActionID and as the channel's unique ID,
 /// so that tests running in parallel can tell their calls apart.
-async fn originate(manager: &Manager, exten: &str, id: &str) -> AmiResponse {
+async fn originate(manager: &Manager, channel: &str, id: &str) -> AmiResponse {
     let mut action = custom(
         "Originate",
         &[
-            ("Channel", &format!("Local/{exten}@ami-test/n")),
+            ("Channel", channel),
             ("Application", "Wait"),
             ("Data", "3"),
             ("Async", "true"),
@@ -193,7 +193,7 @@ async fn core_show_channels_lists_an_active_call() {
     let manager = connect().await;
     let mut events = manager.all_events_stream().await;
     let id = &unique_id();
-    originate(&manager, "answer", id).await;
+    originate(&manager, "Local/answer@ami-test/n", id).await;
     wait_for(&mut events, |event| {
         unknown(event, "OriginateResponse").filter(|fields| fields["ActionID"] == *id)?;
         Some(())
@@ -221,7 +221,12 @@ async fn answered_call_emits_typed_events_and_originate_response() {
     let mut responses = manager.all_events_stream().await;
     let mut hangups = manager.all_events_stream().await;
     let id = &unique_id();
-    assert_eq!(originate(&manager, "answer", id).await.response, "Success");
+    assert_eq!(
+        originate(&manager, "Local/answer@ami-test/n", id)
+            .await
+            .response,
+        "Success"
+    );
 
     let channel = wait_for(&mut new_channels, |event| match event {
         AmiEvent::Newchannel(data) if data.uniqueid == *id => Some(data.clone()),
@@ -254,7 +259,7 @@ async fn rejected_call_emits_failed_originate_response() {
     let manager = connect().await;
     let mut events = manager.all_events_stream().await;
     let id = &unique_id();
-    originate(&manager, "busy", id).await;
+    originate(&manager, "Local/busy@ami-test/n", id).await;
 
     let response = wait_for(&mut events, |event| {
         unknown(event, "OriginateResponse")
@@ -286,4 +291,125 @@ async fn user_event_reaches_other_connections() {
     })
     .await;
     assert_eq!(payload, "a: b=c, d");
+}
+
+// The tests below use the SIP phones played by SIPp: see `docker-compose.yml`.
+
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn sip_phone_answers_a_call() {
+    let manager = connect().await;
+    let mut events = manager.all_events_stream().await;
+    let id = &unique_id();
+    originate(&manager, "PJSIP/sipp-answer", id).await;
+
+    let response = wait_for(&mut events, |event| {
+        unknown(event, "OriginateResponse")
+            .filter(|fields| fields["ActionID"] == *id)
+            .map(|fields| fields["Response"].clone())
+    })
+    .await;
+    assert_eq!(response, "Success");
+}
+
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn busy_sip_phone_is_reported_in_the_hangup_cause() {
+    let manager = connect().await;
+    let mut responses = manager.all_events_stream().await;
+    let mut hangups = manager.all_events_stream().await;
+    let id = &unique_id();
+    originate(&manager, "PJSIP/sipp-busy", id).await;
+
+    let hangup = wait_for(&mut hangups, |event| match event {
+        AmiEvent::Hangup(data) if data.uniqueid == *id => Some(data.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(hangup.cause.as_deref(), Some("17"));
+    assert_eq!(hangup.cause_txt.as_deref(), Some("User busy"));
+
+    let response = wait_for(&mut responses, |event| {
+        unknown(event, "OriginateResponse")
+            .filter(|fields| fields["ActionID"] == *id)
+            .map(|fields| fields["Response"].clone())
+    })
+    .await;
+    assert_eq!(response, "Failure");
+}
+
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn sip_phone_registration_emits_peer_and_contact_status() {
+    let manager = connect().await;
+    let mut peers = manager.all_events_stream().await;
+    let mut contacts = manager.all_events_stream().await;
+
+    // The phone registers and unregisters, over and over.
+    for expected in ["Reachable", "Unreachable"] {
+        wait_for(&mut peers, |event| match event {
+            AmiEvent::PeerStatus(data) => {
+                (data.peer == "PJSIP/sipp-register" && data.peer_status == expected).then_some(())
+            }
+            _ => None,
+        })
+        .await;
+    }
+    wait_for(&mut contacts, |event| {
+        unknown(event, "ContactStatus")
+            .filter(|fields| fields["AOR"] == "sipp-register")
+            .filter(|fields| fields["ContactStatus"] == "Removed")
+            .map(|_| ())
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn incoming_sip_call_emits_channel_digit_and_hangup() {
+    let manager = connect().await;
+    let mut new_channels = manager.all_events_stream().await;
+    let mut digits = manager.all_events_stream().await;
+    let mut hangups = manager.all_events_stream().await;
+
+    let call = wait_for(&mut new_channels, |event| match event {
+        AmiEvent::Newchannel(data) if data.channel.starts_with("PJSIP/sipp-call-") => {
+            Some(data.uniqueid.clone())
+        }
+        _ => None,
+    })
+    .await;
+    let digit = wait_for(&mut digits, |event| {
+        unknown(event, "DTMFEnd")
+            .filter(|fields| fields["Uniqueid"] == call)
+            .map(|fields| fields["Digit"].clone())
+    })
+    .await;
+    assert_eq!(digit, "5");
+    wait_for(&mut hangups, |event| match event {
+        AmiEvent::Hangup(data) if data.uniqueid == call => Some(()),
+        _ => None,
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn pjsip_show_endpoints_lists_every_endpoint() {
+    let response = connect()
+        .await
+        .send_action(custom("PJSIPShowEndpoints", &[]))
+        .await
+        .unwrap();
+    let mut endpoints: Vec<&str> = response.fields["CollectedEvents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| event["ObjectName"].as_str().unwrap())
+        .collect();
+    endpoints.sort_unstable();
+    assert_eq!(
+        endpoints,
+        ["sipp-answer", "sipp-busy", "sipp-call", "sipp-register"]
+    );
 }

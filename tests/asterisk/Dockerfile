@@ -3,6 +3,7 @@
 # Images for the integration tests, built from the repository root:
 #   asterisk  only the Asterisk binary, the modules in modules.conf and their
 #             libraries, on an empty base
+#   sipp      only the SIPp binary and the scenarios, on an empty base
 #   tests     only the compiled test binary, on distroless
 #
 # In each stage, what changes least comes first, so that editing the code only
@@ -16,10 +17,13 @@ COPY tests/asterisk/modules.conf /tmp/modules.conf
 RUN set -eu; \
     modules=/usr/lib/asterisk/modules; \
     files=/usr/sbin/asterisk; \
-    for module in $(sed -n 's/^load *= *//p' /tmp/modules.conf); do \
+    for module in $(sed -n 's/^require *= *//p' /tmp/modules.conf); do \
         files="$files $modules/$module"; \
     done; \
-    libraries=$(ldd $files | sed -n 's/.*=> \(\/[^ ]*\).*/\1/p' | sort -u); \
+    # ldd reads one file at a time, and complains that the modules use symbols \
+    # of the Asterisk binary. \
+    libraries=$(for file in $files; do ldd "$file" 2>/dev/null || true; done \
+        | sed -n 's/.*=> \(\/[^ ]*\).*/\1/p' | sort -u); \
     mkdir /rootfs; \
     tar -chf - $files $libraries /lib/ld-musl-*.so.1 | tar -xf - -C /rootfs; \
     cd /rootfs; \
@@ -33,6 +37,15 @@ COPY --from=asterisk-files /rootfs/ /
 COPY tests/asterisk/*.conf /etc/asterisk/
 USER 1000:1000
 ENTRYPOINT ["/usr/sbin/asterisk", "-f"]
+
+# -------------------------------------------------------------------- sipp ---
+FROM scratch AS sipp
+# Official static binary.
+ADD --chmod=755 --checksum=sha256:8e8ecdbe923bf608c844038adfa35c8595400c4629d629f00d51539ac24cdfef \
+    https://github.com/SIPp/sipp/releases/download/v3.7.7/sipp /sipp
+COPY tests/asterisk/sipp /scenarios
+USER 1000:1000
+ENTRYPOINT ["/sipp", "-nostdin"]
 
 # ------------------------------------------------------------------- tests ---
 FROM rust:1-alpine AS tests-build
