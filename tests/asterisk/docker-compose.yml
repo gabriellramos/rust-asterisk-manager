@@ -1,0 +1,16 @@
+# Asterisk server for tests/integration.rs. See CONTRIBUTING.md.
+services:
+  asterisk:
+    image: andrius/asterisk:${ASTERISK_VERSION:-22}
+    ports:
+      - "127.0.0.1:${AMI_TEST_PORT:-5038}:5038"
+    volumes:
+      - ./manager.conf:/etc/asterisk/manager.conf:ro
+      - ./extensions.conf:/etc/asterisk/extensions.conf:ro
+      - ./queues.conf:/etc/asterisk/queues.conf:ro
+    healthcheck:
+      # Waits until every module is loaded, not only until the port is open.
+      test: ["CMD-SHELL", "asterisk -rx 'core waitfullybooted' | grep -q 'fully booted'"]
+      interval: 2s
+      timeout: 5s
+      retries: 30

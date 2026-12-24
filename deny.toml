@@ -1,0 +1,10 @@
+# Checks only what users of the crate get, not the dependencies of the examples.
+[graph]
+all-features = true
+exclude-dev = true
+
+[licenses]
+allow = ["MIT", "Apache-2.0", "Unicode-3.0"]
+
+[bans]
+multiple-versions = "allow"

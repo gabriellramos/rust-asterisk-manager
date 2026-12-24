@@ -1,11 +1,25 @@
 name: Rust
+
 on:
   push:
     branches: ["master"]
   pull_request:
     branches: ["master"]
+  schedule:
+    # Weekly, to catch breakage from new dependency, Rust or Asterisk releases.
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -14,4 +28,58 @@ jobs:
       - name: Build
         run: cargo build --verbose
       - name: Run tests
-        run: cargo test --verbose
+        run: cargo test --all-features --verbose
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Formatting
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: Documentation
+        run: cargo doc --no-deps --all-features
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - name: Package
+        run: cargo package
+
+  integration:
+    name: integration (Asterisk ${{ matrix.asterisk }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        asterisk: ["20", "22", "24"]
+    env:
+      ASTERISK_VERSION: ${{ matrix.asterisk }}
+      COMPOSE_FILE: tests/asterisk/docker-compose.yml
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start Asterisk
+        run: docker compose up -d --wait
+      - name: Run integration tests
+        run: cargo test --test integration -- --ignored
+      - name: Show Asterisk logs
+        if: failure()
+        run: docker compose logs --tail 300
+
+  semver:
+    # Fails when a change breaks the public API without a major version bump.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-semver-checks
+      - run: cargo semver-checks
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - run: cargo deny check
