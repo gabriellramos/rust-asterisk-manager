@@ -3,8 +3,8 @@
 <scenario name="register">
   <send retrans="500"><![CDATA[
 REGISTER sip:[remote_ip] SIP/2.0
-Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
-From: <sip:[service]@[remote_ip]>;tag=[pid]SIPpTag[call_number]
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]-[service]
+From: <sip:[service]@[remote_ip]>;tag=[service]-[pid]SIPpTag[call_number]
 To: <sip:[service]@[remote_ip]>
 Call-ID: [call_id]
 CSeq: 1 REGISTER
@@ -17,8 +17,8 @@ Content-Length: 0
   <recv response="401" auth="true"/>
   <send retrans="500"><![CDATA[
 REGISTER sip:[remote_ip] SIP/2.0
-Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
-From: <sip:[service]@[remote_ip]>;tag=[pid]SIPpTag[call_number]
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]-[service]
+From: <sip:[service]@[remote_ip]>;tag=[service]-[pid]SIPpTag[call_number]
 To: <sip:[service]@[remote_ip]>
 Call-ID: [call_id]
 CSeq: 2 REGISTER
@@ -33,8 +33,8 @@ Content-Length: 0
   <pause milliseconds="500"/>
   <send retrans="500"><![CDATA[
 REGISTER sip:[remote_ip] SIP/2.0
-Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
-From: <sip:[service]@[remote_ip]>;tag=[pid]SIPpTag[call_number]
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]-[service]
+From: <sip:[service]@[remote_ip]>;tag=[service]-[pid]SIPpTag[call_number]
 To: <sip:[service]@[remote_ip]>
 Call-ID: [call_id]
 CSeq: 3 REGISTER
@@ -47,8 +47,8 @@ Content-Length: 0
   <recv response="401" auth="true"/>
   <send retrans="500"><![CDATA[
 REGISTER sip:[remote_ip] SIP/2.0
-Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
-From: <sip:[service]@[remote_ip]>;tag=[pid]SIPpTag[call_number]
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]-[service]
+From: <sip:[service]@[remote_ip]>;tag=[service]-[pid]SIPpTag[call_number]
 To: <sip:[service]@[remote_ip]>
 Call-ID: [call_id]
 CSeq: 4 REGISTER

@@ -3,8 +3,8 @@
 <scenario name="call">
   <send retrans="500"><![CDATA[
 INVITE sip:[service]@[remote_ip]:[remote_port] SIP/2.0
-Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
-From: <sip:[service]@[local_ip]:[local_port]>;tag=[pid]SIPpTag[call_number]
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]-[service]
+From: <sip:[service]@[local_ip]:[local_port]>;tag=[service]-[pid]SIPpTag[call_number]
 To: <sip:[service]@[remote_ip]:[remote_port]>
 Call-ID: [call_id]
 CSeq: 1 INVITE
@@ -26,8 +26,8 @@ a=rtpmap:0 PCMU/8000
   <recv response="200" rrs="true"/>
   <send><![CDATA[
 ACK [next_url] SIP/2.0
-Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
-From: <sip:[service]@[local_ip]:[local_port]>;tag=[pid]SIPpTag[call_number]
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]-[service]
+From: <sip:[service]@[local_ip]:[local_port]>;tag=[service]-[pid]SIPpTag[call_number]
 [last_To:]
 Call-ID: [call_id]
 CSeq: 1 ACK
@@ -38,8 +38,8 @@ Content-Length: 0
   <pause milliseconds="200"/>
   <send retrans="500"><![CDATA[
 INFO [next_url] SIP/2.0
-Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
-From: <sip:[service]@[local_ip]:[local_port]>;tag=[pid]SIPpTag[call_number]
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]-[service]
+From: <sip:[service]@[local_ip]:[local_port]>;tag=[service]-[pid]SIPpTag[call_number]
 [last_To:]
 Call-ID: [call_id]
 CSeq: 2 INFO
@@ -54,8 +54,8 @@ Duration=100
   <pause milliseconds="300"/>
   <send retrans="500"><![CDATA[
 BYE [next_url] SIP/2.0
-Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
-From: <sip:[service]@[local_ip]:[local_port]>;tag=[pid]SIPpTag[call_number]
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]-[service]
+From: <sip:[service]@[local_ip]:[local_port]>;tag=[service]-[pid]SIPpTag[call_number]
 [last_To:]
 Call-ID: [call_id]
 CSeq: 3 BYE
