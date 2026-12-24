@@ -215,18 +215,24 @@ async fn core_show_channels_lists_an_active_call() {
 #[ignore = "requires a running Asterisk server"]
 async fn answered_call_emits_typed_events_and_originate_response() {
     let manager = connect().await;
-    let mut events = manager.all_events_stream().await;
+    // One stream per event, because Asterisk does not guarantee their order: under
+    // load, OriginateResponse can arrive before Newchannel.
+    let mut new_channels = manager.all_events_stream().await;
+    let mut responses = manager.all_events_stream().await;
+    let mut hangups = manager.all_events_stream().await;
     let id = &unique_id();
     assert_eq!(originate(&manager, "answer", id).await.response, "Success");
 
-    let channel = wait_for(&mut events, |event| match event {
-        AmiEvent::Newchannel(data) if data.uniqueid == *id => Some(data.channel.clone()),
+    let channel = wait_for(&mut new_channels, |event| match event {
+        AmiEvent::Newchannel(data) if data.uniqueid == *id => Some(data.clone()),
         _ => None,
     })
     .await;
-    assert!(channel.starts_with("Local/answer@ami-test"));
+    assert!(channel.channel.starts_with("Local/answer@ami-test"));
+    // Sent once per variable in `channelvars`: the last one is kept.
+    assert_eq!(channel.other["ChanVariable"], "BAR=");
 
-    let response = wait_for(&mut events, |event| {
+    let response = wait_for(&mut responses, |event| {
         unknown(event, "OriginateResponse")
             .filter(|fields| fields["ActionID"] == *id)
             .map(|fields| fields["Response"].clone())
@@ -234,7 +240,7 @@ async fn answered_call_emits_typed_events_and_originate_response() {
     .await;
     assert_eq!(response, "Success");
 
-    let cause = wait_for(&mut events, |event| match event {
+    let cause = wait_for(&mut hangups, |event| match event {
         AmiEvent::Hangup(data) if data.uniqueid == *id => Some(data.cause.clone()),
         _ => None,
     })

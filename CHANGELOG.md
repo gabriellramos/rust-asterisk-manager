@@ -7,8 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+-   **Events with a repeated header were lost** (regression in 2.1.3): `Newchannel`, `Hangup` and `PeerStatus` were dropped without a log, and other events arrived without the repeated field. This happened, for example, with two or more variables in `channelvars` (`manager.conf`). The field holds the last value again, as before 2.1.3. ([#16](https://github.com/gabriellramos/rust-asterisk-manager/issues/16))
+-   **Incomplete event lists were returned as complete**: when the event buffer overflows while `send_action` collects a list such as `CoreShowChannels`, it now returns `AmiError::EventStreamLagged` instead of `Ok` with the events it had. If this happens often, use a larger buffer (`Manager::new_with_buffer`). ([#17](https://github.com/gabriellramos/rust-asterisk-manager/issues/17))
+
 ### Changed
 
+-   Messages that cannot be delivered are logged as warnings, with the event type, header names and reason, but no values. ([#18](https://github.com/gabriellramos/rust-asterisk-manager/issues/18))
 -   Declared the license as `MIT` in the package metadata, so crates.io and license checkers recognize it. The license itself did not change.
 
 ### Removed
