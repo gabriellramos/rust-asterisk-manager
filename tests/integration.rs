@@ -660,3 +660,73 @@ async fn disconnect_closes_the_connection_for_good() {
     assert_eq!(proxy.connections.load(Ordering::SeqCst), 0);
     assert!(!manager.is_authenticated().await);
 }
+
+async fn wait_until_closed(proxy: &Proxy) {
+    eventually("close the connection", async || {
+        proxy.connections.load(Ordering::SeqCst) == 0
+    })
+    .await;
+    // Long enough for a leftover watchdog to connect again.
+    sleep(Duration::from_secs(2)).await;
+    assert_eq!(proxy.connections.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn dropping_the_last_manager_closes_the_connection() {
+    let proxy = Proxy::start().await;
+    let manager = connect_resilient(proxy.resilient_options()).await.unwrap();
+    let clone = manager.clone();
+
+    drop(manager);
+    sleep(Duration::from_secs(2)).await;
+    assert_eq!(proxy.connections.load(Ordering::SeqCst), 1);
+    assert!(clone.is_authenticated().await);
+
+    drop(clone);
+    wait_until_closed(&proxy).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn event_stream_keeps_the_connection_after_dropping_the_manager() {
+    let proxy = Proxy::start().await;
+    let manager = connect_resilient(proxy.resilient_options()).await.unwrap();
+    let mut events = manager.all_events_stream().await;
+
+    drop(manager);
+    sleep(Duration::from_secs(2)).await;
+    wait_until_events_flow(&mut events).await;
+
+    drop(events);
+    wait_until_closed(&proxy).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn dropping_the_infinite_stream_closes_the_connection() {
+    let proxy = Proxy::start().await;
+    let stream = infinite_events_stream(proxy.resilient_options()).await;
+    let mut events = Box::pin(stream.unwrap());
+    wait_until_events_flow(&mut events).await;
+    // Also with a connection made by the stream itself.
+    proxy.set(Network::Down);
+    wait_for_connection_lost(&mut events).await;
+    proxy.set(Network::Up);
+    wait_until_events_flow(&mut events).await;
+
+    drop(events);
+    wait_until_closed(&proxy).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn dropping_the_manager_closes_a_frozen_connection() {
+    let proxy = Proxy::start().await;
+    let manager = connect_resilient(proxy.resilient_options()).await.unwrap();
+    proxy.set(Network::Frozen);
+    drop(manager);
+    // The proxy only notices the close when it reads again.
+    proxy.set(Network::Up);
+    wait_until_closed(&proxy).await;
+}
