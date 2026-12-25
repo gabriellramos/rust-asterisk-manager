@@ -8,10 +8,15 @@
 //! docker compose -f tests/asterisk/docker-compose.yml run --rm --build tests
 //! ```
 
+use asterisk_manager::resilient::{connect_resilient, infinite_events_stream, ResilientOptions};
 use asterisk_manager::{AmiAction, AmiError, AmiEvent, AmiResponse, Manager, ManagerOptions};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::time::timeout;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+use tokio::time::{sleep, timeout};
 use tokio_stream::{Stream, StreamExt};
 
 const EVENT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -412,4 +417,246 @@ async fn pjsip_show_endpoints_lists_every_endpoint() {
         endpoints,
         ["sipp-answer", "sipp-busy", "sipp-call", "sipp-register"]
     );
+}
+
+// The tests below break the connection with a proxy between the crate and the
+// server, because restarting the server would disturb the other tests.
+
+#[derive(Clone, Copy, PartialEq)]
+enum Network {
+    Up,
+    /// Closes the connections, and refuses new ones.
+    Down,
+    /// Keeps the connections open, but nothing gets through.
+    Frozen,
+}
+
+struct Proxy {
+    port: u16,
+    network: watch::Sender<Network>,
+    connections: Arc<AtomicUsize>,
+}
+
+impl Proxy {
+    async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (network, state) = watch::channel(Network::Up);
+        let connections = Arc::new(AtomicUsize::new(0));
+        let counter = connections.clone();
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                if *state.borrow() == Network::Down {
+                    continue;
+                }
+                let (mut state, counter) = (state.clone(), counter.clone());
+                tokio::spawn(async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Self::forward(client, &mut state).await;
+                    counter.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        Self {
+            port,
+            network,
+            connections,
+        }
+    }
+
+    /// Copies data until one side closes the connection or the network goes down.
+    async fn forward(mut client: TcpStream, state: &mut watch::Receiver<Network>) {
+        let ManagerOptions { host, port, .. } = options();
+        let mut server = TcpStream::connect((host, port)).await.unwrap();
+        loop {
+            let now = *state.borrow_and_update();
+            match now {
+                Network::Down => return,
+                Network::Frozen => state.changed().await.unwrap(),
+                Network::Up => tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut client, &mut server) => return,
+                    _ = state.changed() => {}
+                },
+            }
+        }
+    }
+
+    fn set(&self, network: Network) {
+        self.network.send(network).unwrap();
+    }
+
+    fn resilient_options(&self) -> ResilientOptions {
+        ResilientOptions {
+            manager_options: ManagerOptions {
+                host: "127.0.0.1".to_string(),
+                port: self.port,
+                ..options()
+            },
+            heartbeat_interval: 1,
+            ..Default::default()
+        }
+    }
+}
+
+const RECOVERY_TIMEOUT: Duration = Duration::from_secs(40);
+
+/// Sends user events straight to the server until `events` delivers one.
+async fn wait_until_events_flow<E: std::fmt::Debug>(
+    events: &mut (impl Stream<Item = Result<AmiEvent, E>> + Unpin),
+) {
+    let sender = connect().await;
+    let name = unique_id();
+    let send = async {
+        loop {
+            sender
+                .send_action(custom("UserEvent", &[("UserEvent", &name)]))
+                .await
+                .unwrap();
+            sleep(Duration::from_millis(200)).await;
+        }
+    };
+    let receive = async {
+        while let Some(event) = events.next().await {
+            if unknown(&event.unwrap(), "UserEvent").is_some_and(|f| f["UserEvent"] == name) {
+                return;
+            }
+        }
+        panic!("stream ended");
+    };
+    tokio::select! {
+        _ = send => unreachable!(),
+        result = timeout(RECOVERY_TIMEOUT, receive) => result.expect("events did not resume"),
+    }
+}
+
+async fn wait_for_connection_lost<E: std::fmt::Debug>(
+    events: &mut (impl Stream<Item = Result<AmiEvent, E>> + Unpin),
+) {
+    wait_for(events, |event| {
+        matches!(event, AmiEvent::InternalConnectionLost { .. }).then_some(())
+    })
+    .await;
+}
+
+/// Checks the condition repeatedly until it holds.
+async fn eventually(what: &str, mut condition: impl AsyncFnMut() -> bool) {
+    timeout(RECOVERY_TIMEOUT, async {
+        while !condition().await {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("did not happen: {what}"));
+}
+
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn event_stream_resumes_after_the_connection_drops() {
+    let proxy = Proxy::start().await;
+    let stream = infinite_events_stream(proxy.resilient_options()).await;
+    let mut events = Box::pin(stream.unwrap());
+    wait_until_events_flow(&mut events).await;
+
+    for _ in 0..2 {
+        proxy.set(Network::Down);
+        wait_for_connection_lost(&mut events).await;
+        proxy.set(Network::Up);
+        wait_until_events_flow(&mut events).await;
+    }
+
+    // Long enough for a leftover watchdog or heartbeat to connect again.
+    sleep(Duration::from_secs(3)).await;
+    assert_eq!(proxy.connections.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn event_stream_resumes_after_an_outage() {
+    let proxy = Proxy::start().await;
+    let stream = infinite_events_stream(proxy.resilient_options()).await;
+    let mut events = Box::pin(stream.unwrap());
+
+    proxy.set(Network::Down);
+    wait_for_connection_lost(&mut events).await;
+    // Longer than the immediate attempts, so that it reaches the delayed one.
+    let recover = async {
+        sleep(Duration::from_secs(2)).await;
+        proxy.set(Network::Up);
+    };
+    tokio::join!(recover, wait_until_events_flow(&mut events));
+}
+
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn event_stream_resumes_when_the_server_stops_responding() {
+    let proxy = Proxy::start().await;
+    let stream = infinite_events_stream(proxy.resilient_options()).await;
+    let mut events = Box::pin(stream.unwrap());
+    wait_until_events_flow(&mut events).await;
+
+    // Only the heartbeat can notice this one.
+    proxy.set(Network::Frozen);
+    wait_for_connection_lost(&mut events).await;
+    proxy.set(Network::Up);
+    wait_until_events_flow(&mut events).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn manager_reports_the_loss_and_reconnects_by_itself() {
+    let proxy = Proxy::start().await;
+    let manager = connect_resilient(proxy.resilient_options()).await.unwrap();
+    let mut events = manager.all_events_stream().await;
+
+    for _ in 0..2 {
+        proxy.set(Network::Down);
+        eventually("report the loss", async || {
+            !manager.is_authenticated().await
+        })
+        .await;
+        // The watchdog fails a few times before the server is back.
+        sleep(Duration::from_secs(3)).await;
+        proxy.set(Network::Up);
+        eventually("reconnect", async || manager.is_authenticated().await).await;
+
+        let ping = manager
+            .send_action(AmiAction::Ping { action_id: None })
+            .await
+            .unwrap();
+        assert_eq!(ping.response, "Success");
+        // Streams opened before the loss keep working.
+        wait_until_events_flow(&mut events).await;
+    }
+    assert_eq!(proxy.connections.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn manager_reconnects_when_the_server_stops_responding() {
+    let proxy = Proxy::start().await;
+    let manager = connect_resilient(proxy.resilient_options()).await.unwrap();
+
+    proxy.set(Network::Frozen);
+    eventually("report the loss", async || {
+        !manager.is_authenticated().await
+    })
+    .await;
+    proxy.set(Network::Up);
+    eventually("reconnect", async || manager.is_authenticated().await).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn disconnect_closes_the_connection_for_good() {
+    let proxy = Proxy::start().await;
+    let manager = connect_resilient(proxy.resilient_options()).await.unwrap();
+
+    manager.disconnect().await.unwrap();
+    eventually("close the connection", async || {
+        proxy.connections.load(Ordering::SeqCst) == 0
+    })
+    .await;
+    sleep(Duration::from_secs(3)).await;
+    assert_eq!(proxy.connections.load(Ordering::SeqCst), 0);
+    assert!(!manager.is_authenticated().await);
 }
