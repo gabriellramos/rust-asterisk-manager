@@ -217,6 +217,12 @@ pub async fn connect_resilient(options: ResilientOptions) -> Result<Manager, Ami
 pub async fn infinite_events_stream(
     options: ResilientOptions,
 ) -> Result<impl Stream<Item = Result<AmiEvent, AmiError>>, AmiError> {
+    // The stream reconnects with a new manager, so a watchdog would only add
+    // a second connection.
+    let options = ResilientOptions {
+        enable_watchdog: false,
+        ..options
+    };
     let manager = connect_resilient(options.clone()).await?;
     Ok(create_infinite_stream(manager, options))
 }
@@ -274,6 +280,9 @@ fn create_infinite_stream(
                     }
                 }
             }
+
+            // Stops the heartbeat, and closes the connection if it is still open
+            let _ = current_manager.disconnect().await;
 
             // Reconnection attempts with max_retries cycles
             'reconnect_loop: loop {

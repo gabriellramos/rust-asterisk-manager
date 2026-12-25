@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+-   **The watchdog never reconnected**: a manager from `connect_resilient`, or with `start_heartbeat` and `start_watchdog`, stayed disconnected for good after losing the connection, because the heartbeat stopped the watchdog when it noticed the loss. The heartbeat now keeps running, and streams from `all_events_stream` keep working after the reconnection. `infinite_events_stream` was not affected. If your application also reconnects such a manager on `InternalConnectionLost`, remove one of the two mechanisms.
+-   **A lost connection still looked connected**: `is_authenticated` stayed `true`, and `send_action` waited for its timeout. `is_authenticated` is now `false` as soon as the loss is noticed, and `send_action` returns `AmiError::NotConnected` until the reconnection.
+-   `InternalConnectionLost` is sent once per lost connection, and not for connections that never logged in.
+-   A connection closed during the login returns `AmiError::ConnectionClosed` at once, instead of a timeout after 10 seconds.
 -   **Events with a repeated header were lost** (regression in 2.1.3): `Newchannel`, `Hangup` and `PeerStatus` were dropped without a log, and other events arrived without the repeated field. This happened, for example, with two or more variables in `channelvars` (`manager.conf`). The field holds the last value again, as before 2.1.3. ([#16](https://github.com/gabriellramos/rust-asterisk-manager/issues/16))
 -   **Incomplete event lists were returned as complete**: when the event buffer overflows while `send_action` collects a list such as `CoreShowChannels`, it now returns `AmiError::EventStreamLagged` instead of `Ok` with the events it had. If this happens often, use a larger buffer (`Manager::new_with_buffer`). ([#17](https://github.com/gabriellramos/rust-asterisk-manager/issues/17))
 
