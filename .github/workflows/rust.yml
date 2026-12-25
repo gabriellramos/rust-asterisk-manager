@@ -9,6 +9,8 @@ on:
     # Weekly, to catch breakage from new dependency, Rust or Asterisk releases.
     - cron: "17 5 * * 1"
   workflow_dispatch:
+  # Used by release.yml.
+  workflow_call:
 
 permissions:
   contents: read
