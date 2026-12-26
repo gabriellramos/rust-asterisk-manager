@@ -12,6 +12,9 @@ permissions:
 jobs:
   version:
     runs-on: ubuntu-latest
+    permissions:
+      actions: read # protection rules of the environment
+      contents: read
     outputs:
       version: ${{ steps.version.outputs.version }}
       is-new: ${{ steps.version.outputs.is-new }}
@@ -19,6 +22,16 @@ jobs:
       - uses: actions/checkout@v7
       - id: version
         run: .github/releases/check.sh >> "$GITHUB_OUTPUT"
+      - name: Check that publishing needs an approval
+        if: steps.version.outputs.is-new == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$(gh api "repos/$GITHUB_REPOSITORY/environments/release" \
+              --jq 'any(.protection_rules[]; .type == "required_reviewers")')" != true ]; then
+            echo "::error::Add required reviewers to the 'release' environment, and run this again"
+            exit 1
+          fi
 
   checks:
     needs: version

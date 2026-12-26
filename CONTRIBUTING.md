@@ -67,6 +67,7 @@ If it fails halfway, run the failed job again: it continues from where it stoppe
 This needs a one-time setup:
 
 - **GitHub**, *Settings > Environments*: an environment called `release`, with
-  *Required reviewers* and deployment limited to `master`.
+  *Required reviewers* and deployment limited to `master`. The workflow
+  does not publish without the reviewers.
 - **crates.io**, *Settings > Trusted Publishing* of the crate: this repository,
   the workflow `release.yml` and the environment `release`.
