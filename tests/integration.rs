@@ -180,6 +180,41 @@ async fn refused_action_is_returned_as_ok_with_error_response() {
 
 #[tokio::test]
 #[ignore = "requires a running Asterisk server"]
+async fn value_cannot_smuggle_a_second_action() {
+    let manager = connect().await;
+    let mut events = manager.all_events_stream().await;
+    let name = unique_id();
+    let result = manager
+        .send_action(custom(
+            "Ping",
+            &[(
+                "Note",
+                &format!("x\r\n\r\nAction: UserEvent\r\nUserEvent: {name}"),
+            )],
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(AmiError::SerializeError(_))),
+        "unexpected result: {result:?}"
+    );
+
+    // The server handles actions in order, so a smuggled one would come first.
+    let last = unique_id();
+    manager
+        .send_action(custom("UserEvent", &[("UserEvent", &last)]))
+        .await
+        .unwrap();
+    let first_seen = wait_for(&mut events, |event| {
+        unknown(event, "UserEvent")
+            .map(|fields| fields["UserEvent"].clone())
+            .filter(|seen| *seen == name || *seen == last)
+    })
+    .await;
+    assert_eq!(first_seen, last);
+}
+
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
 async fn queue_status_collects_the_event_list() {
     let response = connect()
         .await

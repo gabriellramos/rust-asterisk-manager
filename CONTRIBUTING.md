@@ -49,3 +49,24 @@ Tests run in parallel on the same server, so identify calls by a unique ID.
 - Changes that break the public API or the serialized format wait for the next
   major version. CI checks the API with `cargo semver-checks`, which does not
   detect changes in behavior, so describe those in the pull request.
+
+## Releasing
+
+Open a pull request that:
+
+1. sets the version in `Cargo.toml`, and in the examples of `README.md`;
+2. moves `Unreleased` in `CHANGELOG.md` to a section with the version and the date;
+3. adds the release notes as `.github/releases/vX.Y.Z.md`, from `TEMPLATE.md`.
+
+After the merge, `release.yml` repeats every check and waits for a maintainer's
+approval. Then it publishes to crates.io, creates the tag, and creates the GitHub
+release with the package attached. A version that already has a tag is ignored.
+
+If it fails halfway, run the failed job again: it continues from where it stopped.
+
+This needs a one-time setup:
+
+- **GitHub**, *Settings > Environments*: an environment called `release`, with
+  *Required reviewers* and deployment limited to `master`.
+- **crates.io**, *Settings > Trusted Publishing* of the crate: this repository,
+  the workflow `release.yml` and the environment `release`.
