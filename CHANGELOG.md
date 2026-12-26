@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+-   `Manager::send_action_with_headers`, for actions that take the same header more than once, such as several `Variable` headers in `Originate`. Headers keep their order. ([#11](https://github.com/gabriellramos/rust-asterisk-manager/issues/11))
+
 ### Fixed
 
 -   **Dropping a manager or an event stream did not close the connection**: the background tasks kept it open and logged in, along with the heartbeat and the watchdog, so applications that created managers or streams repeatedly accumulated connections. The connection now closes when the last `Manager` and the last stream from `all_events_stream` are dropped, or when the stream from `infinite_events_stream` is. Keep one of them for as long as you need the connection. ([#36](https://github.com/gabriellramos/rust-asterisk-manager/issues/36))
