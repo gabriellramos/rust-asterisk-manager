@@ -134,6 +134,23 @@ let response = manager
     .await?;
 ```
 
+To set a timeout, or to know whether it is safe to try again after an error, use `send` with an `ActionRequest`:
+
+```rust,no_run
+let request = ActionRequest::new("Originate")
+    .header("Channel", "PJSIP/100")
+    .header("Context", "default")
+    .header("Exten", "200")
+    .header("Priority", "1")
+    .timeout(Duration::from_secs(40));
+
+match manager.send(request).await {
+    Ok(response) => println!("{}", response.response),
+    Err(SendError::NotSent(e)) => println!("the call was not placed: {e}"),
+    Err(e) => println!("the call may have been placed: {e}"),
+}
+```
+
 ### Consuming Events
 
 The library uses a broadcast channel to fan-out events. To consume them, obtain a stream with `manager.all_events_stream().await`. This allows multiple parts of your application to independently listen to the same AMI events.
