@@ -1068,60 +1068,73 @@ fn parse_ami_protocol_message(raw_data: &str) -> Result<Vec<serde_json::Value>, 
     Ok(messages)
 }
 
+/// Serializes an action, refusing values that would change the message structure.
+///
+/// AMI has no escaping: a line break ends the header, and a blank line ends the
+/// action, so a value containing them could add headers or a whole new action.
 fn serialize_ami_action(action: &AmiAction) -> Result<String, AmiError> {
     let mut s = String::new();
-    match action {
+    let action_id = match action {
         AmiAction::Login {
             username,
             secret,
             events,
             action_id,
         } => {
-            s.push_str("Action: Login\r\n");
-            s.push_str(&format!("Username: {username}\r\n"));
-            s.push_str(&format!("Secret: {secret}\r\n"));
-            if let Some(ev) = events {
-                s.push_str(&format!("Events: {ev}\r\n"));
+            push_header(&mut s, "Action", "Login")?;
+            push_header(&mut s, "Username", username)?;
+            push_header(&mut s, "Secret", secret)?;
+            if let Some(events) = events {
+                push_header(&mut s, "Events", events)?;
             }
-            if let Some(id) = action_id {
-                s.push_str(&format!("ActionID: {id}\r\n"));
-            }
+            action_id
         }
         AmiAction::Logoff { action_id } => {
-            s.push_str("Action: Logoff\r\n");
-            if let Some(id) = action_id {
-                s.push_str(&format!("ActionID: {id}\r\n"));
-            }
+            push_header(&mut s, "Action", "Logoff")?;
+            action_id
         }
         AmiAction::Ping { action_id } => {
-            s.push_str("Action: Ping\r\n");
-            if let Some(id) = action_id {
-                s.push_str(&format!("ActionID: {id}\r\n"));
-            }
+            push_header(&mut s, "Action", "Ping")?;
+            action_id
         }
         AmiAction::Command { command, action_id } => {
-            s.push_str("Action: Command\r\n");
-            s.push_str(&format!("Command: {command}\r\n"));
-            if let Some(id) = action_id {
-                s.push_str(&format!("ActionID: {id}\r\n"));
-            }
+            push_header(&mut s, "Action", "Command")?;
+            push_header(&mut s, "Command", command)?;
+            action_id
         }
         AmiAction::Custom {
-            action: action_name,
+            action,
             params,
             action_id,
         } => {
-            s.push_str(&format!("Action: {action_name}\r\n"));
-            for (k, v) in params {
-                s.push_str(&format!("{k}: {v}\r\n"));
+            push_header(&mut s, "Action", action)?;
+            for (name, value) in params {
+                push_header(&mut s, name, value)?;
             }
-            if let Some(id) = action_id {
-                s.push_str(&format!("ActionID: {id}\r\n"));
-            }
+            action_id
         }
+    };
+    if let Some(id) = action_id {
+        push_header(&mut s, "ActionID", id)?;
     }
     s.push_str("\r\n");
     Ok(s)
+}
+
+/// The errors do not include the value, which can be a secret.
+fn push_header(message: &mut String, name: &str, value: &str) -> Result<(), AmiError> {
+    if name.trim().is_empty() || name.contains([':', '\r', '\n']) {
+        return Err(AmiError::SerializeError(
+            "header name is empty or contains ':' or a line break".to_string(),
+        ));
+    }
+    if value.contains(['\r', '\n']) {
+        return Err(AmiError::SerializeError(format!(
+            "value of header '{name}' contains a line break"
+        )));
+    }
+    message.push_str(&format!("{name}: {value}\r\n"));
+    Ok(())
 }
 
 fn get_or_set_action_id(action: &mut AmiAction) -> String {
@@ -2289,5 +2302,103 @@ mod tests {
 
         let ping = manager.send_action(AmiAction::Ping { action_id: None });
         assert!(matches!(ping.await, Err(AmiError::NotConnected)));
+    }
+
+    fn assert_rejected(action: AmiAction) {
+        let result = serialize_ami_action(&action);
+        assert!(
+            matches!(&result, Err(AmiError::SerializeError(message)) if !message.contains("evil")),
+            "{action:?} was not rejected: {result:?}"
+        );
+    }
+
+    #[test]
+    fn test_line_breaks_are_rejected_in_every_field() {
+        for evil in [
+            "evil\r\n\r\nAction: Command",
+            "evil\nCommand: x",
+            "evil\r",
+            "\n",
+        ] {
+            let evil = || evil.to_string();
+            let ok = || "ok".to_string();
+            let login = |username, secret, events, action_id| AmiAction::Login {
+                username,
+                secret,
+                events,
+                action_id,
+            };
+            let custom = |action, key, value, action_id| AmiAction::Custom {
+                action,
+                params: HashMap::from([(key, value)]),
+                action_id,
+            };
+            assert_rejected(login(evil(), ok(), None, None));
+            assert_rejected(login(ok(), evil(), None, None));
+            assert_rejected(login(ok(), ok(), Some(evil()), None));
+            assert_rejected(login(ok(), ok(), None, Some(evil())));
+            assert_rejected(AmiAction::Logoff {
+                action_id: Some(evil()),
+            });
+            assert_rejected(AmiAction::Ping {
+                action_id: Some(evil()),
+            });
+            assert_rejected(AmiAction::Command {
+                command: evil(),
+                action_id: None,
+            });
+            assert_rejected(AmiAction::Command {
+                command: ok(),
+                action_id: Some(evil()),
+            });
+            assert_rejected(custom(evil(), ok(), ok(), None));
+            assert_rejected(custom(ok(), evil(), ok(), None));
+            assert_rejected(custom(ok(), ok(), evil(), None));
+            assert_rejected(custom(ok(), ok(), ok(), Some(evil())));
+        }
+    }
+
+    #[test]
+    fn test_invalid_header_names_are_rejected() {
+        for name in ["", "  ", "Channel: evil"] {
+            assert_rejected(AmiAction::Custom {
+                action: "Hangup".to_string(),
+                params: HashMap::from([(name.to_string(), "x".to_string())]),
+                action_id: None,
+            });
+        }
+    }
+
+    #[test]
+    fn test_values_with_other_special_characters_are_kept() {
+        let value = "CDR(a)=1,b: c;d&e|f\t\"ação\"";
+        let serialized = serialize_ami_action(&AmiAction::Custom {
+            action: "Setvar".to_string(),
+            params: HashMap::from([("Variable".to_string(), value.to_string())]),
+            action_id: None,
+        })
+        .unwrap();
+        assert_eq!(
+            serialized,
+            format!("Action: Setvar\r\nVariable: {value}\r\n\r\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_rejected_action_is_not_written_or_left_pending() {
+        let manager = Manager::new();
+        let (write_tx, mut write_rx) = mpsc::channel(1);
+        manager.inner.lock().await.write_tx = Some(write_tx);
+
+        let result = manager
+            .send_action(AmiAction::Command {
+                command: "core show version\r\n\r\nAction: Logoff".to_string(),
+                action_id: None,
+            })
+            .await;
+
+        assert!(matches!(result, Err(AmiError::SerializeError(_))));
+        assert!(write_rx.try_recv().is_err());
+        assert!(manager.inner.lock().await.pending_responses.is_empty());
     }
 }

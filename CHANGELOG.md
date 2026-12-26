@@ -10,6 +10,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 -   **Dropping a manager or an event stream did not close the connection**: the background tasks kept it open and logged in, along with the heartbeat and the watchdog, so applications that created managers or streams repeatedly accumulated connections. The connection now closes when the last `Manager` and the last stream from `all_events_stream` are dropped, or when the stream from `infinite_events_stream` is. Keep one of them for as long as you need the connection. ([#36](https://github.com/gabriellramos/rust-asterisk-manager/issues/36))
+
+## [2.1.4] - 2026-12-25
+
+### Security
+
+-   **AMI action injection**: line breaks in an action's fields were sent as they were. An application that passes untrusted input to any field let its sender add headers or whole actions, with the privileges of the AMI user. `send_action` and `connect_and_login` now return `AmiError::SerializeError`, without sending anything, when a value contains `\r` or `\n`, or when a header name is empty or contains `:` or a line break. Retrying such an action never succeeds, so treat this error as permanent.
+
+### Fixed
+
 -   **The watchdog never reconnected**: a manager from `connect_resilient`, or with `start_heartbeat` and `start_watchdog`, stayed disconnected for good after losing the connection, because the heartbeat stopped the watchdog when it noticed the loss. The heartbeat now keeps running, and streams from `all_events_stream` keep working after the reconnection. `infinite_events_stream` was not affected. If your application also reconnects such a manager on `InternalConnectionLost`, remove one of the two mechanisms.
 -   **A lost connection still looked connected**: `is_authenticated` stayed `true`, and `send_action` waited for its timeout. `is_authenticated` is now `false` as soon as the loss is noticed, and `send_action` returns `AmiError::NotConnected` until the reconnection.
 -   `InternalConnectionLost` is sent once per lost connection, and not for connections that never logged in.
