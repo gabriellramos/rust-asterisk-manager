@@ -40,6 +40,9 @@ docker compose -f tests/asterisk/docker-compose.yml down
 
 Add an integration test when a change depends on what Asterisk sends or accepts.
 Tests run in parallel on the same server, so identify calls by a unique ID.
+A test that puts callers in a queue needs its own queue in
+`tests/asterisk/queues.conf`, and only one run of the suite can use a server at a
+time: callers of another run would be ahead in the same queues.
 
 ## Versions and releases
 
