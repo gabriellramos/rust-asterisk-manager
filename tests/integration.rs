@@ -522,6 +522,176 @@ async fn pjsip_show_endpoints_lists_every_endpoint() {
     );
 }
 
+// The tests below use the queues in `queues.conf`, one for each test.
+
+/// Waits for the first event of each type for the caller, in any order.
+async fn caller_events<E: std::fmt::Debug>(
+    events: &mut (impl Stream<Item = Result<AmiEvent, E>> + Unpin),
+    caller: &str,
+    types: &[&str],
+) -> HashMap<String, HashMap<String, String>> {
+    let mut found = HashMap::new();
+    wait_for(events, |event| {
+        if let AmiEvent::UnknownEvent { event_type, fields } = event {
+            if types.contains(&event_type.as_str())
+                && fields.get("Uniqueid").map(String::as_str) == Some(caller)
+            {
+                found
+                    .entry(event_type.clone())
+                    .or_insert_with(|| fields.clone());
+            }
+        }
+        (found.len() == types.len()).then_some(())
+    })
+    .await;
+    found
+}
+
+/// Puts a caller in the queue for three seconds, and returns its unique ID.
+async fn call_queue(manager: &Manager, queue: &str) -> String {
+    let id = unique_id();
+    originate(manager, &format!("Local/queue-{queue}@ami-test/n"), &id).await;
+    // The half of the Local channel that runs the dialplan.
+    format!("{id};2")
+}
+
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn queue_member_is_added_paused_and_removed() {
+    let manager = connect().await;
+    let mut events = manager.all_events_stream().await;
+    let member = &format!("Local/{}@ami-test", unique_id());
+    let request = |action: &str| {
+        ActionRequest::new(action)
+            .header("Queue", "members")
+            .header("Interface", member)
+    };
+    let steps = [
+        (request("QueueAdd"), "QueueMemberAdded", "0", ""),
+        (
+            request("QueuePause")
+                .header("Paused", "true")
+                .header("Reason", "lunch: back at 1"),
+            "QueueMemberPause",
+            "1",
+            "lunch: back at 1",
+        ),
+        (
+            request("QueuePause").header("Paused", "false"),
+            "QueueMemberPause",
+            "0",
+            "",
+        ),
+        (request("QueueRemove"), "QueueMemberRemoved", "0", ""),
+    ];
+    for (request, event_type, paused, reason) in steps {
+        manager.send(request).await.unwrap();
+        let fields = wait_for(&mut events, |event| {
+            unknown(event, event_type)
+                .filter(|fields| fields["Interface"] == *member)
+                .cloned()
+        })
+        .await;
+        assert_eq!(fields["Queue"], "members");
+        assert_eq!(fields["Paused"], paused, "after {event_type}");
+        assert_eq!(fields["PausedReason"], reason, "after {event_type}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn queue_status_shows_that_a_member_is_paused() {
+    let manager = connect().await;
+    let member = &format!("Local/{}@ami-test", unique_id());
+    let request = |action: &str| {
+        ActionRequest::new(action)
+            .header("Queue", "members")
+            .header("Interface", member)
+            .header("Paused", "true")
+    };
+    manager.send(request("QueueAdd")).await.unwrap();
+
+    let status = ActionRequest::new("QueueStatus")
+        .header("Queue", "members")
+        .header("Member", member);
+    let response = manager.send(status).await.unwrap();
+    manager.send(request("QueueRemove")).await.unwrap();
+
+    let events = response.fields["CollectedEvents"].as_array().unwrap();
+    let paused: Vec<_> = events
+        .iter()
+        .filter(|event| event["Event"] == "QueueMember")
+        .map(|event| (&event["Location"], &event["Paused"]))
+        .collect();
+    assert_eq!(paused, [(&member.as_str().into(), &"1".into())]);
+}
+
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn queue_refuses_unknown_members_and_queues() {
+    let manager = connect().await;
+    for (action, queue) in [("QueuePause", "members"), ("QueueAdd", "no-such-queue")] {
+        let request = ActionRequest::new(action)
+            .header("Queue", queue)
+            .header("Interface", "Local/nobody@ami-test")
+            .header("Paused", "true");
+        let result = manager.send(request).await;
+        assert!(
+            matches!(result, Err(SendError::Refused(_))),
+            "unexpected result for {action}: {result:?}"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn queue_caller_is_connected_to_an_agent() {
+    let manager = connect().await;
+    let mut events = manager.all_events_stream().await;
+    let caller = call_queue(&manager, "answered").await;
+
+    let types = [
+        "QueueCallerJoin",
+        "AgentCalled",
+        "AgentConnect",
+        "QueueCallerLeave",
+        "AgentComplete",
+    ];
+    let events = caller_events(&mut events, &caller, &types).await;
+    assert_eq!(events["AgentConnect"]["Interface"], "PJSIP/sipp-answer");
+    // The caller hung up.
+    assert_eq!(events["AgentComplete"]["Reason"], "caller");
+}
+
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn queue_reports_an_agent_that_does_not_answer() {
+    let manager = connect().await;
+    let mut events = manager.all_events_stream().await;
+    let caller = call_queue(&manager, "unanswered").await;
+
+    let types = ["AgentCalled", "AgentRingNoAnswer", "QueueCallerAbandon"];
+    let events = caller_events(&mut events, &caller, &types).await;
+    let ring_time: u32 = events["AgentRingNoAnswer"]["RingTime"].parse().unwrap();
+    assert!(ring_time >= 900, "rang for {ring_time} ms");
+}
+
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn queue_reports_a_caller_that_gives_up() {
+    let manager = connect().await;
+    let mut events = manager.all_events_stream().await;
+    let caller = call_queue(&manager, "abandoned").await;
+
+    let types = ["QueueCallerJoin", "QueueCallerAbandon", "QueueCallerLeave"];
+    let events = caller_events(&mut events, &caller, &types).await;
+    assert_eq!(events["QueueCallerAbandon"]["Queue"], "abandoned");
+    assert_eq!(
+        events["QueueCallerAbandon"]["OriginalPosition"],
+        events["QueueCallerJoin"]["Position"]
+    );
+}
+
 // The tests below break the connection with a proxy between the crate and the
 // server, because restarting the server would disturb the other tests.
 
