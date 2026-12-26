@@ -1,0 +1,183 @@
+//! Actions with their own settings, sent with [`Manager::send`](crate::Manager::send).
+
+use crate::{AmiAction, AmiError};
+use std::time::Duration;
+use thiserror::Error;
+use uuid::Uuid;
+
+/// How long to wait for a response when the request does not say.
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// An action to send with [`Manager::send`](crate::Manager::send).
+///
+/// Headers keep their order and can repeat. An `ActionID` is added unless there is one.
+///
+/// ```rust,no_run
+/// # async fn example(manager: asterisk_manager::Manager) {
+/// use asterisk_manager::{ActionRequest, SendError};
+/// use std::time::Duration;
+///
+/// let request = ActionRequest::new("Originate")
+///     .header("Channel", "PJSIP/100")
+///     .header("Context", "default")
+///     .header("Exten", "200")
+///     .header("Priority", "1")
+///     .header("Variable", "CUSTOMER=42")
+///     .header("Variable", "CAMPAIGN=summer")
+///     .timeout(Duration::from_secs(40));
+///
+/// match manager.send(request).await {
+///     Ok(response) => println!("{}", response.response),
+///     // It is safe to try again: the call was not placed.
+///     Err(SendError::NotSent(e)) => println!("not sent: {e}"),
+///     // Trying again could place the call twice.
+///     Err(e) => println!("the call may have been placed: {e}"),
+/// }
+/// # }
+/// ```
+///
+/// Any [`AmiAction`] can be turned into a request:
+///
+/// ```rust
+/// use asterisk_manager::{ActionRequest, AmiAction};
+/// use std::time::Duration;
+///
+/// let request = ActionRequest::from(AmiAction::Ping { action_id: None })
+///     .timeout(Duration::from_secs(2));
+/// ```
+#[derive(Debug, Clone)]
+#[must_use = "a request does nothing until it is sent"]
+pub struct ActionRequest {
+    action: String,
+    headers: Vec<(String, String)>,
+    pub(crate) timeout: Duration,
+}
+
+impl ActionRequest {
+    pub fn new(action: impl Into<String>) -> Self {
+        Self {
+            action: action.into(),
+            headers: Vec::new(),
+            timeout: DEFAULT_TIMEOUT,
+        }
+    }
+
+    pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+    }
+
+    /// Sets how long to wait for the response. The default is 10 seconds.
+    ///
+    /// When the response starts a list of events, waiting for the rest of the
+    /// list can take this long again.
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Returns the message and its ActionID.
+    ///
+    /// AMI has no escaping: a line break ends the header, and a blank line ends
+    /// the action, so a value containing them could add headers or a whole new
+    /// action. They are refused.
+    pub(crate) fn serialize(&self) -> Result<(String, String), AmiError> {
+        let mut message = String::new();
+        push_header(&mut message, "Action", &self.action)?;
+        let mut action_id = None;
+        for (name, value) in &self.headers {
+            push_header(&mut message, name, value)?;
+            if name.eq_ignore_ascii_case("ActionID") {
+                action_id = Some(value.clone());
+            }
+        }
+        let action_id = match action_id {
+            Some(id) => id,
+            None => {
+                let new_id = Uuid::new_v4().to_string();
+                push_header(&mut message, "ActionID", &new_id)?;
+                new_id
+            }
+        };
+        message.push_str("\r\n");
+        Ok((message, action_id))
+    }
+}
+
+impl From<AmiAction> for ActionRequest {
+    fn from(action: AmiAction) -> Self {
+        let (request, action_id) = match action {
+            AmiAction::Login {
+                username,
+                secret,
+                events,
+                action_id,
+            } => {
+                let mut request = Self::new("Login")
+                    .header("Username", username)
+                    .header("Secret", secret);
+                if let Some(events) = events {
+                    request = request.header("Events", events);
+                }
+                (request, action_id)
+            }
+            AmiAction::Logoff { action_id } => (Self::new("Logoff"), action_id),
+            AmiAction::Ping { action_id } => (Self::new("Ping"), action_id),
+            AmiAction::Command { command, action_id } => {
+                (Self::new("Command").header("Command", command), action_id)
+            }
+            AmiAction::Custom {
+                action,
+                params,
+                action_id,
+            } => {
+                let mut request = Self::new(action);
+                request.headers.extend(params);
+                (request, action_id)
+            }
+        };
+        match action_id {
+            Some(id) => request.header("ActionID", id),
+            None => request,
+        }
+    }
+}
+
+/// The errors do not include the value, which can be a secret.
+fn push_header(message: &mut String, name: &str, value: &str) -> Result<(), AmiError> {
+    if name.trim().is_empty() || name.contains([':', '\r', '\n']) {
+        return Err(AmiError::SerializeError(
+            "header name is empty or contains ':' or a line break".to_string(),
+        ));
+    }
+    if value.contains(['\r', '\n']) {
+        return Err(AmiError::SerializeError(format!(
+            "value of header '{name}' contains a line break"
+        )));
+    }
+    message.push_str(&format!("{name}: {value}\r\n"));
+    Ok(())
+}
+
+/// Why [`Manager::send`](crate::Manager::send) did not return a complete response.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum SendError {
+    /// The action did not reach the connection and never will, so sending it
+    /// again cannot run it twice. An [`AmiError::SerializeError`] is permanent:
+    /// sending the same action again always fails.
+    #[error("action not sent: {0}")]
+    NotSent(#[source] AmiError),
+    /// The action was sent, or at least part of it, but a complete response did
+    /// not arrive. **The server may have run it.**
+    #[error("action sent, but there was no complete response: {0}")]
+    NoResponse(#[source] AmiError),
+}
+
+impl From<SendError> for AmiError {
+    fn from(error: SendError) -> Self {
+        match error {
+            SendError::NotSent(e) | SendError::NoResponse(e) => e,
+        }
+    }
+}

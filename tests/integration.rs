@@ -9,7 +9,9 @@
 //! ```
 
 use asterisk_manager::resilient::{connect_resilient, infinite_events_stream, ResilientOptions};
-use asterisk_manager::{AmiAction, AmiError, AmiEvent, AmiResponse, Manager, ManagerOptions};
+use asterisk_manager::{
+    ActionRequest, AmiAction, AmiError, AmiEvent, AmiResponse, Manager, ManagerOptions, SendError,
+};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -300,17 +302,15 @@ async fn originate_sets_every_repeated_variable() {
     let mut events = manager.all_events_stream().await;
     let id = &unique_id();
     let response = manager
-        .send_action_with_headers(
-            "Originate",
-            [
-                ("Channel", "Local/answer@ami-test/n"),
-                ("Application", "Wait"),
-                ("Data", "1"),
-                ("Async", "true"),
-                ("ChannelId", id),
-                ("Variable", "FIRST=456"),
-                ("Variable", "SECOND=a=b: c"),
-            ],
+        .send(
+            ActionRequest::new("Originate")
+                .header("Channel", "Local/answer@ami-test/n")
+                .header("Application", "Wait")
+                .header("Data", "1")
+                .header("Async", "true")
+                .header("ChannelId", id)
+                .header("Variable", "FIRST=456")
+                .header("Variable", "SECOND=a=b: c"),
         )
         .await
         .unwrap();
@@ -800,4 +800,35 @@ async fn dropping_the_manager_closes_a_frozen_connection() {
     // The proxy only notices the close when it reads again.
     proxy.set(Network::Up);
     wait_until_closed(&proxy).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn send_tells_whether_the_action_reached_the_connection() {
+    let proxy = Proxy::start().await;
+    let mut manager = Manager::new();
+    let manager_options = proxy.resilient_options().manager_options;
+    manager.connect_and_login(manager_options).await.unwrap();
+    let request = || ActionRequest::new("QueueStatus").timeout(Duration::from_secs(1));
+
+    let response = manager.send(request()).await.unwrap();
+    assert!(!collected_event_types(&response).is_empty());
+
+    proxy.set(Network::Frozen);
+    let result = manager.send(request()).await;
+    assert!(
+        matches!(result, Err(SendError::NoResponse(AmiError::Timeout))),
+        "unexpected result: {result:?}"
+    );
+
+    proxy.set(Network::Down);
+    eventually("report the loss", async || {
+        !manager.is_authenticated().await
+    })
+    .await;
+    let result = manager.send(request()).await;
+    assert!(
+        matches!(result, Err(SendError::NotSent(AmiError::NotConnected))),
+        "unexpected result: {result:?}"
+    );
 }

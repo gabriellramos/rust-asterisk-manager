@@ -115,23 +115,23 @@ Use the `manager.send_action()` method. It intelligently handles different types
 -   For simple actions like `Ping`, it returns the direct response immediately.
 -   For actions that return a list (e.g., `PJSIPShowEndpoints`), it automatically collects all related events, bundles them into a `CollectedEvents` field in the final `AmiResponse`, and returns after the list is complete.
 
-When an action takes the same header more than once, use `send_action_with_headers`, which also keeps their order:
+Use `send` with an `ActionRequest` to repeat a header, to set a timeout, or to know whether it is safe to try again after an error:
 
 ```rust,no_run
-let response = manager
-    .send_action_with_headers(
-        "Originate",
-        [
-            ("Channel", "PJSIP/100"),
-            ("Context", "default"),
-            ("Exten", "200"),
-            ("Priority", "1"),
-            ("Async", "true"),
-            ("Variable", "CUSTOMER=42"),
-            ("Variable", "CAMPAIGN=summer"),
-        ],
-    )
-    .await?;
+let request = ActionRequest::new("Originate")
+    .header("Channel", "PJSIP/100")
+    .header("Context", "default")
+    .header("Exten", "200")
+    .header("Priority", "1")
+    .header("Variable", "CUSTOMER=42")
+    .header("Variable", "CAMPAIGN=summer")
+    .timeout(Duration::from_secs(40));
+
+match manager.send(request).await {
+    Ok(response) => println!("{}", response.response),
+    Err(SendError::NotSent(e)) => println!("the call was not placed: {e}"),
+    Err(e) => println!("the call may have been placed: {e}"),
+}
 ```
 
 ### Consuming Events

@@ -9,11 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
--   `Manager::send_action_with_headers`, for actions that take the same header more than once, such as several `Variable` headers in `Originate`. Headers keep their order. ([#11](https://github.com/gabriellramos/rust-asterisk-manager/issues/11))
+-   `Manager::send` and `ActionRequest`. A request keeps the order of its headers and can repeat them, such as several `Variable` headers in `Originate` ([#11](https://github.com/gabriellramos/rust-asterisk-manager/issues/11)), and has its own timeout. The error, `SendError`, tells an action that was **not sent**, which is safe to try again, from one that was sent without a complete response, which **may have run**. ([#20](https://github.com/gabriellramos/rust-asterisk-manager/issues/20))
 
 ### Fixed
 
 -   **Dropping a manager or an event stream did not close the connection**: the background tasks kept it open and logged in, along with the heartbeat and the watchdog, so applications that created managers or streams repeatedly accumulated connections. The connection now closes when the last `Manager` and the last stream from `all_events_stream` are dropped, or when the stream from `infinite_events_stream` is. Keep one of them for as long as you need the connection. ([#36](https://github.com/gabriellramos/rust-asterisk-manager/issues/36))
+-   An action that times out while it waits to be written, for example on a frozen connection, is no longer sent later.
+-   Actions that timed out stayed in memory until a response arrived, and could take an event with the same `ActionID`, such as `OriginateResponse`, as their response.
 
 ## [2.1.4] - 2026-12-25
 

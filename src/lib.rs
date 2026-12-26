@@ -99,6 +99,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 use thiserror::Error;
@@ -116,7 +117,10 @@ use tokio_util::sync::CancellationToken;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+mod request;
 pub mod resilient;
+
+pub use request::{ActionRequest, SendError};
 
 #[cfg_attr(feature = "docs", derive(ToSchema))]
 #[derive(Debug, Clone, Serialize)]
@@ -394,10 +398,18 @@ pub struct ManagerOptions {
     pub events: bool,
 }
 
+/// A message on its way to the connection.
+struct Outgoing {
+    message: String,
+    /// Set by whoever comes first: the writer, to send the message, or the
+    /// sender, to give up on it.
+    taken: Arc<AtomicBool>,
+}
+
 struct InnerManager {
     authenticated: bool,
     /// Channel for sending raw AMI messages
-    write_tx: Option<mpsc::Sender<String>>,
+    write_tx: Option<mpsc::Sender<Outgoing>>,
     /// Channel for receiving raw AMI messages
     event_broadcaster: broadcast::Sender<AmiEvent>,
     /// Responders mapped for each action ID
@@ -532,7 +544,7 @@ impl Manager {
 
         let (reader, writer) = stream.into_split();
 
-        let (write_tx, write_rx) = mpsc::channel::<String>(100);
+        let (write_tx, write_rx) = mpsc::channel::<Outgoing>(100);
         let (dispatch_tx, dispatch_rx) = mpsc::channel::<String>(1024);
 
         let connection_id = {
@@ -606,157 +618,89 @@ impl Manager {
         }
     }
 
-    pub async fn send_action(&self, mut action: AmiAction) -> Result<AmiResponse, AmiError> {
-        let action_id = get_or_set_action_id(&mut action);
-        self.send_message(serialize_ami_action(&action)?, action_id)
-            .await
+    /// Sends an action, and waits up to 10 seconds for the response.
+    ///
+    /// The error does not tell whether the action was sent: see [`send`](Self::send).
+    pub async fn send_action(&self, action: AmiAction) -> Result<AmiResponse, AmiError> {
+        Ok(self.send(action).await?)
     }
 
-    /// Sends any action, with headers that can repeat and keep their order.
+    /// Sends an action with its own timeout, and tells whether it was sent when it fails.
     ///
-    /// Use it when an action accepts the same header more than once, such as
-    /// `Variable` in `Originate`, which [`AmiAction::Custom`] cannot express.
-    /// Responses and event lists work as in [`send_action`](Self::send_action).
-    /// An `ActionID` is added unless `headers` has one.
-    ///
-    /// ```rust,no_run
-    /// # async fn example(manager: asterisk_manager::Manager) -> Result<(), asterisk_manager::AmiError> {
-    /// let response = manager
-    ///     .send_action_with_headers(
-    ///         "Originate",
-    ///         [
-    ///             ("Channel", "PJSIP/100"),
-    ///             ("Context", "default"),
-    ///             ("Exten", "200"),
-    ///             ("Priority", "1"),
-    ///             ("Async", "true"),
-    ///             ("Variable", "CUSTOMER=42"),
-    ///             ("Variable", "CAMPAIGN=summer"),
-    ///         ],
-    ///     )
-    ///     .await?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub async fn send_action_with_headers<K, V>(
-        &self,
-        action: &str,
-        headers: impl IntoIterator<Item = (K, V)>,
-    ) -> Result<AmiResponse, AmiError>
-    where
-        K: AsRef<str>,
-        V: AsRef<str>,
-    {
-        let mut message = String::new();
-        push_header(&mut message, "Action", action)?;
-        let mut action_id = None;
-        for (name, value) in headers {
-            let (name, value) = (name.as_ref(), value.as_ref());
-            if name.eq_ignore_ascii_case("ActionID") {
-                action_id = Some(value.to_string());
-            }
-            push_header(&mut message, name, value)?;
+    /// See [`ActionRequest`] for an example.
+    pub async fn send(&self, request: impl Into<ActionRequest>) -> Result<AmiResponse, SendError> {
+        let request = request.into();
+        let (message, action_id) = request.serialize().map_err(SendError::NotSent)?;
+        let mut stream = self.all_events_stream().await;
+
+        let response = self
+            .send_message(message, &action_id, request.timeout)
+            .await?;
+        if response.fields.get("EventList").and_then(|v| v.as_str()) != Some("start") {
+            return Ok(response);
         }
-        let action_id = match action_id {
-            Some(id) => id,
-            None => {
-                let new_id = Uuid::new_v4().to_string();
-                push_header(&mut message, "ActionID", &new_id)?;
-                new_id
-            }
-        };
-        message.push_str("\r\n");
-        self.send_message(message, action_id).await
+
+        let events = timeout(request.timeout, collect_events(&mut stream, &action_id))
+            .await
+            .unwrap_or(Err(AmiError::Timeout))
+            .and_then(|events| Ok(serde_json::to_value(events)?))
+            .map_err(SendError::NoResponse)?;
+        let mut fields = response.fields;
+        fields.insert("CollectedEvents".to_string(), events);
+        Ok(AmiResponse {
+            response: response.response,
+            action_id: response.action_id,
+            message: Some("Successfully collected events.".to_string()),
+            command_output: None,
+            fields,
+        })
     }
 
-    /// Sends a serialized action and waits for its response, and for its events
-    /// when the response starts a list.
+    /// Sends a serialized action and waits for its response.
     async fn send_message(
         &self,
         message: String,
-        action_id: String,
-    ) -> Result<AmiResponse, AmiError> {
-        let mut stream = self.all_events_stream().await;
-
-        let initial_response = self.send_initial_request(message, &action_id).await?;
-
-        if initial_response
-            .fields
-            .get("EventList")
-            .and_then(|v| v.as_str())
-            == Some("start")
-        {
-            let mut collected_events = Vec::new();
-
-            let collection_result = tokio::time::timeout(Duration::from_secs(10), async {
-                use tokio_stream::StreamExt;
-                loop {
-                    let event = match stream.next().await {
-                        Some(Ok(event)) => event,
-                        // Some of the lost events may belong to this list.
-                        Some(Err(BroadcastStreamRecvError::Lagged(count))) => {
-                            return Err(broadcast::error::RecvError::Lagged(count).into());
-                        }
-                        None => return Err(AmiError::ConnectionClosed),
-                    };
-                    if let AmiEvent::UnknownEvent { event_type, fields } = &event {
-                        if fields.get("ActionID").map(|id| id.as_str()) == Some(&action_id) {
-                            if event_type.ends_with("Complete") {
-                                return Ok(());
-                            }
-                            collected_events.push(event.clone());
-                        }
-                    }
-                }
-            })
-            .await;
-
-            collection_result.map_err(|_| AmiError::Timeout)??;
-
-            let mut final_fields = initial_response.fields;
-            final_fields.insert(
-                "CollectedEvents".to_string(),
-                serde_json::to_value(&collected_events)?,
-            );
-
-            Ok(AmiResponse {
-                response: initial_response.response,
-                action_id: initial_response.action_id,
-                message: Some("Successfully collected events.".to_string()),
-                command_output: None,
-                fields: final_fields,
-            })
-        } else {
-            Ok(initial_response)
-        }
-    }
-
-    async fn send_initial_request(
-        &self,
-        message: String,
         action_id: &str,
-    ) -> Result<AmiResponse, AmiError> {
+        time_limit: Duration,
+    ) -> Result<AmiResponse, SendError> {
         let (tx, rx) = oneshot::channel();
-
-        {
+        let writer = {
             let mut inner = self.inner.lock().await;
-            if inner.write_tx.is_none() {
-                return Err(AmiError::NotConnected);
-            }
+            let Some(writer) = inner.write_tx.clone() else {
+                return Err(SendError::NotSent(AmiError::NotConnected));
+            };
+            // Left behind by callers that stopped waiting.
+            inner.pending_responses.retain(|_, tx| !tx.is_closed());
             inner.pending_responses.insert(action_id.to_string(), tx);
-            let writer = inner.write_tx.as_ref().unwrap();
-            if writer.send(message).await.is_err() {
-                inner.pending_responses.remove(action_id);
+            writer
+        };
+
+        let taken = Arc::new(AtomicBool::new(false));
+        let outgoing = Outgoing {
+            message,
+            taken: taken.clone(),
+        };
+        let response = timeout(time_limit, async {
+            if writer.send(outgoing).await.is_err() {
                 return Err(AmiError::ConnectionClosed);
             }
-        }
+            rx.await
+                .unwrap_or_else(|_| Err(AmiError::ChannelError("Responder dropped".to_string())))
+        })
+        .await
+        .unwrap_or(Err(AmiError::Timeout));
 
-        match timeout(Duration::from_secs(10), rx).await {
-            Ok(Ok(Ok(resp))) => Ok(resp),
-            Ok(Ok(Err(e))) => Err(e),
-            Ok(Err(_)) => Err(AmiError::ChannelError("Responder dropped".to_string())),
-            Err(_) => Err(AmiError::Timeout),
+        if response.is_err() {
+            let mut inner = self.inner.lock().await;
+            inner.pending_responses.retain(|_, tx| !tx.is_closed());
         }
+        response.map_err(|e| {
+            if taken.swap(true, Ordering::SeqCst) {
+                SendError::NoResponse(e)
+            } else {
+                SendError::NotSent(e)
+            }
+        })
     }
 
     pub async fn disconnect(&self) -> Result<(), AmiError> {
@@ -947,7 +891,7 @@ impl Manager {
 
 fn spawn_writer_task(
     writer: OwnedWriteHalf,
-    write_rx: mpsc::Receiver<String>,
+    write_rx: mpsc::Receiver<Outgoing>,
     stop: CancellationToken,
 ) {
     tokio::spawn(async move {
@@ -958,9 +902,12 @@ fn spawn_writer_task(
     });
 }
 
-async fn write_messages(mut writer: OwnedWriteHalf, mut write_rx: mpsc::Receiver<String>) {
-    while let Some(action_str) = write_rx.recv().await {
-        if writer.write_all(action_str.as_bytes()).await.is_err() {
+async fn write_messages(mut writer: OwnedWriteHalf, mut write_rx: mpsc::Receiver<Outgoing>) {
+    while let Some(outgoing) = write_rx.recv().await {
+        if outgoing.taken.swap(true, Ordering::SeqCst) {
+            continue;
+        }
+        if writer.write_all(outgoing.message.as_bytes()).await.is_err() {
             break;
         }
     }
@@ -1049,7 +996,9 @@ fn spawn_dispatcher_task(
                     let mut inner = inner_arc.lock().await;
 
                     if let Some(action_id) = value_msg.get("ActionID").and_then(|v| v.as_str()) {
-                        if let Some(responder) = inner.pending_responses.remove(action_id) {
+                        // A closed responder means that the caller stopped waiting.
+                        let responder = inner.pending_responses.remove(action_id);
+                        if let Some(responder) = responder.filter(|tx| !tx.is_closed()) {
                             match AmiResponse::deserialize(&value_msg) {
                                 Ok(resp) => {
                                     let _ = responder.send(Ok(resp));
@@ -1137,88 +1086,28 @@ fn parse_ami_protocol_message(raw_data: &str) -> Result<Vec<serde_json::Value>, 
     Ok(messages)
 }
 
-/// Serializes an action, refusing values that would change the message structure.
-///
-/// AMI has no escaping: a line break ends the header, and a blank line ends the
-/// action, so a value containing them could add headers or a whole new action.
-fn serialize_ami_action(action: &AmiAction) -> Result<String, AmiError> {
-    let mut s = String::new();
-    let action_id = match action {
-        AmiAction::Login {
-            username,
-            secret,
-            events,
-            action_id,
-        } => {
-            push_header(&mut s, "Action", "Login")?;
-            push_header(&mut s, "Username", username)?;
-            push_header(&mut s, "Secret", secret)?;
-            if let Some(events) = events {
-                push_header(&mut s, "Events", events)?;
+/// Collects the events of a list until the one that completes it.
+async fn collect_events(
+    stream: &mut (impl Stream<Item = Result<AmiEvent, BroadcastStreamRecvError>> + Unpin),
+    action_id: &str,
+) -> Result<Vec<AmiEvent>, AmiError> {
+    use tokio_stream::StreamExt;
+    let mut collected = Vec::new();
+    loop {
+        let event = match stream.next().await {
+            Some(Ok(event)) => event,
+            // Some of the lost events may belong to this list.
+            Some(Err(BroadcastStreamRecvError::Lagged(count))) => {
+                return Err(broadcast::error::RecvError::Lagged(count).into());
             }
-            action_id
-        }
-        AmiAction::Logoff { action_id } => {
-            push_header(&mut s, "Action", "Logoff")?;
-            action_id
-        }
-        AmiAction::Ping { action_id } => {
-            push_header(&mut s, "Action", "Ping")?;
-            action_id
-        }
-        AmiAction::Command { command, action_id } => {
-            push_header(&mut s, "Action", "Command")?;
-            push_header(&mut s, "Command", command)?;
-            action_id
-        }
-        AmiAction::Custom {
-            action,
-            params,
-            action_id,
-        } => {
-            push_header(&mut s, "Action", action)?;
-            for (name, value) in params {
-                push_header(&mut s, name, value)?;
-            }
-            action_id
-        }
-    };
-    if let Some(id) = action_id {
-        push_header(&mut s, "ActionID", id)?;
-    }
-    s.push_str("\r\n");
-    Ok(s)
-}
-
-/// The errors do not include the value, which can be a secret.
-fn push_header(message: &mut String, name: &str, value: &str) -> Result<(), AmiError> {
-    if name.trim().is_empty() || name.contains([':', '\r', '\n']) {
-        return Err(AmiError::SerializeError(
-            "header name is empty or contains ':' or a line break".to_string(),
-        ));
-    }
-    if value.contains(['\r', '\n']) {
-        return Err(AmiError::SerializeError(format!(
-            "value of header '{name}' contains a line break"
-        )));
-    }
-    message.push_str(&format!("{name}: {value}\r\n"));
-    Ok(())
-}
-
-fn get_or_set_action_id(action: &mut AmiAction) -> String {
-    match action {
-        AmiAction::Login { action_id, .. }
-        | AmiAction::Logoff { action_id }
-        | AmiAction::Ping { action_id }
-        | AmiAction::Command { action_id, .. }
-        | AmiAction::Custom { action_id, .. } => {
-            if let Some(id) = action_id {
-                id.clone()
-            } else {
-                let new_id = Uuid::new_v4().to_string();
-                *action_id = Some(new_id.clone());
-                new_id
+            None => return Err(AmiError::ConnectionClosed),
+        };
+        if let AmiEvent::UnknownEvent { event_type, fields } = &event {
+            if fields.get("ActionID").map(String::as_str) == Some(action_id) {
+                if event_type.ends_with("Complete") {
+                    return Ok(collected);
+                }
+                collected.push(event);
             }
         }
     }
@@ -1228,6 +1117,11 @@ fn get_or_set_action_id(action: &mut AmiAction) -> String {
 mod tests {
     use super::*;
     use tokio_stream::StreamExt;
+
+    fn serialize_ami_action(action: &AmiAction) -> Result<String, AmiError> {
+        let (message, _) = ActionRequest::from(action.clone()).serialize()?;
+        Ok(message)
+    }
 
     #[test]
     fn test_serialize_login_action() {
@@ -2345,7 +2239,7 @@ mod tests {
         assert!(!description.contains("secret"));
     }
 
-    /// Runs `send_action_with_headers` and returns the message it writes and the
+    /// Sends a request with `headers`, and returns the message it writes and the
     /// response it returns for the given ActionID.
     async fn send_headers(headers: Vec<(&'static str, &'static str)>) -> (String, AmiResponse) {
         let manager = Manager::new();
@@ -2355,11 +2249,17 @@ mod tests {
 
         let request = tokio::spawn(async move {
             manager
-                .send_action_with_headers("Originate", headers)
+                .send(
+                    headers
+                        .into_iter()
+                        .fold(ActionRequest::new("Originate"), |request, (name, value)| {
+                            request.header(name, value)
+                        }),
+                )
                 .await
                 .unwrap()
         });
-        let message = write_rx.recv().await.unwrap();
+        let message = write_rx.recv().await.unwrap().message;
         let action_id = message
             .lines()
             .find_map(|line| {
@@ -2379,7 +2279,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_send_action_with_headers_keeps_repeated_headers_in_order() {
+    async fn test_request_keeps_repeated_headers_in_order() {
         let (message, response) = send_headers(vec![
             ("Channel", "PJSIP/100"),
             ("Variable", "B=1"),
@@ -2398,7 +2298,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_send_action_with_headers_uses_the_given_action_id() {
+    async fn test_request_uses_the_given_action_id() {
         let (message, response) =
             send_headers(vec![("actionid", "mine"), ("Channel", "PJSIP/100")]).await;
         assert_eq!(response.action_id.as_deref(), Some("mine"));
@@ -2507,12 +2407,12 @@ mod tests {
         let serialized = serialize_ami_action(&AmiAction::Custom {
             action: "Setvar".to_string(),
             params: HashMap::from([("Variable".to_string(), value.to_string())]),
-            action_id: None,
+            action_id: Some("1".to_string()),
         })
         .unwrap();
         assert_eq!(
             serialized,
-            format!("Action: Setvar\r\nVariable: {value}\r\n\r\n")
+            format!("Action: Setvar\r\nVariable: {value}\r\nActionID: 1\r\n\r\n")
         );
     }
 
@@ -2535,7 +2435,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_send_action_with_headers_rejects_line_breaks() {
+    async fn test_request_rejects_line_breaks() {
         let manager = Manager::new();
         let (write_tx, mut write_rx) = mpsc::channel(1);
         manager.inner.lock().await.write_tx = Some(write_tx);
@@ -2548,13 +2448,108 @@ mod tests {
             ("Ping", "Note", "x\r\n\r\nAction: Logoff"),
             ("Ping", "ActionID", "x\nX: y"),
         ] {
-            let request = manager.send_action_with_headers(action, [(name, value)]);
+            let request = manager.send(ActionRequest::new(action).header(name, value));
             let result = timeout(Duration::from_millis(200), request).await;
             assert!(
-                matches!(result, Ok(Err(AmiError::SerializeError(_)))),
+                matches!(
+                    result,
+                    Ok(Err(SendError::NotSent(AmiError::SerializeError(_))))
+                ),
                 "{action:?} {name:?} {value:?} was not rejected"
             );
         }
         assert!(write_rx.try_recv().is_err());
+    }
+
+    fn ping(id: &str) -> ActionRequest {
+        ActionRequest::new("Ping")
+            .header("ActionID", id)
+            .timeout(Duration::from_millis(100))
+    }
+
+    #[tokio::test]
+    async fn test_action_that_expires_in_the_queue_is_never_sent() {
+        let manager = Manager::new();
+        let (write_tx, mut write_rx) = mpsc::channel(1);
+        manager.inner.lock().await.write_tx = Some(write_tx);
+
+        // Nothing takes messages from the queue, which only has room for the first.
+        for id in ["queued", "no-room"] {
+            let result = manager.send(ping(id)).await;
+            assert!(matches!(result, Err(SendError::NotSent(AmiError::Timeout))));
+        }
+        assert!(manager.inner.lock().await.pending_responses.is_empty());
+
+        // The writer must skip it.
+        let queued = write_rx.recv().await.unwrap();
+        assert!(queued.taken.load(Ordering::SeqCst));
+        assert!(write_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn test_writer_skips_messages_that_expired() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap());
+        let (client, server) = tokio::join!(client, listener.accept());
+        let (_reader, writer) = client.unwrap().into_split();
+        let (write_tx, write_rx) = mpsc::channel(2);
+        for (message, taken) in [("expired", true), ("current", false)] {
+            let outgoing = Outgoing {
+                message: message.to_string(),
+                taken: Arc::new(AtomicBool::new(taken)),
+            };
+            write_tx.send(outgoing).await.ok().unwrap();
+        }
+        drop(write_tx);
+        write_messages(writer, write_rx).await;
+
+        let mut received = String::new();
+        let mut server = server.unwrap().0;
+        tokio::io::AsyncReadExt::read_to_string(&mut server, &mut received)
+            .await
+            .unwrap();
+        assert_eq!(received, "current");
+    }
+
+    #[tokio::test]
+    async fn test_action_without_response_may_have_run() {
+        let manager = Manager::new();
+        let (write_tx, mut write_rx) = mpsc::channel::<Outgoing>(1);
+        manager.inner.lock().await.write_tx = Some(write_tx);
+        let dispatch_tx = spawn_test_dispatcher(manager.inner.clone());
+        let mut events = manager.all_events_stream().await;
+
+        let (result, _) = tokio::join!(manager.send(ping("late")), async {
+            let outgoing = write_rx.recv().await.unwrap();
+            outgoing.taken.store(true, Ordering::SeqCst);
+        });
+        assert!(matches!(
+            result,
+            Err(SendError::NoResponse(AmiError::Timeout))
+        ));
+        assert!(manager.inner.lock().await.pending_responses.is_empty());
+
+        // Events of the action still arrive.
+        dispatch_tx
+            .send("Event: OriginateResponse\r\nActionID: late\r\n\r\n".to_string())
+            .await
+            .unwrap();
+        let event = timeout(Duration::from_secs(2), events.next()).await;
+        assert!(matches!(event, Ok(Some(Ok(AmiEvent::UnknownEvent { .. })))));
+    }
+
+    #[tokio::test]
+    async fn test_action_refused_before_sending_is_not_sent() {
+        let manager = Manager::new();
+        let result = manager.send(ping("offline")).await;
+        assert!(matches!(
+            result,
+            Err(SendError::NotSent(AmiError::NotConnected))
+        ));
+        let result = manager.send(ActionRequest::new("Ping\r\n")).await;
+        assert!(matches!(
+            result,
+            Err(SendError::NotSent(AmiError::SerializeError(_)))
+        ));
     }
 }
