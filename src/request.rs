@@ -1,6 +1,6 @@
 //! Actions with their own settings, sent with [`Manager::send`](crate::Manager::send).
 
-use crate::{AmiAction, AmiError};
+use crate::{AmiAction, AmiError, AmiResponse};
 use std::time::Duration;
 use thiserror::Error;
 use uuid::Uuid;
@@ -27,7 +27,9 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 ///     .timeout(Duration::from_secs(40));
 ///
 /// match manager.send(request).await {
-///     Ok(response) => println!("{}", response.response),
+///     Ok(_) => println!("calling"),
+///     // For example, when the extension does not exist.
+///     Err(SendError::Refused(response)) => println!("refused: {:?}", response.message),
 ///     // It is safe to try again: the call was not placed.
 ///     Err(SendError::NotSent(e)) => println!("not sent: {e}"),
 ///     // Trying again could place the call twice.
@@ -159,7 +161,7 @@ fn push_header(message: &mut String, name: &str, value: &str) -> Result<(), AmiE
     Ok(())
 }
 
-/// Why [`Manager::send`](crate::Manager::send) did not return a complete response.
+/// Why an action sent with [`Manager::send`](crate::Manager::send) failed.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum SendError {
@@ -172,12 +174,20 @@ pub enum SendError {
     /// not arrive. **The server may have run it.**
     #[error("action sent, but there was no complete response: {0}")]
     NoResponse(#[source] AmiError),
+    /// The server answered with `Response: Error`. The reason is usually in
+    /// [`message`](AmiResponse::message).
+    ///
+    /// This does not always mean that nothing happened: an `Originate` that is
+    /// not `Async` also ends this way when the call is placed and not answered.
+    #[error("action refused: {}", .0.message.as_deref().unwrap_or("no reason given"))]
+    Refused(AmiResponse),
 }
 
 impl From<SendError> for AmiError {
     fn from(error: SendError) -> Self {
         match error {
             SendError::NotSent(e) | SendError::NoResponse(e) => e,
+            SendError::Refused(response) => AmiError::ActionFailed { response },
         }
     }
 }

@@ -620,12 +620,18 @@ impl Manager {
 
     /// Sends an action, and waits up to 10 seconds for the response.
     ///
-    /// The error does not tell whether the action was sent: see [`send`](Self::send).
+    /// **An action that the server refuses is `Ok`**, with `Error` in
+    /// [`response`](AmiResponse::response), and the error does not tell whether
+    /// the action was sent. [`send`](Self::send) reports both as errors.
     pub async fn send_action(&self, action: AmiAction) -> Result<AmiResponse, AmiError> {
-        Ok(self.send(action).await?)
+        match self.send(action).await {
+            Err(SendError::Refused(response)) => Ok(response),
+            result => Ok(result?),
+        }
     }
 
-    /// Sends an action with its own timeout, and tells whether it was sent when it fails.
+    /// Sends an action with its own timeout. The error tells whether it was
+    /// refused, not sent, or left without a response.
     ///
     /// See [`ActionRequest`] for an example.
     pub async fn send(&self, request: impl Into<ActionRequest>) -> Result<AmiResponse, SendError> {
@@ -636,6 +642,9 @@ impl Manager {
         let response = self
             .send_message(message, &action_id, request.timeout)
             .await?;
+        if response.response.eq_ignore_ascii_case("Error") {
+            return Err(SendError::Refused(response));
+        }
         if response.fields.get("EventList").and_then(|v| v.as_str()) != Some("start") {
             return Ok(response);
         }
