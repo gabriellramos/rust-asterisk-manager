@@ -166,18 +166,20 @@ async fn command_returns_every_output_line() {
     }
 }
 
-/// Documents the 2.x behavior: a refused action is `Ok`, so callers must check
-/// the `response` field.
 #[tokio::test]
 #[ignore = "requires a running Asterisk server"]
-async fn refused_action_is_returned_as_ok_with_error_response() {
-    let response = connect()
-        .await
-        .send_action(custom("NoSuchAction", &[]))
-        .await
-        .unwrap();
+async fn refused_action_is_an_error_only_in_send() {
+    let manager = connect().await;
+    let action = custom("Hangup", &[("Channel", "PJSIP/no-such-channel")]);
+
+    let response = manager.send_action(action.clone()).await.unwrap();
     assert_eq!(response.response, "Error");
-    assert!(response.message.is_some());
+    let reason = response.message.unwrap();
+
+    match manager.send(action).await {
+        Err(SendError::Refused(response)) => assert_eq!(response.message, Some(reason)),
+        result => panic!("unexpected result: {result:?}"),
+    }
 }
 
 #[tokio::test]
@@ -412,6 +414,33 @@ async fn busy_sip_phone_is_reported_in_the_hangup_cause() {
     })
     .await;
     assert_eq!(response, "Failure");
+}
+
+/// The phone rang, so `Refused` does not mean that nothing happened.
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn call_that_fails_without_async_is_refused() {
+    let manager = connect().await;
+    let mut events = manager.all_events_stream().await;
+    let id = &unique_id();
+    let result = manager
+        .send(
+            ActionRequest::new("Originate")
+                .header("Channel", "PJSIP/sipp-busy")
+                .header("Application", "Wait")
+                .header("Data", "1")
+                .header("ChannelId", id),
+        )
+        .await;
+    assert!(
+        matches!(result, Err(SendError::Refused(_))),
+        "unexpected result: {result:?}"
+    );
+    wait_for(&mut events, |event| match event {
+        AmiEvent::Hangup(data) if data.uniqueid == *id => data.cause.clone(),
+        _ => None,
+    })
+    .await;
 }
 
 #[tokio::test]
