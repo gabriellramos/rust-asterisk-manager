@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+-   `Manager::send_action_with_headers`, for actions that take the same header more than once, such as several `Variable` headers in `Originate`. Headers keep their order. ([#11](https://github.com/gabriellramos/rust-asterisk-manager/issues/11))
+
 ## [2.1.4] - 2026-12-25
 
 ### Security
