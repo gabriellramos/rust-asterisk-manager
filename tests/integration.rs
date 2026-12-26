@@ -8,7 +8,10 @@
 //! docker compose -f tests/asterisk/docker-compose.yml run --rm --build tests
 //! ```
 
-use asterisk_manager::resilient::{connect_resilient, infinite_events_stream, ResilientOptions};
+use asterisk_manager::resilient::{
+    connect_resilient, connect_resilient_with_backoff, infinite_events_stream,
+    infinite_events_stream_with_backoff, Backoff, ResilientMetrics, ResilientOptions,
+};
 use asterisk_manager::{
     ActionRequest, AmiAction, AmiError, AmiEvent, AmiResponse, Manager, ManagerOptions, SendError,
 };
@@ -860,4 +863,73 @@ async fn send_tells_whether_the_action_reached_the_connection() {
         matches!(result, Err(SendError::NotSent(AmiError::NotConnected))),
         "unexpected result: {result:?}"
     );
+}
+
+fn short_backoff() -> Backoff {
+    Backoff::new(Duration::from_millis(200), Duration::from_millis(800))
+}
+
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn event_stream_with_backoff_waits_between_attempts() {
+    let proxy = Proxy::start().await;
+    let metrics = ResilientMetrics::new();
+    let options = ResilientOptions {
+        metrics: Some(metrics.clone()),
+        ..proxy.resilient_options()
+    };
+    let stream = infinite_events_stream_with_backoff(options, short_backoff()).await;
+    let mut events = Box::pin(stream.unwrap());
+
+    proxy.set(Network::Down);
+    wait_for_connection_lost(&mut events).await;
+    let recover = async {
+        sleep(Duration::from_secs(3)).await;
+        // At least 100, 200 and 400 ms, and then 400 ms each time.
+        let attempts = metrics.reconnection_attempts.load(Ordering::SeqCst);
+        assert!((3..=9).contains(&attempts), "{attempts} attempts");
+        proxy.set(Network::Up);
+    };
+    tokio::join!(recover, wait_until_events_flow(&mut events));
+}
+
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn event_stream_with_a_limit_of_attempts_ends_with_an_error() {
+    let proxy = Proxy::start().await;
+    let backoff = short_backoff().max_attempts(3);
+    let stream = infinite_events_stream_with_backoff(proxy.resilient_options(), backoff).await;
+    let mut events = Box::pin(stream.unwrap());
+
+    proxy.set(Network::Down);
+    wait_for_connection_lost(&mut events).await;
+    let last = timeout(EVENT_TIMEOUT, events.next()).await.unwrap();
+    assert!(matches!(last, Some(Err(_))), "unexpected: {last:?}");
+    assert!(events.next().await.is_none());
+}
+
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn manager_with_backoff_reconnects_until_the_limit_of_attempts() {
+    let proxy = Proxy::start().await;
+    let backoff = short_backoff().max_attempts(3);
+    let manager = connect_resilient_with_backoff(proxy.resilient_options(), backoff)
+        .await
+        .unwrap();
+
+    // Shorter than three attempts.
+    proxy.set(Network::Down);
+    eventually("report the loss", async || {
+        !manager.is_authenticated().await
+    })
+    .await;
+    proxy.set(Network::Up);
+    eventually("reconnect", async || manager.is_authenticated().await).await;
+
+    // Longer than three attempts, which wait up to a second each for the watchdog.
+    proxy.set(Network::Down);
+    sleep(Duration::from_secs(7)).await;
+    proxy.set(Network::Up);
+    sleep(Duration::from_secs(3)).await;
+    assert!(!manager.is_authenticated().await);
 }

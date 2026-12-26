@@ -121,6 +121,7 @@ mod request;
 pub mod resilient;
 
 pub use request::{ActionRequest, SendError};
+use resilient::Backoff;
 
 #[cfg_attr(feature = "docs", derive(ToSchema))]
 #[derive(Debug, Clone, Serialize)]
@@ -822,6 +823,15 @@ impl Manager {
         options: ManagerOptions,
         interval_secs: u64,
     ) -> Result<(), AmiError> {
+        self.spawn_watchdog(options, interval_secs, None).await
+    }
+
+    pub(crate) async fn spawn_watchdog(
+        &self,
+        options: ManagerOptions,
+        interval_secs: u64,
+        backoff: Option<Backoff>,
+    ) -> Result<(), AmiError> {
         let mut inner = self.inner.lock().await;
         let instance_id = inner.instance_id.clone();
 
@@ -845,7 +855,7 @@ impl Manager {
             options.port
         );
 
-        let manager = self.downgrade();
+        let weak_manager = self.downgrade();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
             log::debug!(
@@ -856,6 +866,7 @@ impl Manager {
                 options.host,
                 options.port
             );
+            let mut failures = 0;
             loop {
                 tokio::select! {
                     _ = token.cancelled() => {
@@ -863,8 +874,17 @@ impl Manager {
                         break;
                     }
                     _ = interval.tick() => {
-                        let Some(manager) = manager.upgrade() else { break };
+                        let Some(manager) = weak_manager.upgrade() else { break };
                         if !manager.is_authenticated().await {
+                            if let Some(backoff) = &backoff {
+                                // Do not keep the manager in use while waiting.
+                                drop(manager);
+                                tokio::select! {
+                                    _ = token.cancelled() => break,
+                                    _ = tokio::time::sleep(backoff.delay(failures)) => {}
+                                }
+                            }
+                            let Some(manager) = weak_manager.upgrade() else { break };
                             log::debug!(
                                 "[{}] Watchdog attempting reconnection to '{}'@{}:{}...",
                                 instance_id,
@@ -872,6 +892,7 @@ impl Manager {
                             );
                             match manager.connect(options.clone(), &token).await {
                                 Ok(_) => {
+                                    failures = 0;
                                     log::info!(
                                         "[{}] Watchdog reconnection successful to '{}'@{}:{}",
                                         instance_id,
@@ -884,6 +905,13 @@ impl Manager {
                                         instance_id,
                                         options.username, options.host, options.port, e
                                     );
+                                    failures = failures.saturating_add(1);
+                                    if backoff.as_ref().is_some_and(|b| b.gives_up_after(failures)) {
+                                        log::error!(
+                                            "[{instance_id}] Watchdog giving up after {failures} attempts: {e}"
+                                        );
+                                        break;
+                                    }
                                 }
                             }
                         } else {
