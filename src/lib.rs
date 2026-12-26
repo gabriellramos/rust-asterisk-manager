@@ -98,7 +98,9 @@ use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, Weak};
+use std::task::{Context, Poll};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -412,9 +414,61 @@ struct InnerManager {
     instance_id: String,
 }
 
+/// An AMI connection.
+///
+/// Clones share the same connection. It closes after [`disconnect`](Self::disconnect),
+/// or when the last clone and the last stream from
+/// [`all_events_stream`](Self::all_events_stream) are dropped.
 #[derive(Clone)]
 pub struct Manager {
     pub(crate) inner: Arc<Mutex<InnerManager>>,
+    in_use: Arc<InUse>,
+}
+
+/// Shared by the managers and event streams of the application. Dropping the
+/// last one stops the background tasks, which only have a [`WeakManager`].
+struct InUse {
+    stop: CancellationToken,
+}
+
+impl Drop for InUse {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+/// What the background tasks use, so that they do not keep the connection open.
+struct WeakManager {
+    inner: Arc<Mutex<InnerManager>>,
+    in_use: Weak<InUse>,
+}
+
+impl WeakManager {
+    fn upgrade(&self) -> Option<Manager> {
+        Some(Manager {
+            inner: self.inner.clone(),
+            in_use: self.in_use.upgrade()?,
+        })
+    }
+
+    async fn connection_lost(&self, connection_id: u64, error: String) {
+        if let Some(manager) = self.upgrade() {
+            manager.connection_lost(connection_id, error).await;
+        }
+    }
+}
+
+struct EventStream {
+    events: BroadcastStream<AmiEvent>,
+    _in_use: Arc<InUse>,
+}
+
+impl Stream for EventStream {
+    type Item = Result<AmiEvent, BroadcastStreamRecvError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.events).poll_next(cx)
+    }
 }
 
 impl Default for Manager {
@@ -445,6 +499,16 @@ impl Manager {
         };
         Self {
             inner: Arc::new(Mutex::new(inner)),
+            in_use: Arc::new(InUse {
+                stop: CancellationToken::new(),
+            }),
+        }
+    }
+
+    fn downgrade(&self) -> WeakManager {
+        WeakManager {
+            inner: self.inner.clone(),
+            in_use: Arc::downgrade(&self.in_use),
         }
     }
 
@@ -481,8 +545,15 @@ impl Manager {
             inner.connection_id
         };
 
-        spawn_writer_task(writer, write_rx);
-        spawn_reader_task(reader, dispatch_tx, self.clone(), connection_id);
+        let stop = &self.in_use.stop;
+        spawn_writer_task(writer, write_rx, stop.clone());
+        spawn_reader_task(
+            reader,
+            dispatch_tx,
+            self.downgrade(),
+            connection_id,
+            stop.clone(),
+        );
         let dispatcher = spawn_dispatcher_task(self.inner.clone(), dispatch_rx);
 
         let login_action = AmiAction::Login {
@@ -714,7 +785,10 @@ impl Manager {
         &self,
     ) -> impl Stream<Item = Result<AmiEvent, BroadcastStreamRecvError>> + Send + Unpin {
         let inner = self.inner.lock().await;
-        BroadcastStream::new(inner.event_broadcaster.subscribe())
+        EventStream {
+            events: BroadcastStream::new(inner.event_broadcaster.subscribe()),
+            _in_use: self.in_use.clone(),
+        }
     }
 
     /// Start heartbeat with default interval (30 seconds). Kept for backwards compatibility.
@@ -733,12 +807,12 @@ impl Manager {
             token.cancel();
         }
 
-        let token = CancellationToken::new();
+        let token = self.in_use.stop.child_token();
         inner.heartbeat_token = Some(token.clone());
 
         log::debug!("[{instance_id}] Starting heartbeat task (interval={interval_secs}s)");
 
-        let manager = self.clone();
+        let manager = self.downgrade();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
             log::debug!("[{instance_id}] Heartbeat task started");
@@ -749,6 +823,7 @@ impl Manager {
                         break;
                     }
                     _ = interval.tick() => {
+                        let Some(manager) = manager.upgrade() else { break };
                         let connection_id = {
                             let inner = manager.inner.lock().await;
                             inner.authenticated.then_some(inner.connection_id)
@@ -805,7 +880,7 @@ impl Manager {
             token.cancel();
         }
 
-        let token = CancellationToken::new();
+        let token = self.in_use.stop.child_token();
         inner.watchdog_token = Some(token.clone());
 
         log::debug!(
@@ -817,7 +892,7 @@ impl Manager {
             options.port
         );
 
-        let manager = self.clone();
+        let manager = self.downgrade();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
             log::debug!(
@@ -835,6 +910,7 @@ impl Manager {
                         break;
                     }
                     _ = interval.tick() => {
+                        let Some(manager) = manager.upgrade() else { break };
                         if !manager.is_authenticated().await {
                             log::debug!(
                                 "[{}] Watchdog attempting reconnection to '{}'@{}:{}...",
@@ -869,73 +945,97 @@ impl Manager {
     }
 }
 
-fn spawn_writer_task(mut writer: OwnedWriteHalf, mut write_rx: mpsc::Receiver<String>) {
+fn spawn_writer_task(
+    writer: OwnedWriteHalf,
+    write_rx: mpsc::Receiver<String>,
+    stop: CancellationToken,
+) {
     tokio::spawn(async move {
-        while let Some(action_str) = write_rx.recv().await {
-            if writer.write_all(action_str.as_bytes()).await.is_err() {
-                break;
-            }
+        tokio::select! {
+            _ = stop.cancelled() => {}
+            _ = write_messages(writer, write_rx) => {}
         }
     });
+}
+
+async fn write_messages(mut writer: OwnedWriteHalf, mut write_rx: mpsc::Receiver<String>) {
+    while let Some(action_str) = write_rx.recv().await {
+        if writer.write_all(action_str.as_bytes()).await.is_err() {
+            break;
+        }
+    }
 }
 
 fn spawn_reader_task(
     reader: OwnedReadHalf,
     dispatch_tx: mpsc::Sender<String>,
-    manager: Manager,
+    manager: WeakManager,
     connection_id: u64,
+    stop: CancellationToken,
 ) {
     tokio::spawn(async move {
-        let mut buf_reader = BufReader::new(reader);
+        tokio::select! {
+            _ = stop.cancelled() => {}
+            _ = read_messages(reader, dispatch_tx, manager, connection_id) => {}
+        }
+    });
+}
+
+async fn read_messages(
+    reader: OwnedReadHalf,
+    dispatch_tx: mpsc::Sender<String>,
+    manager: WeakManager,
+    connection_id: u64,
+) {
+    let mut buf_reader = BufReader::new(reader);
+    loop {
+        let mut message_block = String::new();
         loop {
-            let mut message_block = String::new();
-            loop {
-                let mut line_bytes = Vec::new();
-                match buf_reader.read_until(b'\n', &mut line_bytes).await {
-                    Ok(0) => {
-                        log::warn!(
+            let mut line_bytes = Vec::new();
+            match buf_reader.read_until(b'\n', &mut line_bytes).await {
+                Ok(0) => {
+                    log::warn!(
                             "AMI connection lost during read: EOF from server (server closed the connection)"
                         );
-                        manager
-                            .connection_lost(
-                                connection_id,
-                                "Connection lost during read (EOF from server)".to_string(),
-                            )
-                            .await;
-                        return;
-                    }
-                    Err(e) => {
-                        log::warn!(
-                            "AMI connection lost during read: I/O error reading event stream: {e}"
-                        );
-                        manager
-                            .connection_lost(
-                                connection_id,
-                                format!("Connection lost during read (I/O error: {e})"),
-                            )
-                            .await;
-                        return;
-                    }
-                    Ok(_) => {
-                        let line = String::from_utf8_lossy(&line_bytes);
-                        let is_end = line.as_bytes() == b"\r\n";
-                        message_block.push_str(&line);
-                        if is_end {
-                            break;
-                        }
+                    manager
+                        .connection_lost(
+                            connection_id,
+                            "Connection lost during read (EOF from server)".to_string(),
+                        )
+                        .await;
+                    return;
+                }
+                Err(e) => {
+                    log::warn!(
+                        "AMI connection lost during read: I/O error reading event stream: {e}"
+                    );
+                    manager
+                        .connection_lost(
+                            connection_id,
+                            format!("Connection lost during read (I/O error: {e})"),
+                        )
+                        .await;
+                    return;
+                }
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&line_bytes);
+                    let is_end = line.as_bytes() == b"\r\n";
+                    message_block.push_str(&line);
+                    if is_end {
+                        break;
                     }
                 }
             }
-
-            if !message_block.trim().is_empty() && dispatch_tx.send(message_block).await.is_err() {
-                log::warn!("AMI connection lost: dispatcher channel closed (dispatcher task is no longer receiving)");
-                manager
-                    .connection_lost(connection_id, "Dispatcher channel closed".to_string())
-                    .await;
-                break;
-            }
         }
-    });
+
+        if !message_block.trim().is_empty() && dispatch_tx.send(message_block).await.is_err() {
+            log::warn!("AMI connection lost: dispatcher channel closed (dispatcher task is no longer receiving)");
+            manager
+                .connection_lost(connection_id, "Dispatcher channel closed".to_string())
+                .await;
+            break;
+        }
+    }
 }
 
 fn spawn_dispatcher_task(
@@ -2062,7 +2162,13 @@ mod tests {
             inner.event_broadcaster.subscribe()
         };
 
-        spawn_reader_task(read_half, dispatch_tx, manager, 1);
+        spawn_reader_task(
+            read_half,
+            dispatch_tx,
+            manager.downgrade(),
+            1,
+            CancellationToken::new(),
+        );
 
         let mut block = Vec::new();
         block.extend_from_slice(b"Event: Newexten\r\n");
