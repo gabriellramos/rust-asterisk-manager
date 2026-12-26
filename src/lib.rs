@@ -656,49 +656,6 @@ impl Manager {
         })
     }
 
-    /// Sends any action, with headers that can repeat and keep their order.
-    ///
-    /// Use it when an action accepts the same header more than once, such as
-    /// `Variable` in `Originate`, which [`AmiAction::Custom`] cannot express.
-    /// Responses and event lists work as in [`send_action`](Self::send_action).
-    /// An `ActionID` is added unless `headers` has one.
-    ///
-    /// ```rust,no_run
-    /// # async fn example(manager: asterisk_manager::Manager) -> Result<(), asterisk_manager::AmiError> {
-    /// let response = manager
-    ///     .send_action_with_headers(
-    ///         "Originate",
-    ///         [
-    ///             ("Channel", "PJSIP/100"),
-    ///             ("Context", "default"),
-    ///             ("Exten", "200"),
-    ///             ("Priority", "1"),
-    ///             ("Async", "true"),
-    ///             ("Variable", "CUSTOMER=42"),
-    ///             ("Variable", "CAMPAIGN=summer"),
-    ///         ],
-    ///     )
-    ///     .await?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub async fn send_action_with_headers<K, V>(
-        &self,
-        action: &str,
-        headers: impl IntoIterator<Item = (K, V)>,
-    ) -> Result<AmiResponse, AmiError>
-    where
-        K: AsRef<str>,
-        V: AsRef<str>,
-    {
-        let request = headers
-            .into_iter()
-            .fold(ActionRequest::new(action), |request, (name, value)| {
-                request.header(name.as_ref(), value.as_ref())
-            });
-        Ok(self.send(request).await?)
-    }
-
     /// Sends a serialized action and waits for its response.
     async fn send_message(
         &self,
@@ -2282,7 +2239,7 @@ mod tests {
         assert!(!description.contains("secret"));
     }
 
-    /// Runs `send_action_with_headers` and returns the message it writes and the
+    /// Sends a request with `headers`, and returns the message it writes and the
     /// response it returns for the given ActionID.
     async fn send_headers(headers: Vec<(&'static str, &'static str)>) -> (String, AmiResponse) {
         let manager = Manager::new();
@@ -2292,7 +2249,13 @@ mod tests {
 
         let request = tokio::spawn(async move {
             manager
-                .send_action_with_headers("Originate", headers)
+                .send(
+                    headers
+                        .into_iter()
+                        .fold(ActionRequest::new("Originate"), |request, (name, value)| {
+                            request.header(name, value)
+                        }),
+                )
                 .await
                 .unwrap()
         });
@@ -2316,7 +2279,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_send_action_with_headers_keeps_repeated_headers_in_order() {
+    async fn test_request_keeps_repeated_headers_in_order() {
         let (message, response) = send_headers(vec![
             ("Channel", "PJSIP/100"),
             ("Variable", "B=1"),
@@ -2335,7 +2298,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_send_action_with_headers_uses_the_given_action_id() {
+    async fn test_request_uses_the_given_action_id() {
         let (message, response) =
             send_headers(vec![("actionid", "mine"), ("Channel", "PJSIP/100")]).await;
         assert_eq!(response.action_id.as_deref(), Some("mine"));
@@ -2472,7 +2435,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_send_action_with_headers_rejects_line_breaks() {
+    async fn test_request_rejects_line_breaks() {
         let manager = Manager::new();
         let (write_tx, mut write_rx) = mpsc::channel(1);
         manager.inner.lock().await.write_tx = Some(write_tx);
@@ -2485,10 +2448,13 @@ mod tests {
             ("Ping", "Note", "x\r\n\r\nAction: Logoff"),
             ("Ping", "ActionID", "x\nX: y"),
         ] {
-            let request = manager.send_action_with_headers(action, [(name, value)]);
+            let request = manager.send(ActionRequest::new(action).header(name, value));
             let result = timeout(Duration::from_millis(200), request).await;
             assert!(
-                matches!(result, Ok(Err(AmiError::SerializeError(_)))),
+                matches!(
+                    result,
+                    Ok(Err(SendError::NotSent(AmiError::SerializeError(_))))
+                ),
                 "{action:?} {name:?} {value:?} was not rejected"
             );
         }
