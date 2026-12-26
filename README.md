@@ -115,7 +115,7 @@ Use the `manager.send_action()` method. It intelligently handles different types
 -   For simple actions like `Ping`, it returns the direct response immediately.
 -   For actions that return a list (e.g., `PJSIPShowEndpoints`), it automatically collects all related events, bundles them into a `CollectedEvents` field in the final `AmiResponse`, and returns after the list is complete.
 
-Use `send` with an `ActionRequest` to repeat a header, to set a timeout, or to know whether it is safe to try again after an error:
+Use `send` with an `ActionRequest` to repeat a header, to set a timeout, or to handle refusals and failures as errors:
 
 ```rust,no_run
 let request = ActionRequest::new("Originate")
@@ -128,7 +128,9 @@ let request = ActionRequest::new("Originate")
     .timeout(Duration::from_secs(40));
 
 match manager.send(request).await {
-    Ok(response) => println!("{}", response.response),
+    Ok(_) => println!("calling"),
+    Err(SendError::Refused(response)) => println!("refused: {:?}", response.message),
+    // Safe to try again
     Err(SendError::NotSent(e)) => println!("the call was not placed: {e}"),
     Err(e) => println!("the call may have been placed: {e}"),
 }

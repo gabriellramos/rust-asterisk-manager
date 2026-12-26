@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
--   `Manager::send` and `ActionRequest`. A request keeps the order of its headers and can repeat them, such as several `Variable` headers in `Originate` ([#11](https://github.com/gabriellramos/rust-asterisk-manager/issues/11)), and has its own timeout. The error, `SendError`, tells an action that was **not sent**, which is safe to try again, from one that was sent without a complete response, which **may have run**. ([#20](https://github.com/gabriellramos/rust-asterisk-manager/issues/20))
+-   `Manager::send` and `ActionRequest`. A request keeps the order of its headers and can repeat them, such as several `Variable` headers in `Originate` ([#11](https://github.com/gabriellramos/rust-asterisk-manager/issues/11)), and has its own timeout. The error, `SendError`, tells an action that was **not sent**, which is safe to try again, from one that was sent without a complete response, which **may have run**. ([#20](https://github.com/gabriellramos/rust-asterisk-manager/issues/20)) An action that the server refuses is also an error, with the full response, while `send_action` still returns it as `Ok`. ([#21](https://github.com/gabriellramos/rust-asterisk-manager/issues/21))
 -   `Backoff`, with `infinite_events_stream_with_backoff` and `connect_resilient_with_backoff`, to wait longer after each failed reconnection, with a random part and an optional limit of attempts. The existing functions keep their fixed delays. ([#24](https://github.com/gabriellramos/rust-asterisk-manager/issues/24))
 
 ### Fixed
