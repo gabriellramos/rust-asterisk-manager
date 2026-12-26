@@ -246,6 +246,13 @@ When the connection is lost, methods like `send_action` will return an `AmiError
 
 For applications that need automatic reconnection without manual implementation, use the `resilient` module described in the previous section. This provides production-ready reconnection logic with heartbeat monitoring and automatic retry mechanisms.
 
+By default, it retries at fixed intervals. When many clients use the same server, prefer a growing delay with a random part, so that they do not all come back at the same moment:
+
+```rust,no_run
+let backoff = Backoff::new(Duration::from_millis(500), Duration::from_secs(30));
+let events = infinite_events_stream_with_backoff(options, backoff).await?;
+```
+
 For complete examples of both approaches, see:
 - **Traditional**: [`examples/actix_web_example.rs`](examples/actix_web_example.rs) - Manual reconnection handling
 - **Resilient**: [`examples/actix_web_resilient_example.rs`](examples/actix_web_resilient_example.rs) - Automatic reconnection

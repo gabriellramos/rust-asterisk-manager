@@ -168,11 +168,87 @@ impl Default for ResilientOptions {
     }
 }
 
+/// How long to wait before each reconnection attempt.
+///
+/// The wait doubles after every failure, up to a maximum. Part of it is random,
+/// so that clients do not all come back at the same moment when a server
+/// restarts. Pass it to [`infinite_events_stream_with_backoff`] or
+/// [`connect_resilient_with_backoff`].
+///
+/// ```rust
+/// use asterisk_manager::resilient::Backoff;
+/// use std::time::Duration;
+///
+/// let backoff = Backoff::new(Duration::from_millis(500), Duration::from_secs(30))
+///     .max_attempts(20);
+/// ```
+#[derive(Debug, Clone)]
+pub struct Backoff {
+    initial: Duration,
+    max: Duration,
+    max_attempts: Option<u32>,
+}
+
+impl Backoff {
+    /// Waits about `initial` before the first attempt, and never more than `max`.
+    pub fn new(initial: Duration, max: Duration) -> Self {
+        Self {
+            initial,
+            max,
+            max_attempts: None,
+        }
+    }
+
+    /// Gives up after this many failed attempts in a row. There is no limit by default.
+    pub fn max_attempts(mut self, attempts: u32) -> Self {
+        self.max_attempts = Some(attempts);
+        self
+    }
+
+    /// The wait after a number of failures: between half and all of the time
+    /// that the doubling gives.
+    pub(crate) fn delay(&self, failures: u32) -> Duration {
+        let full = self
+            .initial
+            .saturating_mul(2u32.saturating_pow(failures))
+            .min(self.max);
+        let random = f64::from(uuid::Uuid::new_v4().as_u128() as u32) / f64::from(u32::MAX);
+        full.mul_f64(0.5 + random / 2.0)
+    }
+
+    pub(crate) fn gives_up_after(&self, failures: u32) -> bool {
+        self.max_attempts.is_some_and(|max| failures >= max)
+    }
+}
+
+impl Default for Backoff {
+    /// From one second to one minute, without a limit of attempts.
+    fn default() -> Self {
+        Self::new(Duration::from_secs(1), Duration::from_secs(60))
+    }
+}
+
 /// Connect a manager with resilient features enabled
 ///
 /// This function creates a Manager instance with the specified buffer size,
 /// connects it, and optionally starts heartbeat and watchdog monitoring.
 pub async fn connect_resilient(options: ResilientOptions) -> Result<Manager, AmiError> {
+    connect(options, None).await
+}
+
+/// Like [`connect_resilient`], but the watchdog waits longer after each failure.
+///
+/// If the backoff has a limit of attempts and it is reached, the watchdog stops
+/// and the manager stays disconnected: actions fail with
+/// [`AmiError::NotConnected`]. The first connection is tried only once.
+pub async fn connect_resilient_with_backoff(
+    options: ResilientOptions,
+    backoff: Backoff,
+) -> Result<Manager, AmiError> {
+    connect(options, Some(backoff)).await
+}
+
+async fn connect(options: ResilientOptions, backoff: Option<Backoff>) -> Result<Manager, AmiError> {
     let mut manager = Manager::new_with_buffer(options.buffer_size);
     let instance_id = manager.inner.lock().await.instance_id.clone();
 
@@ -201,7 +277,7 @@ pub async fn connect_resilient(options: ResilientOptions) -> Result<Manager, Ami
     if options.enable_watchdog {
         log::debug!("[{instance_id}] Starting watchdog for resilient AMI manager");
         manager
-            .start_watchdog_with_interval(options.manager_options, options.watchdog_interval)
+            .spawn_watchdog(options.manager_options, options.watchdog_interval, backoff)
             .await?;
     }
 
@@ -217,6 +293,24 @@ pub async fn connect_resilient(options: ResilientOptions) -> Result<Manager, Ami
 pub async fn infinite_events_stream(
     options: ResilientOptions,
 ) -> Result<impl Stream<Item = Result<AmiEvent, AmiError>>, AmiError> {
+    events_stream(options, None).await
+}
+
+/// Like [`infinite_events_stream`], but waits longer after each failure.
+///
+/// `max_retries` in the options is not used. If the backoff has a limit of
+/// attempts and it is reached, the stream returns the last error and ends.
+pub async fn infinite_events_stream_with_backoff(
+    options: ResilientOptions,
+    backoff: Backoff,
+) -> Result<impl Stream<Item = Result<AmiEvent, AmiError>>, AmiError> {
+    events_stream(options, Some(backoff)).await
+}
+
+async fn events_stream(
+    options: ResilientOptions,
+    backoff: Option<Backoff>,
+) -> Result<impl Stream<Item = Result<AmiEvent, AmiError>>, AmiError> {
     // The stream reconnects with a new manager, so a watchdog would only add
     // a second connection.
     let options = ResilientOptions {
@@ -224,12 +318,13 @@ pub async fn infinite_events_stream(
         ..options
     };
     let manager = connect_resilient(options.clone()).await?;
-    Ok(create_infinite_stream(manager, options))
+    Ok(create_infinite_stream(manager, options, backoff))
 }
 
 fn create_infinite_stream(
     manager: Manager,
     options: ResilientOptions,
+    backoff: Option<Backoff>,
 ) -> impl Stream<Item = Result<AmiEvent, AmiError>> {
     async_stream::stream! {
         // Generate a unique ID for this stream instance to track lifecycle
@@ -285,7 +380,12 @@ fn create_infinite_stream(
             let _ = current_manager.disconnect().await;
 
             // Reconnection attempts with max_retries cycles
+            let mut failures = 0;
             'reconnect_loop: loop {
+                if let Some(backoff) = &backoff {
+                    tokio::time::sleep(backoff.delay(failures)).await;
+                }
+
                 // Start timing reconnection attempts
                 let reconnection_start = Instant::now();
 
@@ -299,7 +399,7 @@ fn create_infinite_stream(
                 let cumulative_attempts = cumulative_counter.fetch_add(1, Ordering::SeqCst) + 1;
 
                 // Determine delay based on retry_count and max_retries
-                let retry_delay = if retry_count <= options.max_retries {
+                let retry_delay = if backoff.is_some() || retry_count <= options.max_retries {
                     0 // Immediate retry for the first max_retries attempts
                 } else {
                     RECONNECTION_DELAY_SECONDS // Fixed delay after exceeding max_retries
@@ -341,6 +441,12 @@ fn create_infinite_stream(
                         if let Some(ref metrics) = options.metrics {
                             metrics.record_failed_reconnection();
                         }
+                        failures += 1;
+                        if backoff.as_ref().is_some_and(|b| b.gives_up_after(failures)) {
+                            log::error!("[{stream_id}] Giving up after {failures} reconnection attempts: {e}");
+                            yield Err(e);
+                            return;
+                        }
                         log::debug!(
                             "[{stream_id}] Reconnection attempt #{retry_count} failed: {e}, retrying in {retry_delay} seconds"
                         );
@@ -379,6 +485,20 @@ fn create_infinite_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_backoff_doubles_up_to_the_maximum_with_jitter() {
+        let backoff = Backoff::new(Duration::from_secs(1), Duration::from_secs(10));
+        for (failures, full) in [(0, 1), (1, 2), (2, 4), (3, 8), (4, 10), (u32::MAX, 10)] {
+            let full = Duration::from_secs(full);
+            let delays: Vec<_> = (0..50).map(|_| backoff.delay(failures)).collect();
+            assert!(delays.iter().all(|d| *d >= full / 2 && *d <= full));
+            assert!(delays.iter().any(|d| *d != delays[0]), "no jitter");
+        }
+        assert!(!backoff.gives_up_after(u32::MAX));
+        assert!(!backoff.clone().max_attempts(3).gives_up_after(2));
+        assert!(backoff.max_attempts(3).gives_up_after(3));
+    }
 
     #[test]
     fn test_resilient_options_default() {
