@@ -118,6 +118,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 pub mod actions;
+pub mod events;
 mod filter;
 #[cfg(fuzzing)]
 #[doc(hidden)]
