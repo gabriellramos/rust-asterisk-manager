@@ -428,6 +428,10 @@ struct InnerManager {
     connection_id: u64,
     /// The last connection to log in, until its loss is reported.
     logged_in_connection: Option<u64>,
+    /// The latest connection declared lost. Its events are not broadcast after
+    /// that, so `InternalConnectionLost` is always the last one, and slow readers
+    /// still find it in the buffer.
+    lost_connection: u64,
     /// Heartbeat cancellation token
     heartbeat_token: Option<CancellationToken>,
     /// Watchdog cancellation token
@@ -521,6 +525,7 @@ impl Manager {
             pending_responses: HashMap::new(),
             connection_id: 0,
             logged_in_connection: None,
+            lost_connection: 0,
             heartbeat_token: None,
             watchdog_token: None,
             instance_id,
@@ -583,15 +588,18 @@ impl Manager {
         };
 
         let stop = &self.in_use.stop;
+        let dispatched = CancellationToken::new();
         spawn_writer_task(writer, write_rx, stop.clone());
         spawn_reader_task(
             reader,
             dispatch_tx,
             self.downgrade(),
             connection_id,
+            dispatched.clone(),
             stop.clone(),
         );
-        let dispatcher = spawn_dispatcher_task(self.inner.clone(), dispatch_rx);
+        let dispatcher =
+            spawn_dispatcher_task(self.inner.clone(), connection_id, dispatch_rx, dispatched);
 
         let login_action = AmiAction::Login {
             username: options.username.clone(),
@@ -643,6 +651,7 @@ impl Manager {
     /// Updates the state after losing a connection, and reports it once.
     async fn connection_lost(&self, connection_id: u64, error: String) {
         let mut inner = self.inner.lock().await;
+        inner.lost_connection = inner.lost_connection.max(connection_id);
         if inner.connection_id == connection_id {
             inner.authenticated = false;
             inner.write_tx = None;
@@ -774,6 +783,10 @@ impl Manager {
     pub async fn all_events_stream(
         &self,
     ) -> impl Stream<Item = Result<AmiEvent, BroadcastStreamRecvError>> + Send + Unpin {
+        self.subscribe().await
+    }
+
+    async fn subscribe(&self) -> EventStream {
         let inner = self.inner.lock().await;
         EventStream {
             events: BroadcastStream::new(inner.event_broadcaster.subscribe()),
@@ -984,57 +997,40 @@ async fn write_messages(mut writer: Writer, mut write_rx: mpsc::Receiver<Outgoin
     let _ = writer.shutdown().await;
 }
 
+/// Reads until the connection is lost, and reports it after the dispatcher has
+/// delivered every message, which is when `dispatched` is cancelled.
 fn spawn_reader_task(
     reader: Reader,
     dispatch_tx: mpsc::Sender<String>,
     manager: WeakManager,
     connection_id: u64,
+    dispatched: CancellationToken,
     stop: CancellationToken,
 ) {
+    let read = async move {
+        let reason = read_messages(reader, dispatch_tx).await;
+        log::warn!("AMI connection lost: {reason}");
+        dispatched.cancelled().await;
+        manager.connection_lost(connection_id, reason).await;
+    };
     tokio::spawn(async move {
         tokio::select! {
             _ = stop.cancelled() => {}
-            _ = read_messages(reader, dispatch_tx, manager, connection_id) => {}
+            _ = read => {}
         }
     });
 }
 
-async fn read_messages(
-    reader: Reader,
-    dispatch_tx: mpsc::Sender<String>,
-    manager: WeakManager,
-    connection_id: u64,
-) {
+/// Returns why it stopped.
+async fn read_messages(reader: Reader, dispatch_tx: mpsc::Sender<String>) -> String {
     let mut buf_reader = BufReader::new(reader);
     loop {
         let mut message_block = String::new();
         loop {
             let mut line_bytes = Vec::new();
             match buf_reader.read_until(b'\n', &mut line_bytes).await {
-                Ok(0) => {
-                    log::warn!(
-                            "AMI connection lost during read: EOF from server (server closed the connection)"
-                        );
-                    manager
-                        .connection_lost(
-                            connection_id,
-                            "Connection lost during read (EOF from server)".to_string(),
-                        )
-                        .await;
-                    return;
-                }
-                Err(e) => {
-                    log::warn!(
-                        "AMI connection lost during read: I/O error reading event stream: {e}"
-                    );
-                    manager
-                        .connection_lost(
-                            connection_id,
-                            format!("Connection lost during read (I/O error: {e})"),
-                        )
-                        .await;
-                    return;
-                }
+                Ok(0) => return "Connection lost during read (EOF from server)".to_string(),
+                Err(e) => return format!("Connection lost during read (I/O error: {e})"),
                 Ok(_) => {
                     let line = String::from_utf8_lossy(&line_bytes);
                     let is_end = line.as_bytes() == b"\r\n";
@@ -1047,20 +1043,20 @@ async fn read_messages(
         }
 
         if !message_block.trim().is_empty() && dispatch_tx.send(message_block).await.is_err() {
-            log::warn!("AMI connection lost: dispatcher channel closed (dispatcher task is no longer receiving)");
-            manager
-                .connection_lost(connection_id, "Dispatcher channel closed".to_string())
-                .await;
-            break;
+            return "Dispatcher channel closed".to_string();
         }
     }
 }
 
 fn spawn_dispatcher_task(
     inner_arc: Arc<Mutex<InnerManager>>,
+    connection_id: u64,
     mut dispatch_rx: mpsc::Receiver<String>,
+    dispatched: CancellationToken,
 ) -> JoinHandle<()> {
+    let dispatched = dispatched.drop_guard();
     tokio::spawn(async move {
+        let _dispatched = dispatched;
         while let Some(raw_message) = dispatch_rx.recv().await {
             if let Ok(parsed_messages) = parse_ami_protocol_message(&raw_message) {
                 for value_msg in parsed_messages {
@@ -1082,12 +1078,12 @@ fn spawn_dispatcher_task(
                             log::trace!(
                                 "Received delayed event with ActionID {action_id}, broadcasting to event stream"
                             );
-                            broadcast_event(&inner.event_broadcaster, &value_msg);
+                            broadcast_event(&inner, connection_id, &value_msg);
                         } else {
                             log::warn!("Received unmatched message with ActionID {action_id}");
                         }
                     } else if value_msg.get("Event").is_some() {
-                        broadcast_event(&inner.event_broadcaster, &value_msg);
+                        broadcast_event(&inner, connection_id, &value_msg);
                     } else {
                         log::warn!(
                             "{}",
@@ -1100,10 +1096,14 @@ fn spawn_dispatcher_task(
     })
 }
 
-fn broadcast_event(event_broadcaster: &broadcast::Sender<AmiEvent>, message: &Value) {
+fn broadcast_event(inner: &InnerManager, connection_id: u64, message: &Value) {
+    if connection_id <= inner.lost_connection {
+        log::debug!("Dropped an event of a connection declared lost");
+        return;
+    }
     match AmiEvent::deserialize(message) {
         Ok(event) => {
-            let _ = event_broadcaster.send(event);
+            let _ = inner.event_broadcaster.send(event);
         }
         Err(e) => log::warn!("{}", describe_dropped(message, &e.to_string())),
     }
@@ -1643,7 +1643,7 @@ mod tests {
 
     fn spawn_test_dispatcher(inner: Arc<Mutex<InnerManager>>) -> mpsc::Sender<String> {
         let (dispatch_tx, dispatch_rx) = mpsc::channel::<String>(64);
-        spawn_dispatcher_task(inner, dispatch_rx);
+        spawn_dispatcher_task(inner, 1, dispatch_rx, CancellationToken::new());
         dispatch_tx
     }
 
@@ -2127,11 +2127,15 @@ mod tests {
             inner.event_broadcaster.subscribe()
         };
 
+        // There is no dispatcher to wait for.
+        let dispatched = CancellationToken::new();
+        dispatched.cancel();
         spawn_reader_task(
             Box::new(read_half),
             dispatch_tx,
             manager.downgrade(),
             1,
+            dispatched,
             CancellationToken::new(),
         );
 
@@ -2622,5 +2626,87 @@ mod tests {
             result,
             Err(SendError::NotSent(AmiError::SerializeError(_)))
         ));
+    }
+
+    pub(crate) async fn fake_server() -> (tokio::net::TcpListener, ManagerOptions) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let options = ManagerOptions {
+            host: "127.0.0.1".to_string(),
+            port: listener.local_addr().unwrap().port(),
+            username: "test".to_string(),
+            password: "test".to_string(),
+            events: true,
+        };
+        (listener, options)
+    }
+
+    pub(crate) async fn accept_login(listener: &tokio::net::TcpListener) -> TcpStream {
+        let mut server = BufReader::new(listener.accept().await.unwrap().0);
+        let mut line = String::new();
+        while line != "\r\n" {
+            line.clear();
+            server.read_line(&mut line).await.unwrap();
+        }
+        let response = "Response: Success\r\nActionID: rust-ami-login\r\n\r\n";
+        server.write_all(response.as_bytes()).await.unwrap();
+        server.into_inner()
+    }
+
+    /// A manager with a buffer of 64, and the server side of its connection.
+    async fn connect_to_fake_server() -> (Manager, TcpStream) {
+        let (listener, options) = fake_server().await;
+        let mut manager = Manager::new_with_buffer(64);
+        let (login, server) =
+            tokio::join!(manager.connect_and_login(options), accept_login(&listener));
+        login.unwrap();
+        (manager, server)
+    }
+
+    async fn send_numbered_events(server: &mut TcpStream, count: usize) {
+        let events: String = (1..=count).map(|n| format!("Event: {n}\r\n\r\n")).collect();
+        server.write_all(events.as_bytes()).await.unwrap();
+    }
+
+    /// Reads what is in the buffer after everything has arrived.
+    async fn read_late(
+        mut events: impl Stream<Item = Result<AmiEvent, BroadcastStreamRecvError>> + Unpin,
+    ) -> Vec<String> {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut names = Vec::new();
+        while let Ok(Some(event)) = timeout(Duration::from_millis(100), events.next()).await {
+            match event {
+                Ok(AmiEvent::UnknownEvent { event_type, .. }) => names.push(event_type),
+                Ok(AmiEvent::InternalConnectionLost { .. }) => names.push("lost".to_string()),
+                Ok(event) => panic!("unexpected event: {event:?}"),
+                Err(BroadcastStreamRecvError::Lagged(_)) => {}
+            }
+        }
+        names
+    }
+
+    #[tokio::test]
+    async fn test_connection_lost_comes_after_every_event_of_the_connection() {
+        let (manager, mut server) = connect_to_fake_server().await;
+        let events = manager.all_events_stream().await;
+        send_numbered_events(&mut server, 900).await;
+        drop(server);
+        while manager.is_authenticated().await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let mut expected: Vec<_> = (838..=900).map(|n| n.to_string()).collect();
+        expected.push("lost".to_string());
+        assert_eq!(read_late(events).await, expected);
+    }
+
+    #[tokio::test]
+    async fn test_no_event_comes_after_the_connection_was_declared_lost() {
+        let (manager, mut server) = connect_to_fake_server().await;
+        let events = manager.all_events_stream().await;
+        // As the heartbeat does, when the server does not answer in time.
+        manager.connection_lost(1, "test".to_string()).await;
+        send_numbered_events(&mut server, 100).await;
+
+        assert_eq!(read_late(events).await, ["lost"]);
     }
 }

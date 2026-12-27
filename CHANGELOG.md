@@ -16,6 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 -   The oldest supported Rust version is 1.75, declared in the package and checked in CI. The documentation said 1.70, which did not work with the current dependencies. ([#27](https://github.com/gabriellramos/rust-asterisk-manager/issues/27))
 
+### Fixed
+
+-   When the events of an infinite stream were read too slowly for its buffer, the stream also discarded the ones still in the buffer. Now only what does not fit is lost, with a warning in the log. `ResilientBuilder::events_stream` also returns `AmiError::EventStreamLagged` with the number of lost events, and goes on. ([#50](https://github.com/gabriellramos/rust-asterisk-manager/issues/50))
+-   An infinite stream could miss the loss of the connection, and then never reconnected. It happened when it was read too slowly, or when the connection was lost before the first read. The stream now has every event since the login, and `InternalConnectionLost` is always the last event of a connection: the ones that arrive after the heartbeat has declared it lost are dropped. ([#50](https://github.com/gabriellramos/rust-asterisk-manager/issues/50))
+
 ## [2.2.0] - 2026-12-26
 
 ### Added
