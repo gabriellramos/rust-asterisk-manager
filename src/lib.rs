@@ -119,11 +119,13 @@ use uuid::Uuid;
 #[cfg(fuzzing)]
 #[doc(hidden)]
 pub mod fuzzing;
+mod message;
 mod request;
 pub mod resilient;
 #[cfg(feature = "tls")]
 mod tls;
 
+pub use message::{AmiMessage, Update};
 pub use request::{ActionRequest, SendError};
 use resilient::Backoff;
 #[cfg(feature = "tls")]
@@ -146,6 +148,12 @@ pub struct AmiResponse {
     #[serde(flatten)]
     #[cfg_attr(feature = "docs", schema(additional_properties = true))]
     pub fields: HashMap<String, Value>,
+}
+
+impl AmiResponse {
+    fn is_success(&self) -> bool {
+        self.response.eq_ignore_ascii_case("Success")
+    }
 }
 
 impl<'de> Deserialize<'de> for AmiResponse {
@@ -421,6 +429,9 @@ impl std::fmt::Debug for ManagerOptions {
 #[cfg(feature = "tls")]
 type SharedTls = Arc<std::sync::Mutex<Option<TlsOptions>>>;
 
+/// The `ActionID` of the login.
+const LOGIN_ID: &str = "rust-ami-login";
+
 type Reader = Box<dyn AsyncRead + Send + Unpin>;
 type Writer = Box<dyn AsyncWrite + Send + Unpin>;
 
@@ -438,6 +449,10 @@ struct InnerManager {
     write_tx: Option<mpsc::Sender<Outgoing>>,
     /// Channel for receiving raw AMI messages
     event_broadcaster: broadcast::Sender<AmiEvent>,
+    /// Channel for the streams of messages
+    update_broadcaster: broadcast::Sender<Update>,
+    /// The connection of the last `Update::Connected`, until its loss is reported.
+    announced_connection: Option<u64>,
     /// Responders mapped for each action ID
     pending_responses: HashMap<String, oneshot::Sender<Result<AmiResponse, AmiError>>>,
     /// Number of the latest connection. Tasks of older ones must not change the state.
@@ -506,16 +521,61 @@ impl WeakManager {
     }
 }
 
-struct EventStream {
-    events: BroadcastStream<AmiEvent>,
+/// What the streams of a manager return.
+trait Broadcast: Clone + Send + 'static {
+    fn channel(inner: &InnerManager) -> &broadcast::Sender<Self>;
+
+    /// Why the connection was lost, if this tells that.
+    fn loss(&self) -> Option<&str>;
+
+    /// Reports that a slow reader lost this many.
+    fn lagged(count: u64) -> Result<Self, AmiError>;
+}
+
+impl Broadcast for AmiEvent {
+    fn channel(inner: &InnerManager) -> &broadcast::Sender<Self> {
+        &inner.event_broadcaster
+    }
+
+    fn loss(&self) -> Option<&str> {
+        match self {
+            AmiEvent::InternalConnectionLost { error } => Some(error),
+            _ => None,
+        }
+    }
+
+    fn lagged(count: u64) -> Result<Self, AmiError> {
+        Err(broadcast::error::RecvError::Lagged(count).into())
+    }
+}
+
+impl Broadcast for Update {
+    fn channel(inner: &InnerManager) -> &broadcast::Sender<Self> {
+        &inner.update_broadcaster
+    }
+
+    fn loss(&self) -> Option<&str> {
+        match self {
+            Update::Disconnected { reason } => Some(reason),
+            _ => None,
+        }
+    }
+
+    fn lagged(count: u64) -> Result<Self, AmiError> {
+        Ok(Update::Missed(count))
+    }
+}
+
+struct Subscription<T> {
+    items: BroadcastStream<T>,
     _in_use: Arc<InUse>,
 }
 
-impl Stream for EventStream {
-    type Item = Result<AmiEvent, BroadcastStreamRecvError>;
+impl<T: Broadcast> Stream for Subscription<T> {
+    type Item = Result<T, BroadcastStreamRecvError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Pin::new(&mut self.events).poll_next(cx)
+        Pin::new(&mut self.items).poll_next(cx)
     }
 }
 
@@ -532,12 +592,15 @@ impl Manager {
 
     pub fn new_with_buffer(buffer_size: usize) -> Self {
         let (event_tx, _) = broadcast::channel(buffer_size);
+        let (update_tx, _) = broadcast::channel(buffer_size);
         let instance_id = Uuid::new_v4().to_string()[..8].to_string();
         log::debug!("Creating new Manager instance [{instance_id}]");
         let inner = InnerManager {
             authenticated: false,
             write_tx: None,
             event_broadcaster: event_tx,
+            update_broadcaster: update_tx,
+            announced_connection: None,
             pending_responses: HashMap::new(),
             connection_id: 0,
             logged_in_connection: None,
@@ -625,7 +688,7 @@ impl Manager {
             username: options.username.clone(),
             secret: options.password.clone(),
             events: Some("on".to_string()),
-            action_id: Some("rust-ami-login".to_string()),
+            action_id: Some(LOGIN_ID.to_string()),
         };
 
         // The dispatcher ends when the connection does, after delivering every message.
@@ -635,7 +698,7 @@ impl Manager {
             _ = dispatcher => Err(AmiError::ConnectionClosed),
         };
         let result = match response {
-            Ok(resp) if resp.response.eq_ignore_ascii_case("Success") => Ok(()),
+            Ok(resp) if resp.is_success() => Ok(()),
             Ok(resp) => Err(AmiError::AuthenticationFailed(
                 resp.message.unwrap_or_default(),
             )),
@@ -677,6 +740,13 @@ impl Manager {
         if inner.connection_id == connection_id {
             inner.authenticated = false;
             inner.write_tx = None;
+        }
+        if inner.announced_connection == Some(connection_id) {
+            inner.announced_connection = None;
+            let reason = error.clone();
+            let _ = inner
+                .update_broadcaster
+                .send(Update::Disconnected { reason });
         }
         if inner.logged_in_connection == Some(connection_id) {
             inner.logged_in_connection = None;
@@ -808,10 +878,23 @@ impl Manager {
         self.subscribe().await
     }
 
-    async fn subscribe(&self) -> EventStream {
+    /// Like [`all_events_stream`](Self::all_events_stream), with the messages as
+    /// the server sent them, and with [updates](Update) about the connection.
+    ///
+    /// It also has the events that lack a header of their type, which
+    /// `all_events_stream` drops.
+    pub async fn messages_stream(&self) -> impl Stream<Item = Update> + Send + Unpin {
+        let updates = self.subscribe::<Update>().await;
+        tokio_stream::StreamExt::map(updates, |item| match item {
+            Ok(update) => update,
+            Err(BroadcastStreamRecvError::Lagged(count)) => Update::Missed(count),
+        })
+    }
+
+    async fn subscribe<T: Broadcast>(&self) -> Subscription<T> {
         let inner = self.inner.lock().await;
-        EventStream {
-            events: BroadcastStream::new(inner.event_broadcaster.subscribe()),
+        Subscription {
+            items: BroadcastStream::new(T::channel(&inner).subscribe()),
             _in_use: self.in_use.clone(),
         }
     }
@@ -1082,8 +1165,8 @@ fn spawn_dispatcher_task(
     tokio::spawn(async move {
         let _dispatched = dispatched;
         while let Some(raw_message) = dispatch_rx.recv().await {
-            if let Ok(parsed_messages) = parse_ami_protocol_message(&raw_message) {
-                for value_msg in parsed_messages {
+            for block in raw_message.split_inclusive("\r\n\r\n") {
+                for value_msg in parse_ami_protocol_message(block).unwrap_or_default() {
                     let mut inner = inner_arc.lock().await;
 
                     if let Some(action_id) = value_msg.get("ActionID").and_then(|v| v.as_str()) {
@@ -1092,6 +1175,9 @@ fn spawn_dispatcher_task(
                         if let Some(responder) = responder.filter(|tx| !tx.is_closed()) {
                             match AmiResponse::deserialize(&value_msg) {
                                 Ok(resp) => {
+                                    if action_id == LOGIN_ID && resp.is_success() {
+                                        announce_connection(&mut inner, connection_id);
+                                    }
                                     let _ = responder.send(Ok(resp));
                                 }
                                 Err(e) => {
@@ -1102,12 +1188,12 @@ fn spawn_dispatcher_task(
                             log::trace!(
                                 "Received delayed event with ActionID {action_id}, broadcasting to event stream"
                             );
-                            broadcast_event(&inner, connection_id, &value_msg);
+                            broadcast_event(&inner, connection_id, &value_msg, block);
                         } else {
                             log::warn!("Received unmatched message with ActionID {action_id}");
                         }
                     } else if value_msg.get("Event").is_some() {
-                        broadcast_event(&inner, connection_id, &value_msg);
+                        broadcast_event(&inner, connection_id, &value_msg, block);
                     } else {
                         log::warn!(
                             "{}",
@@ -1120,10 +1206,22 @@ fn spawn_dispatcher_task(
     })
 }
 
-fn broadcast_event(inner: &InnerManager, connection_id: u64, message: &Value) {
+/// Tells the streams of messages about a login, before the messages that follow.
+fn announce_connection(inner: &mut InnerManager, connection_id: u64) {
+    if connection_id > inner.lost_connection {
+        inner.announced_connection = Some(connection_id);
+        let _ = inner.update_broadcaster.send(Update::Connected);
+    }
+}
+
+fn broadcast_event(inner: &InnerManager, connection_id: u64, message: &Value, block: &str) {
     if connection_id <= inner.lost_connection {
         log::debug!("Dropped an event of a connection declared lost");
         return;
+    }
+    if inner.update_broadcaster.receiver_count() > 0 {
+        let message = AmiMessage::parse(block);
+        let _ = inner.update_broadcaster.send(Update::Message(message));
     }
     match AmiEvent::deserialize(message) {
         Ok(event) => {
@@ -2769,5 +2867,84 @@ mod tests {
         send_numbered_events(&mut server, 100).await;
 
         assert_eq!(read_late(events).await, ["lost"]);
+    }
+
+    async fn read_updates(updates: &mut (impl Stream<Item = Update> + Unpin)) -> Vec<Update> {
+        let mut seen = Vec::new();
+        while let Ok(Some(update)) = timeout(Duration::from_millis(300), updates.next()).await {
+            seen.push(update);
+        }
+        seen
+    }
+
+    fn message(block: &str) -> Update {
+        Update::Message(AmiMessage::parse(block))
+    }
+
+    #[tokio::test]
+    async fn test_messages_stream_has_the_messages_between_the_connection_updates() {
+        let (listener, options) = fake_server().await;
+        let mut manager = Manager::new();
+        let mut updates = manager.messages_stream().await;
+        let serve = async {
+            let mut server = BufReader::new(listener.accept().await.unwrap().0);
+            let mut line = String::new();
+            while line != "\r\n" {
+                line.clear();
+                server.read_line(&mut line).await.unwrap();
+            }
+            // All at once, so that the events arrive before the login ends.
+            let data = "Response: Success\r\nActionID: rust-ami-login\r\n\r\n\
+                Event: FullyBooted\r\nX: 1\r\nX: 2\r\n\r\nEvent: Hangup\r\n\r\n";
+            server.write_all(data.as_bytes()).await.unwrap();
+            server
+        };
+        let (login, server) = tokio::join!(manager.connect_and_login(options), serve);
+        login.unwrap();
+        let expected = [
+            Update::Connected,
+            message("Event: FullyBooted\r\nX: 1\r\nX: 2\r\n\r\n"),
+            message("Event: Hangup\r\n\r\n"),
+        ];
+        assert_eq!(read_updates(&mut updates).await, expected);
+
+        drop(server);
+        let updates = read_updates(&mut updates).await;
+        assert!(
+            matches!(updates[..], [Update::Disconnected { .. }]),
+            "{updates:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_messages_stream_tells_how_many_updates_a_slow_reader_missed() {
+        let (manager, mut server) = connect_to_fake_server().await;
+        let mut updates = manager.messages_stream().await;
+        send_numbered_events(&mut server, 100).await;
+        drop(server);
+        while manager.is_authenticated().await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let updates = read_updates(&mut updates).await;
+        // 100 messages and the loss, in a buffer of 64.
+        assert_eq!(updates[0], Update::Missed(37));
+        assert_eq!(updates[1], message("Event: 38\r\n\r\n"));
+        assert_eq!(updates.len(), 65);
+        assert!(matches!(updates[64], Update::Disconnected { .. }));
+    }
+
+    #[tokio::test]
+    async fn test_refused_login_is_not_an_update() {
+        let (listener, options) = fake_server().await;
+        let mut manager = Manager::new();
+        let mut updates = manager.messages_stream().await;
+        let serve = async {
+            let mut server = listener.accept().await.unwrap().0;
+            let response = "Response: Error\r\nActionID: rust-ami-login\r\n\r\n";
+            server.write_all(response.as_bytes()).await.unwrap();
+        };
+        let (login, ()) = tokio::join!(manager.connect_and_login(options), serve);
+        assert!(login.is_err());
+        assert_eq!(read_updates(&mut updates).await, []);
     }
 }
