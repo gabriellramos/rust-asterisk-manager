@@ -653,6 +653,15 @@ struct Subscription<T> {
     _in_use: Arc<InUse>,
 }
 
+impl Subscription<Update> {
+    fn into_updates(self) -> impl Stream<Item = Update> + Send + Unpin {
+        tokio_stream::StreamExt::map(self, |item| match item {
+            Ok(update) => update,
+            Err(BroadcastStreamRecvError::Lagged(count)) => Update::Missed(count),
+        })
+    }
+}
+
 impl<T: Broadcast> Stream for Subscription<T> {
     type Item = Result<T, BroadcastStreamRecvError>;
 
@@ -1022,11 +1031,7 @@ impl Manager {
     /// `all_events_stream` drops. If the manager is already connected, it starts
     /// without an [`Update::Connected`].
     pub async fn messages_stream(&self) -> impl Stream<Item = Update> + Send + Unpin {
-        let updates = self.subscribe::<Update>().await;
-        tokio_stream::StreamExt::map(updates, |item| match item {
-            Ok(update) => update,
-            Err(BroadcastStreamRecvError::Lagged(count)) => Update::Missed(count),
-        })
+        self.subscribe::<Update>().await.into_updates()
     }
 
     async fn subscribe<T: Broadcast>(&self) -> Subscription<T> {
@@ -1202,6 +1207,9 @@ impl Manager {
                                         log::error!(
                                             "[{instance_id}] Watchdog giving up after {failures} attempts: {e}"
                                         );
+                                        let reason = e.to_string();
+                                        let inner = manager.inner.lock().await;
+                                        inner.send_update(|| Update::GaveUp { reason });
                                         break;
                                     }
                                 }
@@ -3000,7 +3008,9 @@ mod tests {
         assert_eq!(read_late(events).await, ["lost"]);
     }
 
-    async fn read_updates(updates: &mut (impl Stream<Item = Update> + Unpin)) -> Vec<Update> {
+    pub(crate) async fn read_updates(
+        updates: &mut (impl Stream<Item = Update> + Unpin),
+    ) -> Vec<Update> {
         let mut seen = Vec::new();
         while let Ok(Some(update)) = timeout(Duration::from_millis(300), updates.next()).await {
             seen.push(update);
@@ -3079,12 +3089,13 @@ mod tests {
         assert_eq!(read_updates(&mut updates).await, []);
     }
 
-    fn update_names(updates: &[Update]) -> Vec<&str> {
+    pub(crate) fn update_names(updates: &[Update]) -> Vec<&str> {
         let name = |update| match update {
             &Update::Connected => "connected",
             Update::Message(message) => message.name(),
             Update::Disconnected { .. } => "disconnected",
             Update::Missed(_) => "missed",
+            Update::GaveUp { .. } => "gave up",
         };
         updates.iter().map(name).collect()
     }
@@ -3127,7 +3138,7 @@ mod tests {
 
     /// Reads `count` actions, or until the end, and answers each with `respond`,
     /// which receives its text without the `ActionID`. Returns the actions.
-    async fn answer_actions(
+    pub(crate) async fn answer_actions(
         server: &mut BufReader<TcpStream>,
         count: usize,
         respond: impl Fn(&str) -> &'static str,

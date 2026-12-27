@@ -313,7 +313,15 @@ while let Some(update) = updates.next().await {
 }
 ```
 
-`message.event()` converts it to an `AmiEvent`. To send actions, use another `Manager`.
+`message.event()` converts it to an `AmiEvent`.
+
+To also send actions in the same connection, use `connect_with_messages`:
+
+```rust,no_run
+let (manager, mut updates) = ResilientBuilder::new(options).connect_with_messages().await?;
+```
+
+The example [`event_collector`](examples/event_collector.rs) is a complete application: it queries the state after each connection, publishes the messages as JSON, and has a health check with counters.
 
 ### Choosing the Events
 

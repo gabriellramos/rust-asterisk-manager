@@ -87,6 +87,10 @@ pub enum Update {
     /// The connection was lost, or replaced by another login.
     #[non_exhaustive]
     Disconnected { reason: String },
+    /// The manager will not try to connect again, because the
+    /// [`Backoff`](crate::resilient::Backoff) reached its limit of attempts.
+    #[non_exhaustive]
+    GaveUp { reason: String },
     /// This many updates were lost, because the stream is read too slowly for its
     /// buffer. The stream goes on with the next ones.
     Missed(u64),
