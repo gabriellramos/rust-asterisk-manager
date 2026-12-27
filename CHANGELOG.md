@@ -12,11 +12,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 -   TLS connections, with the new `tls` feature: `TlsOptions` and `Manager::with_tls`. The certificate of the server is always verified, against the authorities of the system or your own, and reconnections also use TLS. ([#22](https://github.com/gabriellramos/rust-asterisk-manager/issues/22))
 -   `resilient::ResilientBuilder`, which combines TLS and `Backoff` for resilient connections.
 -   `messages_stream`, in `Manager` and in `ResilientBuilder`: a stream of `AmiMessage`, each event as the server sent it, with every header in order and all the values of the repeated ones, such as `ChanVariable`. It also has the events that lack a header of their type, and tells when the connection is made and lost, and how many updates a slow reader missed. The current streams do not change. ([#19](https://github.com/gabriellramos/rust-asterisk-manager/issues/19))
+-   `EventFilter`, to choose which events the server sends, with `Manager::with_event_filter` and `ResilientBuilder::event_filter`. It is set again in every connection, before any event arrives. `ManagerOptions::events` never had an effect, and the documentation now says it. ([#57](https://github.com/gabriellramos/rust-asterisk-manager/issues/57))
 
 ### Changed
 
 -   The oldest supported Rust version is 1.75, declared in the package and checked in CI. The documentation said 1.70, which did not work with the current dependencies. ([#27](https://github.com/gabriellramos/rust-asterisk-manager/issues/27))
--   The `Debug` output of `ManagerOptions` and `ResilientOptions` does not show the password.
+-   The `Debug` output of `ManagerOptions`, `ResilientOptions` and `AmiAction::Login` does not show the password.
 
 ### Fixed
 

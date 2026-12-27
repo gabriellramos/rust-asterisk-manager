@@ -315,6 +315,23 @@ while let Some(update) = updates.next().await {
 
 `message.event()` converts it to an `AmiEvent`. To send actions, use another `Manager`.
 
+### Choosing the Events
+
+A busy server sends many events that your application may not need. `EventFilter` tells the server which ones to send, in every connection:
+
+```rust,no_run
+let builder = ResilientBuilder::new(options)
+    .event_filter(EventFilter::except(["VarSet", "RTCPSent", "RTCPReceived"]));
+
+// Only some events
+let calls = Manager::new().with_event_filter(EventFilter::only(["Newchannel", "Hangup"]));
+
+// No events, for a connection that only sends actions
+let actions = Manager::new().with_event_filter(EventFilter::none());
+```
+
+The user in `manager.conf` needs the `system` class in its `write` option for `only` and `except`. Otherwise the connection fails with the response of the server. See the documentation of `EventFilter` for other details, such as how it combines with the `eventfilter` option.
+
 ## 🔌 Reconnection Strategy
 
 ### Traditional Approach

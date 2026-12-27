@@ -54,7 +54,9 @@
 
 #[cfg(feature = "tls")]
 use crate::TlsOptions;
-use crate::{AmiError, AmiEvent, Broadcast, Manager, ManagerOptions, Subscription, Update};
+use crate::{
+    AmiError, AmiEvent, Broadcast, EventFilter, Manager, ManagerOptions, Subscription, Update,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -246,6 +248,7 @@ impl Default for Backoff {
 pub struct ResilientBuilder {
     options: ResilientOptions,
     backoff: Option<Backoff>,
+    filter: Option<EventFilter>,
     #[cfg(feature = "tls")]
     tls: Option<TlsOptions>,
 }
@@ -255,6 +258,7 @@ impl ResilientBuilder {
         Self {
             options,
             backoff: None,
+            filter: None,
             #[cfg(feature = "tls")]
             tls: None,
         }
@@ -263,6 +267,12 @@ impl ResilientBuilder {
     /// Waits longer after each failed reconnection.
     pub fn backoff(mut self, backoff: Backoff) -> Self {
         self.backoff = Some(backoff);
+        self
+    }
+
+    /// Chooses which events the server sends, also after each reconnection.
+    pub fn event_filter(mut self, filter: EventFilter) -> Self {
+        self.filter = Some(filter);
         self
     }
 
@@ -346,6 +356,9 @@ async fn connect<T: Broadcast>(
 ) -> Result<(Manager, Subscription<T>), AmiError> {
     let options = builder.options.clone();
     let mut manager = Manager::new_with_buffer(options.buffer_size);
+    if let Some(filter) = &builder.filter {
+        manager = manager.with_event_filter(filter.clone());
+    }
     #[cfg(feature = "tls")]
     if let Some(tls) = &builder.tls {
         manager = manager.with_tls(tls.clone());
@@ -884,5 +897,21 @@ mod tests {
         // Three connections, and the end of the first two.
         let first = tokio::time::timeout(Duration::from_secs(1), stream.next()).await;
         assert!(matches!(first, Ok(Some(Ok(Update::Missed(1))))));
+    }
+
+    #[tokio::test]
+    async fn test_builder_sets_the_filter() {
+        let (listener, manager_options) = crate::tests::fake_server().await;
+        let builder = ResilientBuilder::new(ResilientOptions {
+            manager_options,
+            ..Default::default()
+        })
+        .event_filter(EventFilter::only(["Hangup"]));
+        let (stream, (actions, _server)) = tokio::join!(
+            builder.events_stream(),
+            crate::tests::serve_actions(&listener, 3, |_| "Success")
+        );
+        assert!(stream.is_ok());
+        assert!(actions[1].contains("^Event: Hangup"), "{actions:?}");
     }
 }
