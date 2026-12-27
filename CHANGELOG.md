@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 -   TLS connections, with the new `tls` feature: `TlsOptions` and `Manager::with_tls`. The certificate of the server is always verified, against the authorities of the system or your own, and reconnections also use TLS. ([#22](https://github.com/gabriellramos/rust-asterisk-manager/issues/22))
--   `resilient::ResilientBuilder`, which combines TLS and `Backoff` for resilient connections.
+-   `resilient::ResilientBuilder`, which combines TLS and `Backoff` for resilient connections. Its `events_stream` also returns `AmiError::EventStreamLagged` with the number of events that a slow reader lost, and goes on. ([#50](https://github.com/gabriellramos/rust-asterisk-manager/issues/50))
 -   `messages_stream`, in `Manager` and in `ResilientBuilder`: a stream of `AmiMessage`, each event as the server sent it, with every header in order and all the values of the repeated ones, such as `ChanVariable`. It also has the events that lack a header of their type, and tells when the connection is made and lost, and how many updates a slow reader missed. The current streams do not change. ([#19](https://github.com/gabriellramos/rust-asterisk-manager/issues/19))
 -   `EventFilter`, to choose which events the server sends, with `Manager::with_event_filter` and `ResilientBuilder::event_filter`. It is set again in every connection, before any event arrives. `ManagerOptions::events` never had an effect, and the documentation now says it. ([#57](https://github.com/gabriellramos/rust-asterisk-manager/issues/57))
 
@@ -19,10 +19,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 -   The oldest supported Rust version is 1.75, declared in the package and checked in CI. The documentation said 1.70, which did not work with the current dependencies. ([#27](https://github.com/gabriellramos/rust-asterisk-manager/issues/27))
 -   The `Debug` output of `ManagerOptions`, `ResilientOptions` and `AmiAction::Login` does not show the password.
 
+## [2.2.1] - 2026-12-27
+
 ### Fixed
 
--   When the events of an infinite stream were read too slowly for its buffer, the stream also discarded the ones still in the buffer. Now only what does not fit is lost, with a warning in the log. `ResilientBuilder::events_stream` also returns `AmiError::EventStreamLagged` with the number of lost events, and goes on. ([#50](https://github.com/gabriellramos/rust-asterisk-manager/issues/50))
 -   An infinite stream could miss the loss of the connection, and then never reconnected. It happened when it was read too slowly, or when the connection was lost before the first read. The stream now has every event since the login, and `InternalConnectionLost` is always the last event of a connection: the ones that arrive after the heartbeat has declared it lost are dropped. ([#50](https://github.com/gabriellramos/rust-asterisk-manager/issues/50))
+-   When the events of an infinite stream were read too slowly for its buffer, the stream also discarded the ones still in the buffer. Now only what does not fit is lost, with a warning in the log. ([#50](https://github.com/gabriellramos/rust-asterisk-manager/issues/50))
 
 ## [2.2.0] - 2026-12-26
 

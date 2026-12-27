@@ -112,10 +112,18 @@ release with the package attached. A version that already has a tag is ignored.
 
 If it fails halfway, run the failed job again: it continues from where it stopped.
 
+To publish a patch when `master` already has changes for the next minor version, use
+a maintenance branch, such as `2.2.x`, created from the last tag of that version:
+
+1. allow the branch in the `release` environment, with a rule of the type *Branch*;
+2. open the pull request to that branch, with only the fix, and add the branch to
+   `branches` in `release.yml` and `rust.yml`;
+3. after the release, bring its changelog section and release notes to `master`.
+
 This needs a one-time setup:
 
 - **GitHub**, *Settings > Environments*: an environment called `release`, with
-  *Required reviewers* and deployment limited to `master`. The workflow
-  does not publish without the reviewers.
+  *Required reviewers* and deployment limited to `master` and to the maintenance
+  branches. The workflow does not publish without the reviewers.
 - **crates.io**, *Settings > Trusted Publishing* of the crate: this repository,
   the workflow `release.yml` and the environment `release`.
