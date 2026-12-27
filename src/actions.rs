@@ -1,6 +1,11 @@
 //! Types for the most used actions, to send with [`Manager::send`](crate::Manager::send).
 //!
 //! Each one becomes an [`ActionRequest`], which can have other headers and a timeout.
+//! A header that the action already has cannot be replaced there: the server uses the
+//! first one.
+//!
+//! A required value that is empty, such as the channel, is refused before the action is
+//! sent, with [`SendError::NotSent`](crate::SendError::NotSent).
 //!
 //! ```rust,no_run
 //! # async fn example(manager: asterisk_manager::Manager) -> Result<(), asterisk_manager::SendError> {
@@ -53,6 +58,16 @@ macro_rules! action {
                 self.0.set_header(header, value);
                 self
             }
+
+            /// Like `with`, but refuses an empty value. The server takes it for a
+            /// missing header, and could act on something else.
+            fn with_required(mut self, header: &str, value: impl Into<String>) -> Self {
+                let value = value.into();
+                if value.trim().is_empty() {
+                    self.0.refuse(format!("header '{header}' is empty"));
+                }
+                self.with(header, value)
+            }
         }
 
     };
@@ -96,8 +111,8 @@ impl Originate {
         extension: impl Into<String>,
     ) -> Self {
         Self::call(channel)
-            .with("Context", context)
-            .with("Exten", extension)
+            .with_required("Context", context)
+            .with_required("Exten", extension)
             .with("Priority", "1")
     }
 
@@ -108,19 +123,19 @@ impl Originate {
         data: impl Into<String>,
     ) -> Self {
         Self::call(channel)
-            .with("Application", application)
+            .with_required("Application", application)
             .with("Data", data)
     }
 
     fn call(channel: impl Into<String>) -> Self {
         Self::action()
-            .with("Channel", channel)
+            .with_required("Channel", channel)
             .with("Async", "true")
     }
 
     /// The number or the label of a priority of the extension.
     pub fn priority(self, priority: impl Into<String>) -> Self {
-        self.with("Priority", priority)
+        self.with_required("Priority", priority)
     }
 
     /// Such as `Sales <200>`.
@@ -135,11 +150,21 @@ impl Originate {
 
     /// Sets a variable in the new channel. Can be used several times.
     ///
-    /// The channel gets the exact value. In the `Variable` header of an
-    /// [`ActionRequest`], a comma starts another variable.
+    /// The channel gets the exact value, and the last one if the name repeats. In the
+    /// `Variable` header of an [`ActionRequest`], a comma starts another variable, and
+    /// the first value wins.
+    ///
+    /// The name cannot be empty or contain `=`. The server refuses the whole action if
+    /// a variable has more than about 1000 bytes.
     pub fn variable(mut self, name: impl AsRef<str>, value: impl AsRef<str>) -> Self {
-        let variable = format!("{}={}", name.as_ref(), escape(value.as_ref()));
-        self.0 = self.0.header("Variable", variable);
+        let (name, value) = (name.as_ref(), value.as_ref());
+        if name.trim().is_empty() || name.contains('=') {
+            self.0
+                .refuse("name of a variable is empty or contains '='".to_string());
+        }
+        // The server applies the last one first.
+        let variable = format!("{}={}", escape(name), escape(value));
+        self.0.header_before("Variable", variable);
         self
     }
 
@@ -154,7 +179,7 @@ impl Originate {
         self.with("Codecs", codecs)
     }
 
-    /// Connects the audio before the answer.
+    /// Connects the audio before the answer. Only for a call to an extension.
     pub fn early_media(self) -> Self {
         self.with("Earlymedia", "true")
     }
@@ -197,7 +222,7 @@ action! {
 
 impl Hangup {
     pub fn new(channel: impl Into<String>) -> Self {
-        Self::action().with("Channel", channel)
+        Self::action().with_required("Channel", channel)
     }
 
     /// The Q.850 cause, such as 16 for a normal clearing or 17 for busy.
@@ -219,22 +244,22 @@ impl Redirect {
         extension: impl Into<String>,
     ) -> Self {
         Self::action()
-            .with("Channel", channel)
-            .with("Context", context)
-            .with("Exten", extension)
+            .with_required("Channel", channel)
+            .with_required("Context", context)
+            .with_required("Exten", extension)
             .with("Priority", "1")
     }
 
     /// The number or the label of a priority of the extension.
     pub fn priority(self, priority: impl Into<String>) -> Self {
-        self.with("Priority", priority)
+        self.with_required("Priority", priority)
     }
 
     /// Transfers another channel at the same time, such as the other side of the
     /// call, to the same extension or to the one of
     /// [`extra_destination`](Self::extra_destination).
     pub fn extra_channel(self, channel: impl Into<String>) -> Self {
-        self.with("ExtraChannel", channel)
+        self.with_required("ExtraChannel", channel)
     }
 
     /// Where to transfer the extra channel: the context, the extension and the
@@ -245,9 +270,9 @@ impl Redirect {
         extension: impl Into<String>,
         priority: impl Into<String>,
     ) -> Self {
-        self.with("ExtraContext", context)
-            .with("ExtraExten", extension)
-            .with("ExtraPriority", priority)
+        self.with_required("ExtraContext", context)
+            .with_required("ExtraExten", extension)
+            .with_required("ExtraPriority", priority)
     }
 }
 
@@ -260,13 +285,13 @@ impl QueueAdd {
     /// `interface` is what the queue calls, such as `PJSIP/100`.
     pub fn new(queue: impl Into<String>, interface: impl Into<String>) -> Self {
         Self::action()
-            .with("Queue", queue)
-            .with("Interface", interface)
+            .with_required("Queue", queue)
+            .with_required("Interface", interface)
     }
 
     /// The queue calls the members with a lower penalty first.
     pub fn penalty(self, penalty: u32) -> Self {
-        self.with("Penalty", penalty.to_string())
+        self.with("Penalty", penalty.min(i32::MAX as u32).to_string())
     }
 
     /// Adds it paused, for a reason that the events show.
@@ -287,7 +312,8 @@ impl QueueAdd {
 
     /// How long the member rests after each call, in whole seconds.
     pub fn wrapup_time(self, time: Duration) -> Self {
-        self.with("Wrapuptime", time.as_secs().to_string())
+        let seconds = time.as_secs().min(i32::MAX as u64);
+        self.with("Wrapuptime", seconds.to_string())
     }
 }
 
@@ -300,8 +326,8 @@ action! {
 impl QueueRemove {
     pub fn new(queue: impl Into<String>, interface: impl Into<String>) -> Self {
         Self::action()
-            .with("Queue", queue)
-            .with("Interface", interface)
+            .with_required("Queue", queue)
+            .with_required("Interface", interface)
     }
 }
 
@@ -314,19 +340,19 @@ action! {
 impl QueuePause {
     pub fn pause(interface: impl Into<String>) -> Self {
         Self::action()
-            .with("Interface", interface)
+            .with_required("Interface", interface)
             .with("Paused", "true")
     }
 
     pub fn unpause(interface: impl Into<String>) -> Self {
         Self::action()
-            .with("Interface", interface)
+            .with_required("Interface", interface)
             .with("Paused", "false")
     }
 
     /// Only in this queue.
     pub fn queue(self, queue: impl Into<String>) -> Self {
-        self.with("Queue", queue)
+        self.with_required("Queue", queue)
     }
 
     /// Why, as the events show it.
@@ -343,11 +369,11 @@ action! {
 
 impl Getvar {
     pub fn global(name: impl Into<String>) -> Self {
-        Self::action().with("Variable", name)
+        Self::action().with_required("Variable", name)
     }
 
     pub fn of_channel(channel: impl Into<String>, name: impl Into<String>) -> Self {
-        Self::global(name).with("Channel", channel)
+        Self::global(name).with_required("Channel", channel)
     }
 
     /// The value in a response, without the spaces around it. It is empty if the
@@ -365,7 +391,9 @@ action! {
 
 impl Setvar {
     pub fn global(name: impl Into<String>, value: impl Into<String>) -> Self {
-        Self::action().with("Variable", name).with("Value", value)
+        Self::action()
+            .with_required("Variable", name)
+            .with("Value", value)
     }
 
     pub fn of_channel(
@@ -373,13 +401,14 @@ impl Setvar {
         name: impl Into<String>,
         value: impl Into<String>,
     ) -> Self {
-        Self::global(name, value).with("Channel", channel)
+        Self::global(name, value).with_required("Channel", channel)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::AmiError;
 
     fn headers(action: impl Into<ActionRequest>) -> Vec<String> {
         let (message, _) = action.into().serialize().unwrap();
@@ -406,8 +435,8 @@ mod tests {
             "Exten: 200",
             "Priority: start",
             "CallerID: b",
-            "Variable: A=1",
             "Variable: A=2",
+            "Variable: A=1",
         ];
         assert_eq!(headers(call), expected);
     }
@@ -440,5 +469,58 @@ mod tests {
         assert!(hangup.serialize().is_err());
         let call = Originate::to_application("a", "b", "c").variable("A", "1\r\nExten: 2");
         assert!(ActionRequest::from(call).serialize().is_err());
+    }
+
+    #[test]
+    fn test_variables_are_escaped_and_the_last_one_wins() {
+        // The server applies the last header first.
+        let call = Originate::to_application("a", "b", "c")
+            .variable("A", "1")
+            .variable("B", r#"x,ADMIN=1 "y" \"#)
+            .variable("A,ADMIN", "2")
+            .account("acme");
+        let expected = [
+            r"Variable: A\,ADMIN=2",
+            r#"Variable: B=x\,ADMIN=1 \"y\" \\"#,
+            "Variable: A=1",
+        ];
+        let headers = headers(call);
+        let variables: Vec<_> = headers.iter().filter(|h| h.starts_with("Var")).collect();
+        assert_eq!(variables, expected);
+    }
+
+    #[test]
+    fn test_what_would_act_on_something_else_is_refused() {
+        let refused = |action: ActionRequest| {
+            let error = action.serialize().unwrap_err();
+            assert!(matches!(error, AmiError::SerializeError(_)), "{error}");
+        };
+        let call = || Originate::to_application("a", "b", "");
+        call().0.serialize().unwrap();
+        refused(call().variable("A=B", "1").into());
+        refused(call().variable(" ", "1").into());
+        refused(Originate::to_application("a", "", "").into());
+        refused(Originate::to_extension("a", "b", "").into());
+        refused(Hangup::new("").into());
+        refused(Redirect::new("a", "b", "c").extra_channel("").into());
+        // These would act on every queue, or on a global variable.
+        refused(QueuePause::pause("a").queue(" ").into());
+        refused(Getvar::of_channel("", "A").into());
+        refused(Setvar::of_channel("", "A", "1").into());
+        // An empty value is valid.
+        let clear = ActionRequest::from(Setvar::global("A", ""));
+        clear.serialize().unwrap();
+        // It stays refused, even if a later call has a value.
+        refused(QueuePause::pause("a").queue("").queue("b").into());
+    }
+
+    #[test]
+    fn test_numbers_fit_in_the_ones_of_the_server() {
+        let member = QueueAdd::new("a", "b")
+            .penalty(u32::MAX)
+            .wrapup_time(Duration::MAX);
+        let headers = headers(member);
+        assert!(headers.contains(&"Penalty: 2147483647".to_string()));
+        assert!(headers.contains(&"Wrapuptime: 2147483647".to_string()));
     }
 }

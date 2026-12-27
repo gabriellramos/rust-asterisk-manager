@@ -1728,7 +1728,9 @@ mod actions {
             .ring_timeout(Duration::from_secs(5));
         let call = values
             .into_iter()
-            .fold(call, |call, (name, value)| call.variable(name, value));
+            .fold(call, |call, (name, value)| call.variable(name, value))
+            .variable("TWICE", "first")
+            .variable("TWICE", "second");
         let response = manager.send(call).await.unwrap();
 
         let result = wait_for(&mut events, |event| {
@@ -1742,6 +1744,7 @@ mod actions {
             assert_eq!(variable(&manager, id, name).await, value, "{name}");
         }
         assert_eq!(variable(&manager, id, "ADMIN").await, "");
+        assert_eq!(variable(&manager, id, "TWICE").await, "second");
 
         manager.send(Hangup::new(id).cause(17)).await.unwrap();
         let hangup = wait_for(&mut events, |event| match event {

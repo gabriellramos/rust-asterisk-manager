@@ -153,13 +153,16 @@ Use `send` to handle refusals and failures as errors. The `actions` module has t
 ```rust,no_run
 use asterisk_manager::actions::{Originate, QueuePause};
 
+// Before the call, to receive its result
+let mut events = manager.all_events_stream().await;
+
 let call = Originate::to_extension("PJSIP/100", "default", "200")
     .caller_id("Sales <200>")
     .variable("CUSTOMER", "Silva, João")
     .ring_timeout(Duration::from_secs(20));
 
 match manager.send(call).await {
-    // The result comes later, in the `OriginateResponse` event with this ID
+    // The result comes in the `OriginateResponse` event with this ID
     Ok(response) => println!("calling: {:?}", response.action_id),
     Err(SendError::Refused(response)) => println!("refused: {:?}", response.message),
     // Safe to try again

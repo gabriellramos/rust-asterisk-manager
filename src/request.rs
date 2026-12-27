@@ -22,9 +22,11 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 ///     .header("Context", "default")
 ///     .header("Exten", "200")
 ///     .header("Priority", "1")
+///     // Without it, the server holds the connection until the call is answered.
+///     .header("Async", "true")
 ///     .header("Variable", "CUSTOMER=42")
 ///     .header("Variable", "CAMPAIGN=summer")
-///     .timeout(Duration::from_secs(40));
+///     .timeout(Duration::from_secs(5));
 ///
 /// match manager.send(request).await {
 ///     Ok(_) => println!("calling"),
@@ -52,6 +54,8 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct ActionRequest {
     action: String,
     headers: Vec<(String, String)>,
+    /// Why it must not be sent, if so.
+    invalid: Option<String>,
     pub(crate) timeout: Duration,
 }
 
@@ -79,6 +83,19 @@ impl ActionRequest {
         self.headers.push((name.to_string(), value.into()));
     }
 
+    /// Adds a header before the others with the same name.
+    pub(crate) fn header_before(&mut self, name: &str, value: String) {
+        let mut headers = self.headers.iter();
+        let first = headers.position(|(header, _)| header == name);
+        let index = first.unwrap_or(self.headers.len());
+        self.headers.insert(index, (name.to_string(), value));
+    }
+
+    /// Makes [`serialize`](Self::serialize) fail, for the first reason given.
+    pub(crate) fn refuse(&mut self, reason: String) {
+        self.invalid.get_or_insert(reason);
+    }
+
     /// How long the server may be busy with it, if it says so. Without `Async`, an
     /// `Originate` takes until the call is answered.
     pub(crate) fn server_time(&self) -> Duration {
@@ -103,6 +120,7 @@ impl ActionRequest {
         Self {
             action: action.into(),
             headers: Vec::new(),
+            invalid: None,
             timeout: DEFAULT_TIMEOUT,
         }
     }
@@ -127,6 +145,9 @@ impl ActionRequest {
     /// the action, so a value containing them could add headers or a whole new
     /// action. They are refused.
     pub(crate) fn serialize(&self) -> Result<(String, String), AmiError> {
+        if let Some(reason) = &self.invalid {
+            return Err(AmiError::SerializeError(reason.clone()));
+        }
         let mut message = String::new();
         push_header(&mut message, "Action", &self.action)?;
         let mut action_id = None;
