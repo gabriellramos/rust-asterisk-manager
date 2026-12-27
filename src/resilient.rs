@@ -128,12 +128,12 @@ pub struct ResilientOptions {
     pub heartbeat_interval: u64,
     /// Watchdog check interval in seconds (default: 1)
     pub watchdog_interval: u64,
-    /// Maximum number of immediate reconnection attempts before adding delays.
-    /// Retry behavior: first `max_retries` attempts are immediate (no delay),
-    /// followed by one delayed attempt, then the counter resets and the cycle repeats.
-    /// Default: 3.
+    /// In the infinite streams without a [`Backoff`], `max_retries` + 1 attempts follow
+    /// each other at once, then there is a pause of 5 seconds, and the cycle repeats.
+    /// Not used by [`connect_resilient`]. Default: 3.
     pub max_retries: u32,
-    /// Optional metrics collection for monitoring reconnection behavior
+    /// Counts the reconnections of the infinite streams. Not used by
+    /// [`connect_resilient`].
     #[serde(skip)]
     pub metrics: Option<ResilientMetrics>,
     /// Global cumulative attempts counter shared across stream instances

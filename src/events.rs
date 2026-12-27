@@ -24,6 +24,8 @@
 //! # }
 //! ```
 
+#![warn(missing_docs)]
+
 use crate::AmiMessage;
 use std::str::FromStr;
 use std::time::{Duration, SystemTime};
@@ -38,47 +40,69 @@ use std::time::{Duration, SystemTime};
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Event {
+    /// A channel was created.
     Newchannel(ChannelEvent),
+    /// The state of a channel changed, for example to ringing or up.
     Newstate(ChannelEvent),
+    /// The number or the name of the other side of a channel changed.
     NewConnectedLine(ChannelEvent),
+    /// A channel ended.
     Hangup(ChannelHangup),
+    /// A channel put the other side on hold.
     Hold(ChannelEvent),
+    /// A channel took the other side off hold.
     Unhold(ChannelEvent),
     /// A channel starts to call another one.
-    DialBegin(Dial),
+    DialBegin(Box<Dial>),
     /// Something changed in the call, such as `RINGING` in its status.
-    DialState(Dial),
+    DialState(Box<Dial>),
     /// The call was answered or failed, as its status says.
-    DialEnd(Dial),
+    DialEnd(Box<Dial>),
+    /// The result of an `Originate` with `Async`.
     OriginateResponse(OriginateResponse),
+    /// A bridge was created.
     BridgeCreate(BridgeEvent),
+    /// A bridge ended.
     BridgeDestroy(BridgeEvent),
     /// Two bridges become one, as in an attended transfer.
     BridgeMerge(BridgeMerge),
+    /// A channel entered a bridge.
     BridgeEnter(BridgeChannel),
+    /// A channel left a bridge.
     BridgeLeave(BridgeChannel),
+    /// A transfer without talking to the target first.
     BlindTransfer(Box<BlindTransfer>),
+    /// A transfer after a call to the target.
     AttendedTransfer(Box<AttendedTransfer>),
+    /// A caller entered a queue.
     QueueCallerJoin(QueueCaller),
     /// The caller left the queue, for any reason. An agent answered only if there is an
     /// `AgentConnect` too, and the caller gave up if there is a `QueueCallerAbandon`. In
     /// other cases, the queue ended the wait, for example by its timeout.
     QueueCallerLeave(QueueCaller),
+    /// A caller hung up while waiting in a queue.
     QueueCallerAbandon(QueueCallerAbandon),
     /// The queue calls an agent.
-    AgentCalled(Agent),
+    AgentCalled(Box<AgentCall>),
     /// An agent answered.
-    AgentConnect(AgentConnect),
+    AgentConnect(Box<AgentConnect>),
     /// The call with an agent ended.
-    AgentComplete(AgentComplete),
-    AgentRingNoAnswer(AgentRingNoAnswer),
+    AgentComplete(Box<AgentComplete>),
+    /// An agent did not answer.
+    AgentRingNoAnswer(Box<AgentRingNoAnswer>),
     /// The agent hung up during the announcement, before talking to the caller.
-    AgentDump(Agent),
+    AgentDump(Box<AgentCall>),
+    /// A member was added to a queue.
     QueueMemberAdded(QueueMember),
+    /// A member was removed from a queue.
     QueueMemberRemoved(QueueMember),
+    /// A member was paused, or its pause ended.
     QueueMemberPause(QueueMember),
+    /// The penalty of a member changed.
     QueueMemberPenalty(QueueMember),
+    /// Whether the queue calls a member that is in a call changed.
     QueueMemberRinginuse(QueueMember),
+    /// The state of the device of a member changed, or its counters did.
     QueueMemberStatus(QueueMember),
     /// An event without a type in this version, or without a header that its type
     /// needs. Later versions can add types, so do not depend on an event being here:
@@ -92,6 +116,7 @@ pub enum Event {
 pub struct Channel {
     /// Such as `PJSIP/100-00000001`. It can change: use `uniqueid` to follow a channel.
     pub name: String,
+    /// The ID of the channel, which does not change.
     pub uniqueid: String,
     /// The `uniqueid` of the first channel of the call.
     pub linkedid: Option<String>,
@@ -100,14 +125,23 @@ pub struct Channel {
     pub state: Option<u32>,
     /// Such as `Ringing` or `Up`.
     pub state_description: Option<String>,
+    /// The number of the channel.
     pub caller_id_number: Option<String>,
+    /// The name of the channel.
     pub caller_id_name: Option<String>,
+    /// The number of the other side.
     pub connected_line_number: Option<String>,
+    /// The name of the other side.
     pub connected_line_name: Option<String>,
+    /// The language of the prompts, such as `en`.
     pub language: Option<String>,
+    /// The account code, for billing.
     pub account_code: Option<String>,
+    /// The context in the dialplan.
     pub context: Option<String>,
+    /// The extension in the dialplan.
     pub extension: Option<String>,
+    /// The priority in the dialplan.
     pub priority: Option<i32>,
     /// The names and the values of the variables of `channelvars`, in `manager.conf`.
     pub variables: Vec<(String, String)>,
@@ -117,31 +151,41 @@ pub struct Channel {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Bridge {
+    /// The ID of the bridge.
     pub uniqueid: String,
     /// Such as `basic`.
     pub bridge_type: Option<String>,
     /// Such as `simple_bridge`.
     pub technology: Option<String>,
+    /// The application that created it, if it says so.
     pub creator: Option<String>,
+    /// The name that its creator gave it.
     pub name: Option<String>,
+    /// How many channels it has after the event.
     pub channel_count: Option<u32>,
 }
 
+/// An event that only has a channel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ChannelEvent {
+    /// The channel of the event.
     pub channel: Channel,
 }
 
+/// The end of a channel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ChannelHangup {
+    /// The channel of the event.
     pub channel: Channel,
     /// The Q.850 cause: 16 is a normal clearing, 17 is busy.
     pub cause: Option<u32>,
+    /// Such as `Normal Clearing`.
     pub cause_description: Option<String>,
 }
 
+/// A call from a channel to another one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Dial {
@@ -169,17 +213,21 @@ pub struct OriginateResponse {
     pub success: bool,
     /// The channel, or what was called if there is none.
     pub channel: String,
+    /// The ID of the channel.
     pub uniqueid: Option<String>,
     /// Why it ended: 4 is answered, 5 is busy, 3 is not answered.
     pub reason: Option<u32>,
 }
 
+/// An event that only has a bridge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct BridgeEvent {
+    /// The bridge of the event.
     pub bridge: Bridge,
 }
 
+/// See [`Event::BridgeMerge`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct BridgeMerge {
@@ -189,28 +237,37 @@ pub struct BridgeMerge {
     pub from: Bridge,
 }
 
+/// A channel that enters or leaves a bridge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct BridgeChannel {
+    /// The bridge of the event.
     pub bridge: Bridge,
+    /// The channel of the event.
     pub channel: Channel,
     /// The `uniqueid` of the channel that this one replaces. Only in `BridgeEnter`.
     pub swap_uniqueid: Option<String>,
 }
 
+/// See [`Event::BlindTransfer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct BlindTransfer {
     /// `Success`, or why it failed.
     pub result: Option<String>,
+    /// Who transfers.
     pub transferer: Channel,
+    /// Who is transferred.
     pub transferee: Option<Channel>,
+    /// The bridge of the call.
     pub bridge: Option<Bridge>,
     /// Where to.
     pub context: Option<String>,
+    /// The extension of the target.
     pub extension: Option<String>,
 }
 
+/// See [`Event::AttendedTransfer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AttendedTransfer {
@@ -220,20 +277,26 @@ pub struct AttendedTransfer {
     pub original_transferer: Channel,
     /// The channel of the transferer in the call with the target.
     pub second_transferer: Channel,
+    /// Who is transferred.
     pub transferee: Option<Channel>,
     /// The server may omit it when the transferer ends the transfer by hanging up. It
     /// is then the channel that enters the original bridge after the `BridgeMerge`.
     pub target: Option<Channel>,
+    /// The bridge of the first call.
     pub original_bridge: Option<Bridge>,
+    /// The bridge of the call with the target.
     pub second_bridge: Option<Bridge>,
     /// Such as `Bridge`, `App` or `Fail`.
     pub destination_type: Option<String>,
 }
 
+/// A caller that enters or leaves a queue.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct QueueCaller {
+    /// The name of the queue.
     pub queue: String,
+    /// The channel of the caller.
     pub caller: Channel,
     /// The place of the caller, from 1.
     pub position: Option<u32>,
@@ -241,35 +304,51 @@ pub struct QueueCaller {
     pub count: Option<u32>,
 }
 
+/// See [`Event::QueueCallerAbandon`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct QueueCallerAbandon {
+    /// The name of the queue.
     pub queue: String,
+    /// The channel of the caller.
     pub caller: Channel,
+    /// The place of the caller, from 1.
     pub position: Option<u32>,
+    /// The place that the caller had at first.
     pub original_position: Option<u32>,
+    /// How long the caller waited.
     pub hold_time: Option<Duration>,
 }
 
+/// A call of a queue to an agent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct Agent {
+pub struct AgentCall {
+    /// The name of the queue.
     pub queue: String,
     /// Such as `PJSIP/100`.
     pub interface: String,
+    /// The name of the member, or its interface if it has none.
     pub member_name: Option<String>,
+    /// The channel of the caller.
     pub caller: Option<Channel>,
+    /// The channel of the agent.
     pub agent: Option<Channel>,
 }
 
+/// See [`Event::AgentConnect`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AgentConnect {
+    /// The name of the queue.
     pub queue: String,
     /// Such as `PJSIP/100`.
     pub interface: String,
+    /// The name of the member, or its interface if it has none.
     pub member_name: Option<String>,
+    /// The channel of the caller.
     pub caller: Option<Channel>,
+    /// The channel of the agent.
     pub agent: Option<Channel>,
     /// How long the caller waited.
     pub hold_time: Option<Duration>,
@@ -283,28 +362,39 @@ pub struct AgentConnect {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AgentComplete {
+    /// The name of the queue.
     pub queue: String,
     /// Such as `PJSIP/100`.
     pub interface: String,
+    /// The name of the member, or its interface if it has none.
     pub member_name: Option<String>,
+    /// The channel of the caller.
     pub caller: Option<Channel>,
+    /// The channel of the agent.
     pub agent: Option<Channel>,
     /// How long the caller waited.
     pub hold_time: Option<Duration>,
+    /// How long the caller and the agent talked.
     pub talk_time: Option<Duration>,
     /// Who ended it: `caller`, `agent` or `transfer`.
     pub reason: Option<String>,
 }
 
+/// See [`Event::AgentRingNoAnswer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AgentRingNoAnswer {
+    /// The name of the queue.
     pub queue: String,
     /// Such as `PJSIP/100`.
     pub interface: String,
+    /// The name of the member, or its interface if it has none.
     pub member_name: Option<String>,
+    /// The channel of the caller.
     pub caller: Option<Channel>,
+    /// The channel of the agent.
     pub agent: Option<Channel>,
+    /// How long the agent rang.
     pub ring_time: Option<Duration>,
 }
 
@@ -312,26 +402,38 @@ pub struct AgentRingNoAnswer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct QueueMember {
+    /// The name of the queue.
     pub queue: String,
     /// Such as `PJSIP/100`.
     pub interface: String,
+    /// The name of the member, or its interface if it has none.
     pub member_name: Option<String>,
+    /// The device whose state counts, if it is not the interface.
     pub state_interface: Option<String>,
     /// `dynamic`, `realtime` or `static`.
     pub membership: Option<String>,
+    /// The queue calls the members with a lower penalty first.
     pub penalty: Option<u32>,
+    /// How many calls of the queue the member answered.
     pub calls_taken: Option<u32>,
     /// When the last call ended. `None` if there was none.
     pub last_call: Option<SystemTime>,
+    /// When the last pause started. `None` if there was none.
     pub last_pause: Option<SystemTime>,
+    /// When the member was added.
     pub login_time: Option<SystemTime>,
+    /// Whether the member is in a call of the queue.
     pub in_call: Option<bool>,
     /// The state of the device: 1 is not in use, 2 is in use, 5 is unavailable, 6 is
     /// ringing.
     pub status: Option<u32>,
+    /// Whether the queue does not call the member.
     pub paused: Option<bool>,
+    /// Why it is paused.
     pub paused_reason: Option<String>,
+    /// Whether the queue calls the member during another call.
     pub ring_in_use: Option<bool>,
+    /// How long the member rests after each call.
     pub wrapup_time: Option<Duration>,
 }
 
@@ -359,9 +461,9 @@ impl Event {
                 cause: number(message, "Cause"),
                 cause_description: text("Cause-txt"),
             }),
-            "DialBegin" => Self::DialBegin(Dial::parse(message)?),
-            "DialState" => Self::DialState(Dial::parse(message)?),
-            "DialEnd" => Self::DialEnd(Dial::parse(message)?),
+            "DialBegin" => Self::DialBegin(Box::new(Dial::parse(message)?)),
+            "DialState" => Self::DialState(Box::new(Dial::parse(message)?)),
+            "DialEnd" => Self::DialEnd(Box::new(Dial::parse(message)?)),
             "OriginateResponse" => Self::OriginateResponse(OriginateResponse {
                 action_id: text("ActionID"),
                 success: text("Response")? == "Success",
@@ -408,36 +510,45 @@ impl Event {
                 original_position: number(message, "OriginalPosition"),
                 hold_time: seconds("HoldTime"),
             }),
-            "AgentCalled" => Self::AgentCalled(Agent::parse(message)?),
-            "AgentDump" => Self::AgentDump(Agent::parse(message)?),
-            "AgentConnect" => Self::AgentConnect(AgentConnect {
-                queue: text("Queue")?,
-                interface: text("Interface")?,
-                member_name: text("MemberName"),
-                caller: channel(""),
-                agent: channel("Dest"),
-                hold_time: seconds("HoldTime"),
-                ring_time: seconds("RingTime"),
-            }),
-            "AgentComplete" => Self::AgentComplete(AgentComplete {
-                queue: text("Queue")?,
-                interface: text("Interface")?,
-                member_name: text("MemberName"),
-                caller: channel(""),
-                agent: channel("Dest"),
-                hold_time: seconds("HoldTime"),
-                talk_time: seconds("TalkTime"),
-                reason: text("Reason"),
-            }),
-            "AgentRingNoAnswer" => Self::AgentRingNoAnswer(AgentRingNoAnswer {
-                queue: text("Queue")?,
-                interface: text("Interface")?,
-                member_name: text("MemberName"),
-                caller: channel(""),
-                agent: channel("Dest"),
-                // The only one in milliseconds.
-                ring_time: number(message, "RingTime").map(Duration::from_millis),
-            }),
+            "AgentCalled" => Self::AgentCalled(Box::new(AgentCall::parse(message)?)),
+            "AgentDump" => Self::AgentDump(Box::new(AgentCall::parse(message)?)),
+            "AgentConnect" => {
+                let call = AgentCall::parse(message)?;
+                Self::AgentConnect(Box::new(AgentConnect {
+                    queue: call.queue,
+                    interface: call.interface,
+                    member_name: call.member_name,
+                    caller: call.caller,
+                    agent: call.agent,
+                    hold_time: seconds("HoldTime"),
+                    ring_time: seconds("RingTime"),
+                }))
+            }
+            "AgentComplete" => {
+                let call = AgentCall::parse(message)?;
+                Self::AgentComplete(Box::new(AgentComplete {
+                    queue: call.queue,
+                    interface: call.interface,
+                    member_name: call.member_name,
+                    caller: call.caller,
+                    agent: call.agent,
+                    hold_time: seconds("HoldTime"),
+                    talk_time: seconds("TalkTime"),
+                    reason: text("Reason"),
+                }))
+            }
+            "AgentRingNoAnswer" => {
+                let call = AgentCall::parse(message)?;
+                Self::AgentRingNoAnswer(Box::new(AgentRingNoAnswer {
+                    queue: call.queue,
+                    interface: call.interface,
+                    member_name: call.member_name,
+                    caller: call.caller,
+                    agent: call.agent,
+                    // The only one in milliseconds.
+                    ring_time: number(message, "RingTime").map(Duration::from_millis),
+                }))
+            }
             "QueueMemberAdded" => Self::QueueMemberAdded(QueueMember::parse(message)?),
             "QueueMemberRemoved" => Self::QueueMemberRemoved(QueueMember::parse(message)?),
             "QueueMemberPause" => Self::QueueMemberPause(QueueMember::parse(message)?),
@@ -452,8 +563,8 @@ impl Event {
 
 impl Channel {
     fn parse(message: &AmiMessage, prefix: &str) -> Option<Self> {
-        let header = |name| format!("{prefix}{name}");
-        let text = |name| text(message, &header(name));
+        let get = |name| message.get_prefixed(prefix, name);
+        let text = |name| get(name).and_then(known);
         let variable = |variable: &str| {
             let (name, value) = variable.split_once('=')?;
             Some((name.to_string(), unescape(value)))
@@ -463,7 +574,7 @@ impl Channel {
             name: text("Channel")?,
             uniqueid: text("Uniqueid")?,
             linkedid: text("Linkedid"),
-            state: number(message, &header("ChannelState")),
+            state: get("ChannelState").and_then(|value| value.parse().ok()),
             state_description: text("ChannelStateDesc"),
             caller_id_number: text("CallerIDNum"),
             caller_id_name: name("CallerIDName"),
@@ -473,9 +584,9 @@ impl Channel {
             account_code: text("AccountCode"),
             context: text("Context"),
             extension: text("Exten"),
-            priority: number(message, &header("Priority")),
+            priority: get("Priority").and_then(|value| value.parse().ok()),
             variables: message
-                .get_all(&header("ChanVariable"))
+                .get_all_prefixed(prefix, "ChanVariable")
                 .filter_map(variable)
                 .collect(),
         })
@@ -484,15 +595,15 @@ impl Channel {
 
 impl Bridge {
     fn parse(message: &AmiMessage, prefix: &str) -> Option<Self> {
-        let header = |name| format!("{prefix}Bridge{name}");
-        let text = |name| text(message, &header(name));
+        let get = |name| message.get_prefixed(prefix, name);
+        let text = |name| get(name).and_then(known);
         Some(Self {
-            uniqueid: text("Uniqueid")?,
-            bridge_type: text("Type"),
-            technology: text("Technology"),
-            creator: text("Creator"),
-            name: text("Name"),
-            channel_count: number(message, &header("NumChannels")),
+            uniqueid: text("BridgeUniqueid")?,
+            bridge_type: text("BridgeType"),
+            technology: text("BridgeTechnology"),
+            creator: text("BridgeCreator"),
+            name: text("BridgeName"),
+            channel_count: get("BridgeNumChannels").and_then(|value| value.parse().ok()),
         })
     }
 }
@@ -538,7 +649,7 @@ impl QueueCaller {
     }
 }
 
-impl Agent {
+impl AgentCall {
     fn parse(message: &AmiMessage) -> Option<Self> {
         Some(Self {
             queue: text(message, "Queue")?,
@@ -584,7 +695,10 @@ impl QueueMember {
 
 /// The value of a header, unless it is empty or the server does not know it.
 fn text(message: &AmiMessage, name: &str) -> Option<String> {
-    let value = message.get(name)?;
+    message.get(name).and_then(known)
+}
+
+fn known(value: &str) -> Option<String> {
     let known = !value.is_empty() && value != "<unknown>";
     known.then(|| value.to_string())
 }
@@ -878,6 +992,12 @@ ChanVariable: FOO={\"a\":\"b\\c\"}
             let debug = format!("{:?}", event(&format!("Event: {name}\n{text}")));
             assert_eq!(debug.split('(').next(), Some(name));
         }
+    }
+
+    #[test]
+    fn test_event_has_the_size_of_one_channel() {
+        let size = std::mem::size_of::<Event>();
+        assert!(size <= 2 * std::mem::size_of::<Channel>(), "{size}");
     }
 
     #[test]

@@ -5,7 +5,24 @@
 //! - **Typed AMI messages**: Actions, Events, and Responses as Rust enums/structs.
 //! - **Stream-based API**: Consume events via `tokio_stream`.
 //! - **Asynchronous operations**: Fully based on Tokio.
-//! - **Resilient connections**: Optional resilient module with heartbeat and automatic reconnection.
+//! - **Resilient connections**: Heartbeat and automatic reconnection.
+//!
+//! ## Which One to Use
+//!
+//! | To | Use |
+//! |---|---|
+//! | Receive events and send actions in a service | [`ResilientBuilder::connect_with_messages`](resilient::ResilientBuilder::connect_with_messages) |
+//! | Only receive events, reconnecting | [`ResilientBuilder::messages_stream`](resilient::ResilientBuilder::messages_stream) |
+//! | Only send actions, reconnecting | [`ResilientBuilder::connect`](resilient::ResilientBuilder::connect) |
+//! | Control the connection yourself | [`Manager`] |
+//! | Send a common action | [`Manager::send`] with a type of [`actions`] |
+//! | Send any other action | [`Manager::send`] with an [`ActionRequest`] |
+//! | Read events of queues, calls, bridges and transfers | [`events::Event`], from an [`AmiMessage`] |
+//! | Read any event, with every header | [`AmiMessage`], from a stream of [`Update`] |
+//! | Choose the events that the server sends | [`EventFilter`] |
+//!
+//! [`Manager::send_action`], [`AmiAction`] and [`AmiEvent`] came first and keep working.
+//! For new code, prefer the ones above.
 //!
 //! ## Usage Example
 //!
@@ -40,43 +57,29 @@
 //!
 //! ## Resilient Connections
 //!
-//! For production applications that need automatic reconnection and heartbeat monitoring,
-//! use the `resilient` module:
-//!
 //! ```rust,no_run
-//! use asterisk_manager::resilient::{ResilientOptions, connect_resilient};
-//! use asterisk_manager::ManagerOptions;
+//! use asterisk_manager::resilient::{Backoff, ResilientBuilder, ResilientOptions};
+//! use asterisk_manager::Update;
+//! use tokio_stream::StreamExt;
 //!
-//! #[tokio::main]
-//! async fn main() -> Result<(), Box<dyn std::error::Error>> {
-//!     let options = ResilientOptions {
-//!         manager_options: ManagerOptions {
-//!             port: 5038,
-//!             host: "127.0.0.1".to_string(),
-//!             username: "admin".to_string(),
-//!             password: "password".to_string(),
-//!             events: true,
-//!         },
-//!         buffer_size: 2048,
-//!         enable_heartbeat: true,
-//!         enable_watchdog: true,
-//!         heartbeat_interval: 30,
-//!         watchdog_interval: 1,
-//!         max_retries: 3,
-//!         metrics: None,
-//!         cumulative_attempts_counter: None,
-//!     };
-//!     
-//!     let manager = connect_resilient(options).await?;
-//!     // Manager now has heartbeat and automatic reconnection enabled
-//!     Ok(())
+//! # async fn example() -> Result<(), asterisk_manager::AmiError> {
+//! let options = ResilientOptions::default(); // Set `manager_options`
+//! let builder = ResilientBuilder::new(options).backoff(Backoff::default());
+//! let (manager, mut updates) = builder.connect_with_messages().await?;
+//! while let Some(update) = updates.next().await {
+//!     if let Update::Message(message) = update {
+//!         println!("{} on {:?}", message.name(), message.get("Channel"));
+//!     }
 //! }
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! ## Features
 //!
 //! - Login/logout, sending actions, and receiving AMI events.
-//! - Support for common events (`Newchannel`, `Hangup`, `PeerStatus`) and fallback for unknown events.
+//! - TLS, with the `tls` feature.
+//! - Schemas of `utoipa` for the types that applications return as JSON, with the `docs` feature.
 //! - Detailed error handling via the `AmiError` enum.
 //! - Configurable buffer sizes for high-throughput applications.
 //! - Heartbeat monitoring with configurable interval and automatic disconnection on failure.
@@ -95,7 +98,7 @@
 #![allow(clippy::result_large_err)]
 
 use serde::de::Deserializer;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -286,7 +289,7 @@ impl std::fmt::Debug for AmiAction {
             } => f
                 .debug_struct("Custom")
                 .field("action", action)
-                .field("params", params)
+                .field("params", &request::HideSecrets(params))
                 .field("action_id", action_id)
                 .finish(),
         }
@@ -348,12 +351,21 @@ pub enum AmiEvent {
     UnknownEvent {
         #[serde(rename = "Event")]
         event_type: String,
-        #[serde(flatten)]
+        /// Every header, also the `Event`.
+        #[serde(flatten, serialize_with = "serialize_without_event")]
         fields: HashMap<String, String>,
     },
     InternalConnectionLost {
         error: String,
     },
+}
+
+/// The name of the event is already in its own field.
+fn serialize_without_event<S: Serializer>(
+    fields: &HashMap<String, String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_map(fields.iter().filter(|(name, _)| *name != "Event"))
 }
 
 impl<'de> Deserialize<'de> for AmiEvent {
@@ -425,6 +437,7 @@ impl<'de> Deserialize<'de> for AmiEvent {
 pub enum AmiError {
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
+    /// Not used by this version.
     #[error("Parse error: {0}")]
     ParseError(String),
     #[error("Serialize error: {0}")]
@@ -439,6 +452,7 @@ pub enum AmiError {
     ConnectionClosed,
     #[error("Operation timed out")]
     Timeout,
+    /// Not used by this version.
     #[error("Login required")]
     LoginRequired,
     #[error("Internal channel error: {0}")]
@@ -447,6 +461,7 @@ pub enum AmiError {
     EventStreamLagged(#[from] tokio::sync::broadcast::error::RecvError),
     #[error("Not connected to AMI server")]
     NotConnected,
+    /// Not used by this version. For applications.
     #[error("Other error: {0}")]
     Other(String),
 }
@@ -3842,5 +3857,38 @@ mod tests {
         assert_eq!(originate(&[("async", "Yes")]), Duration::ZERO);
         let hangup = ActionRequest::new("Hangup").header("Timeout", "5000");
         assert_eq!(hangup.server_time(), Duration::ZERO);
+    }
+
+    #[test]
+    fn test_unknown_event_has_its_name_once_in_json() {
+        let block = "Event: FullyBooted\r\nStatus: ok\r\n\r\n";
+        let event = AmiMessage::parse(block).event().unwrap();
+        let json = serde_json::to_string(&event).unwrap();
+        assert_eq!(json.matches("\"Event\"").count(), 1, "{json}");
+        // It is still in the fields, and converts back to the same event.
+        let restored: AmiEvent = serde_json::from_str(&json).unwrap();
+        for event in [event, restored] {
+            let AmiEvent::UnknownEvent { event_type, fields } = event else {
+                panic!("known event");
+            };
+            assert_eq!(event_type, "FullyBooted");
+            assert_eq!(fields["Event"], "FullyBooted");
+            assert_eq!(fields["Status"], "ok");
+        }
+    }
+
+    #[test]
+    fn test_debug_of_a_custom_action_hides_the_secrets() {
+        let action = AmiAction::Custom {
+            action: "Login".to_string(),
+            params: HashMap::from([
+                ("secret".to_string(), "test-value".to_string()),
+                ("Username".to_string(), "ana".to_string()),
+            ]),
+            action_id: None,
+        };
+        let debug = format!("{action:?}");
+        assert!(!debug.contains("test-value"), "{debug}");
+        assert!(debug.contains("ana"), "{debug}");
     }
 }

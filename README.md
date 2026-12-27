@@ -16,12 +16,19 @@ This crate simplifies communication with AMI by handling connection, authenticat
   - [1. Installation](#1-installation)
   - [2. Usage Example](#2-usage-example)
 - [📖 Core Concepts](#-core-concepts)
+  - [Which One to Use](#which-one-to-use)
   - [The `Manager`](#the-manager)
+  - [TLS](#tls)
   - [Sending Actions](#sending-actions)
   - [Consuming Events](#consuming-events)
 - [📝 API Documentation with Utoipa](#-api-documentation-with-utoipa)
 - [🔌 Resilient Connections](#-resilient-connections)
+  - [Slow Readers](#slow-readers)
+  - [Complete Messages](#complete-messages)
+  - [Avoiding Duplicates](#avoiding-duplicates)
+  - [Choosing the Events](#choosing-the-events)
 - [🔌 Reconnection Strategy](#-reconnection-strategy)
+- [🔒 Compatibility](#-compatibility)
 - [🤝 Contributing](#-contributing)
 - [📜 License](#-license)
 
@@ -32,7 +39,7 @@ This crate simplifies communication with AMI by handling connection, authenticat
 -   **Robust Concurrency**: The internal architecture uses dedicated I/O tasks (Reader, Writer, and Dispatcher) to prevent deadlocks, ensuring high performance even when receiving a flood of events while sending actions.
 -   **Stream-Based API**: Consume AMI events reactively and efficiently using the `Stream` abstraction from `tokio_stream`.
 -   **Resilient Connections**: Optional resilient module with heartbeat monitoring, automatic reconnection, infinite event streams, and configurable buffer sizes for production environments.
--   **Optional OpenAPI/Swagger Support**: Includes a `docs` feature flag to enable `utoipa::ToSchema` implementations on all public types, allowing for automatic and accurate API documentation generation.
+-   **Optional OpenAPI/Swagger Support**: Includes a `docs` feature flag that implements `utoipa::ToSchema` for the types that applications return as JSON, such as `AmiResponse`, `AmiEvent` and `AmiMessage`.
 -   **Detailed Error Handling**: A comprehensive `AmiError` enum allows robust handling of different failure scenarios.
 
 ## 🚀 Getting Started
@@ -61,7 +68,6 @@ This example connects to AMI, sends a simple action (`Ping`), and then sends a l
 
 ```rust,no_run
 use asterisk_manager::{Manager, ManagerOptions, AmiAction};
-use tokio_stream::StreamExt;
 use std::collections::HashMap;
 
 #[tokio::main]
@@ -104,6 +110,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 ## 📖 Core Concepts
+
+### Which One to Use
+
+| To | Use |
+|---|---|
+| Receive events and send actions in a service | `ResilientBuilder::connect_with_messages`: one connection that reconnects by itself |
+| Only receive events, reconnecting | `ResilientBuilder::messages_stream` |
+| Only send actions, reconnecting | `ResilientBuilder::connect` |
+| Control the connection yourself | `Manager` |
+| Send a common action | `Manager::send` with a type of `actions`, such as `Originate` |
+| Send any other action | `Manager::send` with an `ActionRequest` |
+| Read events of queues, calls, bridges and transfers | `events::Event::from(&message)` |
+| Read any event, with every header | `AmiMessage`, from a stream of messages |
+
+`send_action`, `AmiAction`, `AmiEvent`, `all_events_stream` and `infinite_events_stream` came first and keep working. For new code, prefer the ones above: they have repeated headers, tell a refused action from a lost one, and report lost events.
 
 ### The `Manager`
 
@@ -207,7 +228,7 @@ To enable it, add the `docs` feature in your `Cargo.toml`:
 ```toml
 asterisk-manager = { version = "2.3.1", features = ["docs"] }
 ```
-With this feature enabled, all public types like `AmiResponse` and `AmiEvent` will derive `utoipa::ToSchema`. You can then reference them directly in your Actix-web or Axum controller documentation.
+With this feature enabled, `AmiResponse`, `AmiAction`, `AmiEvent` with its data, and `AmiMessage` implement `utoipa::ToSchema`. You can then reference them directly in your Actix-web or Axum controller documentation.
 
 ```rust,ignore
 // In your application's controller
@@ -239,19 +260,20 @@ For production applications that require high availability and fault tolerance, 
 Configuration notes:
 
 - `heartbeat_interval` (seconds): controls how often a heartbeat `Ping` is sent when using the `resilient` module. Lower values mean faster failure detection but more AMI traffic.
-- `max_retries`: number of immediate reconnection attempts before adding 5-second delays in cycles. The logic works in cycles: first `max_retries` attempts are immediate, then one attempt with a 5-second delay, then the cycle repeats. Tune this depending on how aggressive you want reconnection attempts to be.
-- `metrics`: optional `ResilientMetrics` instance for collecting reconnection statistics (attempts, successes, failures, timing). Set to `Some(ResilientMetrics::new())` to enable metrics collection.
+- `max_retries`: in the infinite streams without a `Backoff`, `max_retries` + 1 attempts follow each other at once, then there is a pause of 5 seconds, and the cycle repeats.
+- `metrics`: in the infinite streams, an optional `ResilientMetrics` instance for collecting reconnection statistics (attempts, successes, failures, timing). Set to `Some(ResilientMetrics::new())` to enable metrics collection.
 
 ### Example Usage
 
 ```rust,no_run
-use asterisk_manager::resilient::{ResilientOptions, connect_resilient, infinite_events_stream};
-use asterisk_manager::ManagerOptions;
+use asterisk_manager::events::Event;
+use asterisk_manager::resilient::{Backoff, ResilientBuilder, ResilientOptions};
+use asterisk_manager::{ActionRequest, ManagerOptions, Update};
 use tokio_stream::StreamExt;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let resilient_options = ResilientOptions {
+    let options = ResilientOptions {
         manager_options: ManagerOptions {
             port: 5038,
             host: "127.0.0.1".to_string(),
@@ -259,31 +281,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             password: "password".to_string(),
             events: true,
         },
-        buffer_size: 2048,
-        enable_heartbeat: true,
-        enable_watchdog: true,
-        heartbeat_interval: 30,
-        watchdog_interval: 1,
-        max_retries: 3,
-        metrics: None,
-        cumulative_attempts_counter: None,
+        ..Default::default()
     };
+    let builder = ResilientBuilder::new(options).backoff(Backoff::default());
 
-    // Option 1: Connect with resilient features
-    let manager = connect_resilient(resilient_options.clone()).await?;
-    
-    // Option 2: Create an infinite event stream that handles reconnection
-    let mut event_stream = infinite_events_stream(resilient_options).await?;
-    
-    tokio::pin!(event_stream);
-    
-    while let Some(event_result) = event_stream.next().await {
-        match event_result {
-            Ok(event) => println!("Received event: {:?}", event),
-            Err(e) => println!("Error receiving event: {:?}", e),
+    // One connection, which reconnects by itself, for events and actions
+    let (manager, mut updates) = builder.connect_with_messages().await?;
+    while let Some(update) = updates.next().await {
+        match update {
+            // Also after each reconnection: what happened in between is lost
+            Update::Connected => {
+                let manager = manager.clone();
+                tokio::spawn(async move {
+                    let queues = manager.send(ActionRequest::new("QueueStatus")).await;
+                    println!("{queues:?}");
+                });
+            }
+            Update::Message(message) => {
+                if let Event::Hangup(event) = Event::from(&message) {
+                    println!("{} ended: {:?}", event.channel.name, event.cause);
+                }
+            }
+            Update::Disconnected { reason, .. } => println!("disconnected: {reason}"),
+            Update::Missed(count) => println!("{count} updates lost"),
+            _ => {}
         }
     }
-    
     Ok(())
 }
 ```
@@ -390,9 +413,12 @@ The user in `manager.conf` needs the `system` class in its `write` option for `o
 
 ### Traditional Approach
 
-The core library **does not** include built-in automatic reconnection logic by design. The philosophy is to provide robust building blocks so you can implement the reconnection strategy that best fits your application (e.g., fixed delays, exponential backoff, fixed number of attempts, etc.).
+A plain `Manager` does not reconnect by itself, unless you call `start_watchdog`. When the connection is lost:
 
-When the connection is lost, methods like `send_action` will return an `AmiError::ConnectionClosed`, and the event stream will end. Your application should handle these signals by creating a new `Manager` instance and calling `connect_and_login` again.
+- The actions that wait for a response fail with `AmiError::ConnectionClosed`, and the next ones with `AmiError::NotConnected`.
+- The event streams return `AmiEvent::InternalConnectionLost`, and do **not** end.
+
+Call `connect_and_login` again in the same `Manager`. Its streams go on with the events of the new connection.
 
 ### Resilient Approach
 

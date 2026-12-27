@@ -12,6 +12,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 -   The `actions` module, with types for the most used actions: `Originate`, `Hangup`, `Redirect`, `QueueAdd`, `QueueRemove`, `QueuePause`, `Getvar` and `Setvar`. `Originate` does not hold the connection until the call is answered, and gives its variables their exact value, also with commas. ([#25](https://github.com/gabriellramos/rust-asterisk-manager/issues/25))
 -   The `events` module, with types for the events of queues, calls, bridges and transfers. `Event::from` makes them from an `AmiMessage`, and never fails: what the server omits is `None`. ([#67](https://github.com/gabriellramos/rust-asterisk-manager/issues/67))
 
+### Changed
+
+-   The documentation starts with which type to use for each need, and its examples use one connection for events and actions.
+
+### Fixed
+
+-   The JSON of an `AmiEvent::UnknownEvent` had the `Event` key twice, which some readers refuse. Its `fields` do not change. ([#69](https://github.com/gabriellramos/rust-asterisk-manager/issues/69))
+-   The `Debug` output of an `AmiAction::Custom` showed the `Secret` and `Password` headers. ([#69](https://github.com/gabriellramos/rust-asterisk-manager/issues/69))
+-   The web examples: `/calls` of the resilient one always returned an empty list, and the traditional one did not reconnect by itself. ([#69](https://github.com/gabriellramos/rust-asterisk-manager/issues/69))
+
 ## [2.3.1] - 2026-12-27
 
 ### Fixed
@@ -182,7 +192,9 @@ This release introduces a comprehensive resilient connection module for producti
 
 -   **Fixed delay implementation**: Uses fixed 5-second delays for predictable reconnection behavior and simplified troubleshooting.
 
-Upgrade note: If your code constructs `ResilientOptions` manually, add the `max_retries` and `metrics` fields or switch to `ResilientOptions::default()` and adjust fields as needed. The default values preserve the previous behavior (30s heartbeat, 3 retries, no metrics).-   **Production-Ready Examples**:
+Upgrade note: If your code constructs `ResilientOptions` manually, add the `max_retries` and `metrics` fields or switch to `ResilientOptions::default()` and adjust fields as needed. The default values preserve the previous behavior (30s heartbeat, 3 retries, no metrics).
+
+-   **Production-Ready Examples**:
     -   **Resilient Actix Web Example** (`examples/actix_web_resilient_example.rs`): Demonstrates resilient connections in a real-world web application scenario with automatic reconnection
     -   **Examples Documentation** (`examples/README.md`): Comprehensive comparison between traditional and resilient approaches
 

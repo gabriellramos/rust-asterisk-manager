@@ -27,6 +27,8 @@
 //! # }
 //! ```
 
+#![warn(missing_docs)]
+
 use crate::{ActionRequest, AmiResponse};
 use std::time::Duration;
 
@@ -226,6 +228,8 @@ action! {
 }
 
 impl Hangup {
+    /// Hangs up the channel with this name or unique ID, or the ones whose name matches
+    /// a regular expression between slashes, such as `/^PJSIP\/100-/`.
     pub fn new(channel: impl Into<String>) -> Self {
         Self::action().with_required("Channel", channel)
     }
@@ -299,9 +303,14 @@ impl QueueAdd {
         self.with("Penalty", penalty.min(i32::MAX as u32).to_string())
     }
 
-    /// Adds it paused, for a reason that the events show.
-    pub fn paused(self, reason: impl Into<String>) -> Self {
-        self.with("Paused", "true").with("Reason", reason)
+    /// Adds it paused.
+    pub fn paused(self) -> Self {
+        self.with("Paused", "true")
+    }
+
+    /// Why it is paused, as the events show it.
+    pub fn reason(self, reason: impl Into<String>) -> Self {
+        self.with("Reason", reason)
     }
 
     /// The name of the member in the events and in the log.
@@ -329,6 +338,7 @@ action! {
 }
 
 impl QueueRemove {
+    /// `interface` is what the queue calls, such as `PJSIP/100`.
     pub fn new(queue: impl Into<String>, interface: impl Into<String>) -> Self {
         Self::action()
             .with_required("Queue", queue)
@@ -343,12 +353,14 @@ action! {
 }
 
 impl QueuePause {
+    /// Starts a pause.
     pub fn pause(interface: impl Into<String>) -> Self {
         Self::action()
             .with_required("Interface", interface)
             .with("Paused", "true")
     }
 
+    /// Ends the pause.
     pub fn unpause(interface: impl Into<String>) -> Self {
         Self::action()
             .with_required("Interface", interface)
@@ -373,10 +385,12 @@ action! {
 }
 
 impl Getvar {
+    /// Reads a global variable.
     pub fn global(name: impl Into<String>) -> Self {
         Self::action().with_required("Variable", name)
     }
 
+    /// Reads a variable of a channel.
     pub fn of_channel(channel: impl Into<String>, name: impl Into<String>) -> Self {
         Self::global(name).with_required("Channel", channel)
     }
@@ -395,12 +409,14 @@ action! {
 }
 
 impl Setvar {
+    /// Sets a global variable.
     pub fn global(name: impl Into<String>, value: impl Into<String>) -> Self {
         Self::action()
             .with_required("Variable", name)
             .with("Value", value)
     }
 
+    /// Sets a variable of a channel.
     pub fn of_channel(
         channel: impl Into<String>,
         name: impl Into<String>,
@@ -592,7 +608,9 @@ mod tests {
         optional(Hangup::new("a").cause(17).into(), &["Cause: 17"]);
         // The server ignores a cause above this one.
         optional(Hangup::new("a").cause(200).into(), &["Cause: 127"]);
-        let member = QueueAdd::new("a", "b").paused("lunch");
+        let member = QueueAdd::new("a", "b").paused().reason("lunch");
         optional(member.into(), &["Paused: true", "Reason: lunch"]);
+        let member = headers(QueueAdd::new("a", "b").paused());
+        assert!(!member.iter().any(|header| header.starts_with("Reason")));
     }
 }
