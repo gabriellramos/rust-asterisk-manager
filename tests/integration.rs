@@ -1887,6 +1887,466 @@ mod actions {
     }
 }
 
+mod typed_events {
+    use super::*;
+    use asterisk_manager::actions::{Hangup, Originate, QueueAdd, QueuePause, QueueRemove};
+    use asterisk_manager::events::{Channel, Event};
+    use std::time::SystemTime;
+
+    /// Returns the first value that `select` extracts from the typed events.
+    async fn wait_for_event<T>(
+        updates: &mut (impl Stream<Item = Update> + Unpin),
+        mut select: impl FnMut(Event) -> Option<T>,
+    ) -> T {
+        wait_for_message(updates, |message| {
+            let event = Event::from(message);
+            // Every event of these names has what its type needs.
+            let typed = [
+                "Agent",
+                "QueueCaller",
+                "QueueMember",
+                "Dial",
+                "Bridge",
+                "Newchannel",
+                "Newstate",
+                "NewConnectedLine",
+                "Hangup",
+                "Hold",
+                "Unhold",
+                "OriginateResponse",
+            ];
+            let is_typed = typed.iter().any(|name| message.name().starts_with(name))
+                && message.name() != "HangupRequest";
+            assert!(!is_typed || event != Event::Other, "{message:?}");
+            select(event)
+        })
+        .await
+    }
+
+    fn is(channel: &Option<Channel>, id: &str) -> bool {
+        channel.as_ref().is_some_and(|c| c.uniqueid == id)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn call_has_its_channels_and_its_bridge() {
+        let manager = connect().await;
+        let mut updates = manager.messages_stream().await;
+        let id = &unique_id();
+        // The channel of the queue calls the agent, and a bridge connects them.
+        let call = Originate::to_application("Local/queue-bridged@ami-test/n", "Wait", "6")
+            .channel_id(id)
+            .caller_id("Sales <200>");
+        let response = manager.send(call).await.unwrap();
+        let caller = &format!("{id};2");
+
+        // The result has no order with the other events: it can be the first.
+        let mut created = None;
+        let mut originated = None;
+        let mut dialed = None;
+        let mut entered = None;
+        let mut left = None;
+        wait_for_event(&mut updates, |event| {
+            match event {
+                Event::Newchannel(event) if event.channel.uniqueid == *id => {
+                    created = Some(event.channel);
+                }
+                Event::OriginateResponse(event) if event.action_id == response.action_id => {
+                    originated = Some(event);
+                }
+                Event::DialEnd(event) if is(&event.caller, caller) => dialed = Some(event),
+                Event::BridgeEnter(event) if event.channel.uniqueid == *caller => {
+                    entered = Some(event);
+                }
+                Event::BridgeLeave(event) if event.channel.uniqueid == *caller => {
+                    left = Some(event);
+                }
+                _ => {}
+            }
+            let all = originated.is_some() && dialed.is_some() && left.is_some();
+            all.then_some(())
+        })
+        .await;
+
+        let created = created.unwrap();
+        assert!(created.name.starts_with("Local/queue-bridged@ami-test"));
+        // The variables of `channelvars`, in manager.conf.
+        let variable = |name: &str| (name.to_string(), String::new());
+        assert_eq!(created.variables, [variable("FOO"), variable("BAR")]);
+        let originated = originated.unwrap();
+        assert!(originated.success);
+        assert_eq!(originated.uniqueid.as_ref(), Some(id));
+        assert_eq!(originated.reason, Some(4));
+        let dialed = dialed.unwrap();
+        assert_eq!(dialed.status.as_deref(), Some("ANSWER"));
+        assert!(dialed.destination.name.starts_with("PJSIP/sipp-answer-"));
+        let (entered, left) = (entered.unwrap().bridge, left.unwrap().bridge);
+        assert_eq!(entered.uniqueid, left.uniqueid);
+        assert!(entered.channel_count > left.channel_count);
+
+        let hangup = wait_for_event(&mut updates, |event| match event {
+            Event::Hangup(event) if event.channel.uniqueid == *caller => Some(event),
+            _ => None,
+        })
+        .await;
+        assert_eq!(hangup.cause, Some(16));
+        assert_eq!(hangup.cause_description.as_deref(), Some("Normal Clearing"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn queue_events_have_the_caller_the_agent_and_the_times() {
+        let manager = connect().await;
+        let mut updates = manager.messages_stream().await;
+        // One agent lets it ring for a second, and the other answers.
+        let id = &unique_id();
+        let call = Originate::to_application("Local/queue-timed@ami-test/n", "Wait", "4");
+        manager.send(call.channel_id(id)).await.unwrap();
+        let caller = &format!("{id};2");
+
+        let joined = wait_for_event(&mut updates, |event| match event {
+            Event::QueueCallerJoin(event) if event.caller.uniqueid == *caller => Some(event),
+            _ => None,
+        })
+        .await;
+        assert_eq!(joined.queue, "timed");
+        assert!(joined.position >= Some(1) && joined.count >= joined.position);
+
+        let missed = wait_for_event(&mut updates, |event| match event {
+            Event::AgentRingNoAnswer(event) if is(&event.caller, caller) => Some(event),
+            _ => None,
+        })
+        .await;
+        assert_eq!(missed.interface, RINGING_AGENT);
+        let ring_time = missed.ring_time.unwrap();
+        let seconds = Duration::from_millis(900)..Duration::from_secs(4);
+        assert!(seconds.contains(&ring_time), "{ring_time:?}");
+
+        let answered = wait_for_event(&mut updates, |event| match event {
+            Event::AgentConnect(event) if is(&event.caller, caller) => Some(event),
+            _ => None,
+        })
+        .await;
+        assert_eq!(answered.interface, ANSWERING_AGENT);
+        let agent = answered.agent.unwrap();
+        assert!(agent.name.starts_with("PJSIP/sipp-answer-"));
+        let hold_time = answered.hold_time.unwrap();
+        let seconds = Duration::from_secs(1)..Duration::from_secs(10);
+        assert!(seconds.contains(&hold_time), "{hold_time:?}");
+        assert!(answered.ring_time.unwrap() < Duration::from_secs(5));
+
+        // The server may omit the channels, if they no longer exist.
+        let completed = wait_for_event(&mut updates, |event| match event {
+            Event::AgentComplete(event) if event.queue == "timed" => {
+                let known = event.caller.as_ref().or(event.agent.as_ref());
+                let ours = known.is_some_and(|c| [caller, &agent.uniqueid].contains(&&c.uniqueid));
+                ours.then_some(event)
+            }
+            _ => None,
+        })
+        .await;
+        assert_eq!(completed.interface, ANSWERING_AGENT);
+        assert_eq!(completed.reason.as_deref(), Some("caller"));
+        assert!(completed.talk_time.unwrap() < Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn member_events_have_its_state() {
+        let manager = connect().await;
+        let mut updates = manager.messages_stream().await;
+        let interface = &format!("Local/{}@ami-test", unique_id());
+        let add = QueueAdd::new("members", interface)
+            .penalty(3)
+            .wrapup_time(Duration::from_secs(7));
+        let before = SystemTime::now() - Duration::from_secs(60);
+        manager.send(add).await.unwrap();
+        let added = wait_for_event(&mut updates, |event| match event {
+            Event::QueueMemberAdded(event) if event.interface == *interface => Some(event),
+            _ => None,
+        })
+        .await;
+        assert_eq!(added.membership.as_deref(), Some("dynamic"));
+        assert_eq!(added.penalty, Some(3));
+        assert_eq!(added.wrapup_time, Some(Duration::from_secs(7)));
+        assert_eq!((added.paused, added.in_call), (Some(false), Some(false)));
+        assert_eq!((added.last_call, added.last_pause), (None, None));
+        assert!(added.login_time.unwrap() > before);
+
+        let pause = QueuePause::pause(interface).reason("lunch");
+        manager.send(pause).await.unwrap();
+        let paused = wait_for_event(&mut updates, |event| match event {
+            Event::QueueMemberPause(event) if event.interface == *interface => Some(event),
+            _ => None,
+        })
+        .await;
+        assert_eq!(paused.paused, Some(true));
+        assert_eq!(paused.paused_reason.as_deref(), Some("lunch"));
+        assert!(paused.last_pause.unwrap() > before);
+
+        let penalty = ActionRequest::new("QueuePenalty")
+            .header("Interface", interface)
+            .header("Penalty", "5");
+        manager.send(penalty).await.unwrap();
+        let ring_in_use = ActionRequest::new("QueueMemberRingInUse")
+            .header("Interface", interface)
+            .header("RingInUse", "no");
+        manager.send(ring_in_use).await.unwrap();
+        let remove = QueueRemove::new("members", interface);
+        manager.send(remove).await.unwrap();
+        let mut penalty = None;
+        let mut ring_in_use = None;
+        wait_for_event(&mut updates, |event| {
+            match event {
+                Event::QueueMemberPenalty(event) if event.interface == *interface => {
+                    penalty = event.penalty;
+                }
+                Event::QueueMemberRinginuse(event) if event.interface == *interface => {
+                    ring_in_use = event.ring_in_use;
+                }
+                Event::QueueMemberRemoved(event) if event.interface == *interface => {
+                    return Some(());
+                }
+                _ => {}
+            }
+            None
+        })
+        .await;
+        assert_eq!((penalty, ring_in_use), (Some(5), Some(false)));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn abandoned_caller_has_its_positions() {
+        let manager = connect().await;
+        let mut updates = manager.messages_stream().await;
+        let id = &unique_id();
+        let call = Originate::to_application("Local/queue-abandoned@ami-test/n", "Wait", "1");
+        manager.send(call.channel_id(id)).await.unwrap();
+        let caller = &format!("{id};2");
+        let abandoned = wait_for_event(&mut updates, |event| match event {
+            Event::QueueCallerAbandon(event) if event.caller.uniqueid == *caller => Some(event),
+            _ => None,
+        })
+        .await;
+        assert_eq!(abandoned.queue, "abandoned");
+        assert!(abandoned.position >= Some(1));
+        assert!(abandoned.original_position >= abandoned.position);
+        assert!(abandoned.hold_time.unwrap() < Duration::from_secs(5));
+    }
+
+    /// Calls an agent through `extension`, and returns the channel that talks to it.
+    async fn call_agent(
+        manager: &Manager,
+        updates: &mut (impl Stream<Item = Update> + Unpin),
+        extension: &str,
+    ) -> Channel {
+        let id = &unique_id();
+        let call = Originate::to_application(format!("Local/{extension}@ami-test/n"), "Wait", "9");
+        manager.send(call.channel_id(id)).await.unwrap();
+        let caller = &format!("{id};2");
+        wait_for_event(updates, |event| match event {
+            Event::BridgeEnter(event) if event.channel.uniqueid == *caller => Some(event),
+            _ => None,
+        })
+        .await
+        .channel
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn blind_transfer_has_both_channels() {
+        let manager = connect().await;
+        let mut updates = manager.messages_stream().await;
+        let caller = call_agent(&manager, &mut updates, "queue-blind").await;
+        // It is refused until the agent enters the bridge too.
+        eventually("transfer the call", async || {
+            let transfer = ActionRequest::new("BlindTransfer")
+                .header("Channel", &caller.name)
+                .header("Context", "ami-test")
+                .header("Exten", "7");
+            manager.send(transfer).await.is_ok()
+        })
+        .await;
+
+        let transfer = wait_for_event(&mut updates, |event| match event {
+            Event::BlindTransfer(event) if event.transferer.uniqueid == caller.uniqueid => {
+                Some(event).filter(|event| event.result.as_deref() == Some("Success"))
+            }
+            _ => None,
+        })
+        .await;
+        let transferee = transfer.transferee.unwrap();
+        assert!(transferee.name.starts_with("PJSIP/sipp-answer-"));
+        assert_eq!(transfer.context.as_deref(), Some("ami-test"));
+        assert_eq!(transfer.extension.as_deref(), Some("7"));
+        assert!(transfer.bridge.is_some());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn attended_transfer_has_every_channel() {
+        let manager = connect().await;
+        let mut updates = manager.messages_stream().await;
+        let caller = call_agent(&manager, &mut updates, "transfer").await;
+        // Sends the code of the transfer, and calls the target.
+        let transfer = ActionRequest::new("Atxfer")
+            .header("Channel", &caller.name)
+            .header("Context", "ami-test")
+            .header("Exten", "7");
+        manager.send(transfer).await.unwrap();
+
+        // The channel only reads the digits when something arrives, and it has no audio.
+        let other_side = caller.name.replace(";2", ";1");
+        let keep_reading = async {
+            loop {
+                let text = ActionRequest::new("SendText")
+                    .header("Channel", &other_side)
+                    .header("Message", "x");
+                let _ = manager.send(text).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        // The target answered, and both are in another bridge.
+        let mut holds = Vec::new();
+        let mut second_bridge = None;
+        let mut full_bridges = Vec::new();
+        let talking = wait_for_event(&mut updates, |event| {
+            match &event {
+                Event::Hold(event) if event.channel.uniqueid == caller.uniqueid => holds.push(true),
+                Event::Unhold(event) if event.channel.uniqueid == caller.uniqueid => {
+                    holds.push(false);
+                }
+                _ => {}
+            }
+            if let Event::BridgeEnter(event) = event {
+                if event.bridge.channel_count == Some(2) {
+                    full_bridges.push(event.bridge.uniqueid.clone());
+                }
+                if event.channel.uniqueid == caller.uniqueid {
+                    second_bridge = Some(event.bridge.uniqueid);
+                }
+            }
+            let bridge = second_bridge.as_ref()?;
+            full_bridges.contains(bridge).then_some(())
+        });
+        tokio::select! {
+            () = talking => {}
+            () = keep_reading => {}
+        }
+        // The agent waits while the caller calls the target.
+        assert_eq!(holds.first(), Some(&true), "{holds:?}");
+        // The transfer ends when the caller hangs up.
+        manager.send(Hangup::new(&caller.name)).await.unwrap();
+
+        // The server merges the bridges before the event of the transfer.
+        let mut merges = Vec::new();
+        let transfer = wait_for_event(&mut updates, |event| match event {
+            Event::BridgeMerge(event) => {
+                merges.push((event.to.uniqueid, event.from.uniqueid));
+                None
+            }
+            Event::AttendedTransfer(event)
+                if event.original_transferer.uniqueid == caller.uniqueid =>
+            {
+                Some(event)
+            }
+            _ => None,
+        })
+        .await;
+        assert_eq!(transfer.result.as_deref(), Some("Success"));
+        assert_eq!(transfer.second_transferer.uniqueid, caller.uniqueid);
+        // The server omits it sometimes, because the caller hung up.
+        if let Some(target) = transfer.target {
+            assert!(target.name.starts_with("Local/7@ami-test"));
+        }
+        let transferee = transfer.transferee.unwrap();
+        assert!(transferee.name.starts_with("PJSIP/sipp-answer-"));
+        let original = transfer.original_bridge.unwrap().uniqueid;
+        let second = transfer.second_bridge.unwrap().uniqueid;
+        assert!(merges.contains(&(original, second)), "{merges:?}");
+        assert_eq!(transfer.destination_type.as_deref(), Some("Bridge"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn names_and_variables_have_the_original_text() {
+        let manager = connect().await;
+        let mut updates = manager.messages_stream().await;
+        let id = &unique_id();
+        let name = "O'Brien? é";
+        let json = r#"{"a":"b\\c?"}"#;
+        let call = Originate::to_application("Local/answer@ami-test/n", "Wait", "1")
+            .channel_id(id)
+            .caller_id(format!("{name} <200>"))
+            .variable("FOO", json);
+        manager.send(call).await.unwrap();
+        let channel = wait_for_event(&mut updates, |event| match event {
+            Event::Hangup(event) if event.channel.uniqueid == *id => Some(event.channel),
+            _ => None,
+        })
+        .await;
+        assert_eq!(channel.caller_id_name.as_deref(), Some(name));
+        assert_eq!(channel.caller_id_number.as_deref(), Some("200"));
+        assert_eq!(channel.variables[0], ("FOO".to_string(), json.to_string()));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn call_to_a_queue_has_an_event_for_each_step() {
+        let manager = connect().await;
+        let mut updates = manager.messages_stream().await;
+        let id = &unique_id();
+        let call = Originate::to_application("Local/queue-steps@ami-test/n", "Wait", "2");
+        manager.send(call.channel_id(id)).await.unwrap();
+        let caller = &format!("{id};2");
+
+        let mut steps = std::collections::BTreeSet::new();
+        let mut bridge = None;
+        let search = wait_for_event(&mut updates, |event| {
+            let step = match event {
+                Event::Newstate(event) if event.channel.uniqueid == *caller => "Newstate",
+                Event::NewConnectedLine(event) if event.channel.uniqueid == *caller => {
+                    "NewConnectedLine"
+                }
+                Event::DialBegin(event) if is(&event.caller, caller) => {
+                    assert_eq!(event.dial_string.as_deref(), Some(ANSWERING_AGENT));
+                    assert_eq!(event.status, None);
+                    "DialBegin"
+                }
+                Event::DialState(event) if is(&event.caller, caller) => {
+                    assert_eq!(event.status.as_deref(), Some("RINGING"));
+                    "DialState"
+                }
+                Event::AgentCalled(event) if is(&event.caller, caller) => {
+                    assert!(event.agent.is_some());
+                    "AgentCalled"
+                }
+                Event::QueueCallerLeave(event) if event.caller.uniqueid == *caller => {
+                    assert_eq!(event.count, Some(0));
+                    "QueueCallerLeave"
+                }
+                Event::QueueMemberStatus(event) if event.queue == "steps" => "QueueMemberStatus",
+                Event::BridgeCreate(event) => {
+                    assert_eq!(event.bridge.channel_count, Some(0));
+                    "BridgeCreate"
+                }
+                Event::BridgeEnter(event) if event.channel.uniqueid == *caller => {
+                    bridge = Some(event.bridge.uniqueid);
+                    "BridgeEnter"
+                }
+                Event::BridgeDestroy(event) if bridge.as_ref() == Some(&event.bridge.uniqueid) => {
+                    "BridgeDestroy"
+                }
+                _ => return None,
+            };
+            steps.insert(step);
+            (steps.len() == 10).then_some(())
+        });
+        search.await;
+    }
+}
+
 #[cfg(feature = "tls")]
 mod tls {
     use super::*;

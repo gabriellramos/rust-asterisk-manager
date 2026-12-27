@@ -332,7 +332,19 @@ while let Some(update) = updates.next().await {
 }
 ```
 
-`message.event()` converts it to an `AmiEvent`.
+`message.event()` converts it to an `AmiEvent`. For the events of queues, calls, bridges and transfers, `events::Event` has more types. It never fails: what the server omits is `None`, and an event without a type is `Other`.
+
+```rust,no_run
+match Event::from(&message) {
+    Event::AgentConnect(event) => {
+        println!("{} answered after {:?}", event.interface, event.hold_time);
+    }
+    // The server may omit the channels here, if they no longer exist
+    Event::AgentComplete(event) => println!("talked for {:?}", event.talk_time),
+    Event::Hangup(event) => println!("{} ended: {:?}", event.channel.uniqueid, event.cause),
+    _ => {}
+}
+```
 
 To also send actions in the same connection, use `connect_with_messages`:
 

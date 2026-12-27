@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 -   The `actions` module, with types for the most used actions: `Originate`, `Hangup`, `Redirect`, `QueueAdd`, `QueueRemove`, `QueuePause`, `Getvar` and `Setvar`. `Originate` does not hold the connection until the call is answered, and gives its variables their exact value, also with commas. ([#25](https://github.com/gabriellramos/rust-asterisk-manager/issues/25))
+-   The `events` module, with types for the events of queues, calls, bridges and transfers. `Event::from` makes them from an `AmiMessage`, and never fails: what the server omits is `None`. ([#67](https://github.com/gabriellramos/rust-asterisk-manager/issues/67))
 
 ## [2.3.1] - 2026-12-27
 

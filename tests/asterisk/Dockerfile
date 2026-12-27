@@ -52,6 +52,8 @@ FROM scratch AS asterisk
 COPY --from=asterisk-files /rootfs/ /
 COPY --from=certificates /tls /etc/asterisk/tls
 COPY tests/asterisk/*.conf /etc/asterisk/
+# Silence, instead of the prompt of the attended transfers, which needs a file.
+COPY tests/asterisk/sounds /var/lib/asterisk/sounds/en
 USER 1000:1000
 ENTRYPOINT ["/usr/sbin/asterisk", "-f"]
 
