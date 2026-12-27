@@ -24,12 +24,13 @@ While changing the code, it is faster to keep the server up and use Cargo:
 
 ```sh
 docker compose -f tests/asterisk/docker-compose.yml up -d --build --wait
-cargo test --test integration -- --ignored
+cargo test --features tls --test integration -- --ignored
 docker compose -f tests/asterisk/docker-compose.yml down
 ```
 
 - `ASTERISK_VERSION` selects the Asterisk version (default `22`). CI covers 20, 22 and 24.
-- `AMI_TEST_PORT` changes the port, if 5038 is already in use. Set it for both commands.
+- `AMI_TEST_PORT` and `AMI_TEST_TLS_PORT` change the ports, if 5038 or 5039 are already in
+  use. Set them for both commands.
 - The server image has only the modules listed in `tests/asterisk/modules.conf`.
   Add a line there when a test needs another one.
 - To add a SIP scenario, put the XML in `tests/asterisk/sipp`, then add a service

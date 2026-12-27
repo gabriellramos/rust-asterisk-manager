@@ -103,8 +103,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex};
 use tokio::task::JoinHandle;
@@ -119,9 +118,13 @@ use uuid::Uuid;
 
 mod request;
 pub mod resilient;
+#[cfg(feature = "tls")]
+mod tls;
 
 pub use request::{ActionRequest, SendError};
 use resilient::Backoff;
+#[cfg(feature = "tls")]
+pub use tls::TlsOptions;
 
 #[cfg_attr(feature = "docs", derive(ToSchema))]
 #[derive(Debug, Clone, Serialize)]
@@ -399,6 +402,9 @@ pub struct ManagerOptions {
     pub events: bool,
 }
 
+type Reader = Box<dyn AsyncRead + Send + Unpin>;
+type Writer = Box<dyn AsyncWrite + Send + Unpin>;
+
 /// A message on its way to the connection.
 struct Outgoing {
     message: String,
@@ -436,6 +442,8 @@ struct InnerManager {
 pub struct Manager {
     pub(crate) inner: Arc<Mutex<InnerManager>>,
     in_use: Arc<InUse>,
+    #[cfg(feature = "tls")]
+    tls: Option<TlsOptions>,
 }
 
 /// Shared by the managers and event streams of the application. Dropping the
@@ -454,6 +462,8 @@ impl Drop for InUse {
 struct WeakManager {
     inner: Arc<Mutex<InnerManager>>,
     in_use: Weak<InUse>,
+    #[cfg(feature = "tls")]
+    tls: Option<TlsOptions>,
 }
 
 impl WeakManager {
@@ -461,6 +471,8 @@ impl WeakManager {
         Some(Manager {
             inner: self.inner.clone(),
             in_use: self.in_use.upgrade()?,
+            #[cfg(feature = "tls")]
+            tls: self.tls.clone(),
         })
     }
 
@@ -515,13 +527,25 @@ impl Manager {
             in_use: Arc::new(InUse {
                 stop: CancellationToken::new(),
             }),
+            #[cfg(feature = "tls")]
+            tls: None,
         }
+    }
+
+    /// Uses TLS in every connection of this manager, including the ones that
+    /// the watchdog makes. Needs the `tls` feature.
+    #[cfg(feature = "tls")]
+    pub fn with_tls(mut self, tls: TlsOptions) -> Self {
+        self.tls = Some(tls);
+        self
     }
 
     fn downgrade(&self) -> WeakManager {
         WeakManager {
             inner: self.inner.clone(),
             in_use: Arc::downgrade(&self.in_use),
+            #[cfg(feature = "tls")]
+            tls: self.tls.clone(),
         }
     }
 
@@ -535,15 +559,12 @@ impl Manager {
         options: ManagerOptions,
         cancelled: &CancellationToken,
     ) -> Result<(), AmiError> {
-        let stream = timeout(
+        let (reader, writer) = timeout(
             Duration::from_secs(10),
-            TcpStream::connect((options.host.as_str(), options.port)),
+            self.open(&options.host, options.port),
         )
         .await
-        .map_err(|_| AmiError::Timeout)?
-        .map_err(AmiError::Io)?;
-
-        let (reader, writer) = stream.into_split();
+        .map_err(|_| AmiError::Timeout)??;
 
         let (write_tx, write_rx) = mpsc::channel::<Outgoing>(100);
         let (dispatch_tx, dispatch_rx) = mpsc::channel::<String>(1024);
@@ -602,6 +623,18 @@ impl Manager {
             inner.write_tx = None;
         }
         result
+    }
+
+    async fn open(&self, host: &str, port: u16) -> Result<(Reader, Writer), AmiError> {
+        let stream = TcpStream::connect((host, port)).await?;
+        #[cfg(feature = "tls")]
+        if let Some(tls) = &self.tls {
+            let stream = tls.handshake(stream, host).await?;
+            let (reader, writer) = tokio::io::split(stream);
+            return Ok((Box::new(reader), Box::new(writer)));
+        }
+        let (reader, writer) = stream.into_split();
+        Ok((Box::new(reader), Box::new(writer)))
     }
 
     /// Updates the state after losing a connection, and reports it once.
@@ -926,11 +959,7 @@ impl Manager {
     }
 }
 
-fn spawn_writer_task(
-    writer: OwnedWriteHalf,
-    write_rx: mpsc::Receiver<Outgoing>,
-    stop: CancellationToken,
-) {
+fn spawn_writer_task(writer: Writer, write_rx: mpsc::Receiver<Outgoing>, stop: CancellationToken) {
     tokio::spawn(async move {
         tokio::select! {
             _ = stop.cancelled() => {}
@@ -939,7 +968,7 @@ fn spawn_writer_task(
     });
 }
 
-async fn write_messages(mut writer: OwnedWriteHalf, mut write_rx: mpsc::Receiver<Outgoing>) {
+async fn write_messages(mut writer: Writer, mut write_rx: mpsc::Receiver<Outgoing>) {
     while let Some(outgoing) = write_rx.recv().await {
         if outgoing.taken.swap(true, Ordering::SeqCst) {
             continue;
@@ -948,10 +977,12 @@ async fn write_messages(mut writer: OwnedWriteHalf, mut write_rx: mpsc::Receiver
             break;
         }
     }
+    // Tells the server that the connection is over.
+    let _ = writer.shutdown().await;
 }
 
 fn spawn_reader_task(
-    reader: OwnedReadHalf,
+    reader: Reader,
     dispatch_tx: mpsc::Sender<String>,
     manager: WeakManager,
     connection_id: u64,
@@ -966,7 +997,7 @@ fn spawn_reader_task(
 }
 
 async fn read_messages(
-    reader: OwnedReadHalf,
+    reader: Reader,
     dispatch_tx: mpsc::Sender<String>,
     manager: WeakManager,
     connection_id: u64,
@@ -2094,7 +2125,7 @@ mod tests {
         };
 
         spawn_reader_task(
-            read_half,
+            Box::new(read_half),
             dispatch_tx,
             manager.downgrade(),
             1,
@@ -2538,7 +2569,7 @@ mod tests {
             write_tx.send(outgoing).await.ok().unwrap();
         }
         drop(write_tx);
-        write_messages(writer, write_rx).await;
+        write_messages(Box::new(writer), write_rx).await;
 
         let mut received = String::new();
         let mut server = server.unwrap().0;

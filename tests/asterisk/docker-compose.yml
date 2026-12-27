@@ -19,6 +19,7 @@ services:
         ASTERISK_VERSION: ${ASTERISK_VERSION:-22}
     ports:
       - "127.0.0.1:${AMI_TEST_PORT:-5038}:5038"
+      - "127.0.0.1:${AMI_TEST_TLS_PORT:-5039}:5039"
     healthcheck:
       # Waits until every module is loaded, not only until the port is open.
       test: ["CMD", "/usr/sbin/asterisk", "-rx", "core waitfullybooted"]

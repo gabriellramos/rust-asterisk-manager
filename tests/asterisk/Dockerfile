@@ -11,6 +11,22 @@
 
 ARG ASTERISK_VERSION=22
 
+# ------------------------------------------------------------ certificates ---
+# Created here, so that there is no private key in the repository. The tests read
+# the authority from the TEST_CA variable of the dialplan, with | as line breaks.
+FROM alpine/openssl AS certificates
+WORKDIR /tls
+RUN set -eu; \
+    key="-newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -noenc -days 3650"; \
+    openssl req -x509 $key -keyout ca.key -out ca.crt -subj "/CN=Test CA"; \
+    openssl req -x509 $key -keyout server.key -out server.crt -subj "/CN=asterisk.test" \
+        -CA ca.crt -CAkey ca.key \
+        -addext "basicConstraints=critical,CA:FALSE" \
+        -addext "subjectAltName=DNS:asterisk.test"; \
+    rm ca.key; \
+    printf '[globals]\nTEST_CA=%s\n' "$(tr '\n' '|' < ca.crt)" > ca.conf; \
+    chown -R 1000:1000 .
+
 # ---------------------------------------------------------------- asterisk ---
 FROM andrius/asterisk:${ASTERISK_VERSION}-alpine AS asterisk-files
 COPY tests/asterisk/modules.conf /tmp/modules.conf
@@ -34,6 +50,7 @@ RUN set -eu; \
 
 FROM scratch AS asterisk
 COPY --from=asterisk-files /rootfs/ /
+COPY --from=certificates /tls /etc/asterisk/tls
 COPY tests/asterisk/*.conf /etc/asterisk/
 USER 1000:1000
 ENTRYPOINT ["/usr/sbin/asterisk", "-f"]
@@ -57,7 +74,7 @@ ENV CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_STRIP=symbols
 COPY Cargo.toml ./
 RUN mkdir src tests \
     && touch src/lib.rs tests/integration.rs \
-    && cargo test --test integration --no-run
+    && cargo test --features tls --test integration --no-run
 
 # Code: `touch` makes Cargo see these files as newer than the empty ones. The
 # runner makes Cargo copy the test binary instead of running it, which does not
@@ -65,7 +82,7 @@ RUN mkdir src tests \
 COPY src src
 COPY tests/integration.rs tests/
 RUN touch src/lib.rs tests/integration.rs \
-    && cargo test --test integration \
+    && cargo test --features tls --test integration \
         --config 'target."cfg(all())".runner = ["sh", "-c", "cp $0 /integration"]'
 
 FROM gcr.io/distroless/static-debian12:nonroot AS tests
