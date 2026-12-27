@@ -269,6 +269,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+### Slow Readers
+
+Events wait in a buffer (`buffer_size`) until your application reads them. If it is slower than the server for too long, for example while a message broker does not respond, the oldest events are lost. `ResilientBuilder` tells you how many, and the stream goes on:
+
+```rust,no_run
+let mut events = Box::pin(ResilientBuilder::new(options).events_stream().await?);
+while let Some(event) = events.next().await {
+    match event {
+        Ok(event) => publish(event).await,
+        Err(AmiError::EventStreamLagged(e)) => log::error!("events lost: {e}"),
+        Err(e) => return Err(e), // The `Backoff` reached its limit of attempts
+    }
+}
+```
+
+`infinite_events_stream` only logs a warning.
+
 ## 🔌 Reconnection Strategy
 
 ### Traditional Approach

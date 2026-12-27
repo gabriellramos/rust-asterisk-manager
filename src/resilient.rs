@@ -59,6 +59,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::broadcast::error::RecvError;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tokio_stream::{Stream, StreamExt};
 
@@ -280,6 +281,12 @@ impl ResilientBuilder {
     }
 
     /// Like [`infinite_events_stream`], with these settings.
+    ///
+    /// If the events are read too slowly and do not fit in the buffer, the
+    /// oldest ones are lost. The stream then returns
+    /// [`AmiError::EventStreamLagged`] with their number, and **goes on**: do not
+    /// stop reading at this error. To avoid it, read faster or raise
+    /// [`ResilientOptions::buffer_size`].
     pub async fn events_stream(
         &self,
     ) -> Result<impl Stream<Item = Result<AmiEvent, AmiError>>, AmiError> {
@@ -363,13 +370,15 @@ async fn connect(builder: &ResilientBuilder) -> Result<Manager, AmiError> {
 
 /// Create an infinite events stream that automatically handles reconnection and lag
 ///
-/// Once successfully created, this stream never ends on its own and will attempt to
-/// resubscribe to the broadcast channel on lag errors and recreate the stream on connection losses.
+/// Once successfully created, this stream never ends on its own, and reconnects on connection losses.
+/// If the events are read too slowly and do not fit in the buffer, the oldest ones are lost, with a
+/// warning in the log. To know about it in the application, use [`ResilientBuilder::events_stream`].
 /// However, if the initial connection fails, the stream will not be created and an error will be returned.
 pub async fn infinite_events_stream(
     options: ResilientOptions,
 ) -> Result<impl Stream<Item = Result<AmiEvent, AmiError>>, AmiError> {
-    ResilientBuilder::new(options).events_stream().await
+    let stream = ResilientBuilder::new(options).events_stream().await?;
+    Ok(without_lag_errors(stream))
 }
 
 /// Like [`infinite_events_stream`], but waits longer after each failure.
@@ -380,10 +389,16 @@ pub async fn infinite_events_stream_with_backoff(
     options: ResilientOptions,
     backoff: Backoff,
 ) -> Result<impl Stream<Item = Result<AmiEvent, AmiError>>, AmiError> {
-    ResilientBuilder::new(options)
-        .backoff(backoff)
-        .events_stream()
-        .await
+    let builder = ResilientBuilder::new(options).backoff(backoff);
+    Ok(without_lag_errors(builder.events_stream().await?))
+}
+
+/// For the functions that did not report lost events in their first versions:
+/// an application may stop reading at the first error.
+fn without_lag_errors(
+    stream: impl Stream<Item = Result<AmiEvent, AmiError>>,
+) -> impl Stream<Item = Result<AmiEvent, AmiError>> {
+    stream.filter(|item| !matches!(item, Err(AmiError::EventStreamLagged(_))))
 }
 
 fn create_infinite_stream(
@@ -428,10 +443,9 @@ fn create_infinite_stream(
                         }
                     }
                     Some(Err(BroadcastStreamRecvError::Lagged(count))) => {
-                        log::debug!("Event stream lagged by {count} events, resubscribing");
-                        // Stream lagged, resubscribe to get a fresh receiver
-                        event_stream = current_manager.all_events_stream().await;
-                        continue;
+                        log::warn!("[{stream_id}] {count} events lost: they are read too slowly for the buffer");
+                        // The stream goes on with the oldest event in the buffer.
+                        yield Err(RecvError::Lagged(count).into());
                     }
                     None => {
                         // Stream ended, try to reconnect
@@ -694,5 +708,74 @@ mod tests {
         // Should fail to create due to connection failure
         let result = infinite_events_stream(opts).await;
         assert!(result.is_err());
+    }
+
+    fn numbered_event(number: u32) -> AmiEvent {
+        AmiEvent::UnknownEvent {
+            event_type: number.to_string(),
+            fields: Default::default(),
+        }
+    }
+
+    /// Reads a stream only after `events`, which do not fit in its buffer of 4.
+    async fn read_late(
+        events: impl IntoIterator<Item = AmiEvent>,
+    ) -> impl Stream<Item = Result<AmiEvent, AmiError>> {
+        let manager = Manager::new_with_buffer(4);
+        let broadcaster = manager.inner.lock().await.event_broadcaster.clone();
+        let builder = ResilientBuilder::new(ResilientOptions::default());
+        let mut stream = Box::pin(create_infinite_stream(manager, builder));
+        // The stream subscribes to the events when it is first read.
+        let first = tokio::time::timeout(Duration::from_millis(50), stream.next()).await;
+        assert!(first.is_err(), "unexpected event: {first:?}");
+        for event in events {
+            broadcaster.send(event).unwrap();
+        }
+        stream
+    }
+
+    async fn next(
+        stream: &mut (impl Stream<Item = Result<AmiEvent, AmiError>> + Unpin),
+    ) -> Result<AmiEvent, AmiError> {
+        let item = tokio::time::timeout(Duration::from_secs(1), stream.next()).await;
+        item.expect("nothing to read").expect("stream ended")
+    }
+
+    #[tokio::test]
+    async fn test_slow_reader_receives_the_events_still_in_the_buffer() {
+        let mut stream = Box::pin(read_late((1..=10).map(numbered_event)).await);
+        let mut received = Vec::new();
+        while received.last().map(String::as_str) != Some("10") {
+            if let Ok(AmiEvent::UnknownEvent { event_type, .. }) = next(&mut stream).await {
+                received.push(event_type);
+            }
+        }
+        assert_eq!(received, ["7", "8", "9", "10"]);
+    }
+
+    #[tokio::test]
+    async fn test_slow_reader_knows_that_the_connection_was_lost() {
+        let lost = AmiEvent::InternalConnectionLost {
+            error: "test".to_string(),
+        };
+        let events = (1..=10).map(numbered_event).chain([lost]);
+        let mut stream = Box::pin(read_late(events).await);
+        while !matches!(
+            next(&mut stream).await,
+            Ok(AmiEvent::InternalConnectionLost { .. })
+        ) {}
+    }
+
+    #[tokio::test]
+    async fn test_slow_reader_knows_how_many_events_were_lost() {
+        let mut stream = Box::pin(read_late((1..=10).map(numbered_event)).await);
+        let first = next(&mut stream).await;
+        assert!(
+            matches!(
+                first,
+                Err(AmiError::EventStreamLagged(RecvError::Lagged(6)))
+            ),
+            "unexpected item: {first:?}"
+        );
     }
 }

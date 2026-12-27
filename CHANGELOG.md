@@ -12,6 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 -   TLS connections, with the new `tls` feature: `TlsOptions` and `Manager::with_tls`. The certificate of the server is always verified, against the authorities of the system or your own, and reconnections also use TLS. ([#22](https://github.com/gabriellramos/rust-asterisk-manager/issues/22))
 -   `resilient::ResilientBuilder`, which combines TLS and `Backoff` for resilient connections.
 
+### Fixed
+
+-   When the events of an infinite stream were read too slowly for its buffer, the stream also discarded the ones still in the buffer. If the loss of the connection was one of them, the stream never reconnected. Now only what does not fit is lost, with a warning in the log. `ResilientBuilder::events_stream` also returns `AmiError::EventStreamLagged` with the number of lost events, and goes on. ([#50](https://github.com/gabriellramos/rust-asterisk-manager/issues/50))
+
 ## [2.2.0] - 2026-12-26
 
 ### Added

@@ -10,7 +10,8 @@
 
 use asterisk_manager::resilient::{
     connect_resilient, connect_resilient_with_backoff, infinite_events_stream,
-    infinite_events_stream_with_backoff, Backoff, ResilientMetrics, ResilientOptions,
+    infinite_events_stream_with_backoff, Backoff, ResilientBuilder, ResilientMetrics,
+    ResilientOptions,
 };
 use asterisk_manager::{
     ActionRequest, AmiAction, AmiError, AmiEvent, AmiResponse, Manager, ManagerOptions, SendError,
@@ -20,6 +21,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 use tokio_stream::{Stream, StreamExt};
@@ -1232,10 +1234,92 @@ async fn manager_with_backoff_reconnects_until_the_limit_of_attempts() {
     assert!(!manager.is_authenticated().await);
 }
 
+const BURST: usize = 200;
+
+/// Causes many events, numbered from 1 to `BURST`, while nobody reads the stream.
+async fn send_burst(name: &str) {
+    let sender = connect().await;
+    let mut seen = sender.all_events_stream().await;
+    for number in 1..=BURST {
+        let request = ActionRequest::new("UserEvent")
+            .header("UserEvent", name)
+            .header("Number", number.to_string());
+        sender.send(request).await.unwrap();
+    }
+    wait_for(&mut seen, |event| {
+        burst_number(event, name).filter(|number| *number == BURST)
+    })
+    .await;
+    // The other connection receives them at about the same time.
+    sleep(Duration::from_millis(500)).await;
+}
+
+fn burst_number(event: &AmiEvent, name: &str) -> Option<usize> {
+    unknown(event, "UserEvent")
+        .filter(|fields| fields["UserEvent"] == name)
+        .map(|fields| fields["Number"].parse().unwrap())
+}
+
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn slow_reader_loses_only_what_does_not_fit_and_is_told() {
+    const BUFFER: usize = 64;
+    let builder = ResilientBuilder::new(ResilientOptions {
+        manager_options: options(),
+        buffer_size: BUFFER,
+        ..Default::default()
+    });
+    let mut events = Box::pin(builder.events_stream().await.unwrap());
+    wait_until_events_flow(&mut events).await;
+    let name = unique_id();
+    send_burst(&name).await;
+
+    let first = timeout(EVENT_TIMEOUT, events.next())
+        .await
+        .expect("nothing to read");
+    // The events of other tests also count.
+    assert!(
+        matches!(first, Some(Err(AmiError::EventStreamLagged(RecvError::Lagged(lost))))
+            if lost as usize >= BURST - BUFFER),
+        "unexpected item: {first:?}"
+    );
+
+    let kept: Vec<_> = timeout(EVENT_TIMEOUT, events.as_mut().take(BUFFER).collect())
+        .await
+        .expect("the events in the buffer did not arrive");
+    let numbers: Vec<_> = kept
+        .iter()
+        .filter_map(|event| burst_number(event.as_ref().unwrap(), &name))
+        .collect();
+    assert!(numbers.windows(2).all(|pair| pair[1] == pair[0] + 1));
+
+    wait_until_events_flow(&mut events).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn slow_reader_reconnects_when_the_connection_is_lost() {
+    let proxy = Proxy::start().await;
+    let options = ResilientOptions {
+        buffer_size: 64,
+        ..proxy.resilient_options()
+    };
+    let mut events = Box::pin(infinite_events_stream(options).await.unwrap());
+    wait_until_events_flow(&mut events).await;
+
+    send_burst(&unique_id()).await;
+    proxy.set(Network::Down);
+    sleep(Duration::from_millis(500)).await;
+
+    // Also checks that this function does not return an error for lost events.
+    wait_for_connection_lost(&mut events).await;
+    proxy.set(Network::Up);
+    wait_until_events_flow(&mut events).await;
+}
+
 #[cfg(feature = "tls")]
 mod tls {
     use super::*;
-    use asterisk_manager::resilient::ResilientBuilder;
     use asterisk_manager::TlsOptions;
 
     fn tls_port() -> u16 {
