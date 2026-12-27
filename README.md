@@ -309,6 +309,10 @@ For complete examples of both approaches, see:
 - **Traditional**: [`examples/actix_web_example.rs`](examples/actix_web_example.rs) - Manual reconnection handling
 - **Resilient**: [`examples/actix_web_resilient_example.rs`](examples/actix_web_resilient_example.rs) - Automatic reconnection
 
+## 🔒 Compatibility
+
+Upgrading within 2.x should not need changes in your code. New behavior comes in new functions, and the old ones keep working, marked as deprecated when there is a better way. CI compares the public API with the last release, and runs an application written for the first versions of 2.x. A minor version may need a newer Rust. See [Compatibility](CONTRIBUTING.md#compatibility) for the rules.
+
 ## 🤝 Contributing
 
 Contributions are very welcome\! If you find a bug, have a suggestion for improvement, or want to add support for more actions and events, feel free to open an [Issue](https://github.com/gabriellramos/rust-asterisk-manager/issues) or a [Pull Request](https://github.com/gabriellramos/rust-asterisk-manager/pulls). See [CONTRIBUTING.md](CONTRIBUTING.md) for the checks and how to run the tests against a real Asterisk server.
