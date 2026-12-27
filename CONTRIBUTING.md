@@ -67,9 +67,31 @@ one finds a bug, add a unit test with the input to the fix.
 - `rust-version` in `Cargo.toml` is the oldest Rust that the library supports, with
   every feature. Raising it needs a minor version. `tests/` and `examples/` can use
   newer versions, but not the unit tests in `src/`: their syntax must also be valid.
-- Changes that break the public API or the serialized format wait for the next
-  major version. CI checks the API with `cargo semver-checks`, which does not
-  detect changes in behavior, so describe those in the pull request.
+
+## Compatibility
+
+An application that works with one version must keep working after an upgrade,
+without changes. This includes the API, the serialized format and the default
+behavior.
+
+- **Add, do not change.** A new behavior is a new function or option, and the
+  existing one stays as it is. For example, `send` returns refused actions as an
+  error, and `send_action` still returns them as `Ok`.
+- **Deprecate, do not remove.** When there is a better way, mark the old one with
+  `#[deprecated]`, and say what to use instead. It keeps working, with its tests.
+- **Leave room to grow.** New structs have private fields and methods to set them.
+  New enums are `#[non_exhaustive]`. The older types are not like this, so they
+  cannot have new fields or variants: put new data in a new type.
+- **Fixing a bug may change what an application sees.** Keep the format and the
+  signatures, and describe the change under "Compatibility Notes" of the release.
+
+A major version is the last resort, for something that cannot be done by adding. It
+only removes what an earlier release has already deprecated, when that is possible,
+and comes with a migration guide.
+
+CI checks this in two ways. `cargo semver-checks` compares the API with the last
+release. `tests/compatibility.rs` is an application written for the first versions of
+2.x: only add to it, never change it to make a new version pass.
 
 ## Releasing
 
