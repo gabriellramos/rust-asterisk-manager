@@ -88,8 +88,9 @@ impl ActionRequest {
         {
             return Duration::ZERO;
         }
-        let milliseconds = header("Timeout").and_then(|value| value.parse().ok());
-        Duration::from_millis(milliseconds.unwrap_or(30_000))
+        let milliseconds = header("Timeout").and_then(|value| value.parse::<i64>().ok());
+        // A negative value has no limit.
+        u64::try_from(milliseconds.unwrap_or(30_000)).map_or(Duration::MAX, Duration::from_millis)
     }
 
     pub fn new(action: impl Into<String>) -> Self {

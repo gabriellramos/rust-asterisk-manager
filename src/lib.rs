@@ -546,6 +546,9 @@ struct PendingAction {
     /// Until when the server may be busy with it, also if its caller has stopped
     /// waiting.
     busy_until: Instant,
+    /// When the server ends the actions that say how long they take, up to this one.
+    /// It handles them one after the other.
+    ends_at: Instant,
 }
 
 impl PendingAction {
@@ -563,6 +566,34 @@ impl InnerManager {
             .filter(|((id, _), _)| *id == self.connection_id)
             .map(|(_, action)| action.busy_until.saturating_duration_since(Instant::now()));
         busy.max().unwrap_or_default() + PING_TIMEOUT
+    }
+
+    /// Adds an action to the ones that wait for a response of the current connection.
+    fn add_pending_action(
+        &mut self,
+        action_id: &str,
+        responder: oneshot::Sender<Result<AmiResponse, AmiError>>,
+        time_limit: Duration,
+        server_time: Duration,
+    ) {
+        // Left behind by callers that stopped waiting.
+        self.pending_responses.retain(|_, action| !action.is_over());
+
+        let now = Instant::now();
+        let latest = now + MAX_BUSY_TIME;
+        let pending = self.pending_responses.iter();
+        let previous = pending
+            .filter(|((id, _), _)| *id == self.connection_id)
+            .map(|(_, action)| action.ends_at);
+        let starts_at = previous.max().unwrap_or(now).max(now);
+        let ends_at = (starts_at + server_time.min(MAX_BUSY_TIME)).min(latest);
+        let action = PendingAction {
+            responder,
+            busy_until: ends_at.max(now + time_limit.min(MAX_BUSY_TIME)),
+            ends_at,
+        };
+        let key = (self.connection_id, action_id.to_string());
+        self.pending_responses.insert(key, action);
     }
 
     /// Fails the actions that wait for a response of a closed connection.
@@ -1086,19 +1117,8 @@ impl Manager {
             let Some(writer) = inner.write_tx.clone() else {
                 return Err(SendError::NotSent(AmiError::NotConnected));
             };
-            // Left behind by callers that stopped waiting.
-            inner
-                .pending_responses
-                .retain(|_, action| !action.is_over());
-            let connection_id = inner.connection_id;
-            let action = PendingAction {
-                responder: tx,
-                busy_until: Instant::now() + time_limit.max(server_time).min(MAX_BUSY_TIME),
-            };
-            inner
-                .pending_responses
-                .insert((connection_id, action_id.to_string()), action);
-            (writer, connection_id)
+            inner.add_pending_action(action_id, tx, time_limit, server_time);
+            (writer, inner.connection_id)
         };
 
         let taken = Arc::new(AtomicBool::new(false));
@@ -2047,6 +2067,7 @@ mod tests {
         PendingAction {
             responder,
             busy_until: Instant::now() + Duration::from_secs(10),
+            ends_at: Instant::now(),
         }
     }
 
@@ -3710,9 +3731,9 @@ mod tests {
         }
     }
 
-    /// Sends `request` to a server that is busy with it for two seconds, while the
+    /// Sends `requests` to a server that is busy with them for two seconds, while the
     /// heartbeat runs. Returns why the connection was lost, if it was.
-    async fn heartbeat_during(request: ActionRequest, answers: bool) -> Option<String> {
+    async fn heartbeat_during(requests: Vec<ActionRequest>, answers: bool) -> Option<String> {
         let (manager, server) = connect_to_fake_server().await;
         let mut updates = manager.messages_stream().await;
         let serve = tokio::spawn(async move {
@@ -3721,11 +3742,12 @@ mod tests {
             tokio::time::sleep(busy).await;
             answer_actions(&mut server, usize::MAX, |_| "Success").await;
         });
-        let action = tokio::spawn({
+        let actions = requests.into_iter().map(|request| {
             let manager = manager.clone();
-            async move { manager.send(request).await }
+            tokio::spawn(async move { manager.send(request).await })
         });
-        // The first ping is sent now, after the action.
+        let actions: Vec<_> = actions.collect();
+        // The first ping is sent now, after the actions.
         tokio::time::sleep(Duration::from_millis(100)).await;
         manager.start_heartbeat_with_interval(1).await.unwrap();
         tokio::time::sleep(Duration::from_millis(3500)).await;
@@ -3735,7 +3757,7 @@ mod tests {
         });
         let lost = timeout(Duration::from_millis(100), Box::pin(lost).next()).await;
         serve.abort();
-        action.abort();
+        actions.iter().for_each(JoinHandle::abort);
         lost.ok().flatten()
     }
 
@@ -3743,17 +3765,19 @@ mod tests {
     async fn test_heartbeat_waits_while_the_server_is_busy() {
         let originate = || ActionRequest::new("Originate").header("Channel", "PJSIP/100");
         let short = Duration::from_millis(50);
-        let (waiting, ringing, dead) = tokio::join!(
-            heartbeat_during(originate().timeout(Duration::from_secs(3)), true),
+        let ringing = |milliseconds: &str| originate().header("Timeout", milliseconds);
+        let status = || ActionRequest::new("Status").timeout(Duration::from_secs(1));
+        let (waiting, without_caller, in_a_row, dead) = tokio::join!(
+            heartbeat_during(vec![originate().timeout(Duration::from_secs(3))], true),
             // The caller stops waiting even before the ping, as `send_action` may do.
-            heartbeat_during(originate().header("Timeout", "3000").timeout(short), true),
-            heartbeat_during(
-                ActionRequest::new("Status").timeout(Duration::from_secs(1)),
-                false
-            ),
+            heartbeat_during(vec![ringing("3000").timeout(short)], true),
+            // The server makes one call after the other.
+            heartbeat_during(vec![ringing("1100").timeout(short); 2], true),
+            heartbeat_during(vec![status(); 20], false),
         );
         assert_eq!(waiting, None);
-        assert_eq!(ringing, None);
+        assert_eq!(without_caller, None);
+        assert_eq!(in_a_row, None);
         // A dead connection is still detected.
         let reason = "Heartbeat failed: Operation timed out";
         assert_eq!(dead.as_deref(), Some(reason));
@@ -3796,5 +3820,25 @@ mod tests {
             answer_actions(&mut server, 1, |_| "Success")
         );
         result.unwrap();
+    }
+
+    #[test]
+    fn test_only_a_call_without_async_says_how_long_it_takes() {
+        let originate = |headers: &[(&str, &str)]| {
+            let request = ActionRequest::new("originate");
+            headers
+                .iter()
+                .fold(request, |request, (name, value)| {
+                    request.header(*name, *value)
+                })
+                .server_time()
+        };
+        assert_eq!(originate(&[]), Duration::from_secs(30));
+        assert_eq!(originate(&[("timeout", "5000")]), Duration::from_secs(5));
+        assert_eq!(originate(&[("Timeout", "-1")]), Duration::MAX);
+        assert_eq!(originate(&[("Async", "false")]), Duration::from_secs(30));
+        assert_eq!(originate(&[("async", "Yes")]), Duration::ZERO);
+        let hangup = ActionRequest::new("Hangup").header("Timeout", "5000");
+        assert_eq!(hangup.server_time(), Duration::ZERO);
     }
 }

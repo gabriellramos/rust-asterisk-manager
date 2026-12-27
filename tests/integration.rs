@@ -1648,12 +1648,14 @@ async fn heartbeat_waits_for_an_action_that_takes_long() {
         heartbeat_interval: 1,
         ..Default::default()
     };
-    let headers = [
-        ("Channel", "Local/ringing@ami-test/n"),
-        ("Application", "Wait"),
-        ("Data", "1"),
-        ("Timeout", "13000"),
-    ];
+    let headers = |timeout| {
+        [
+            ("Channel", "Local/ringing@ami-test/n"),
+            ("Application", "Wait"),
+            ("Data", "1"),
+            ("Timeout", timeout),
+        ]
+    };
     let connect = || async {
         let builder = ResilientBuilder::new(options.clone());
         builder.connect_with_messages().await.unwrap()
@@ -1661,21 +1663,26 @@ async fn heartbeat_waits_for_an_action_that_takes_long() {
     let ((manager, mut updates), (old_manager, mut old_updates)) =
         tokio::join!(connect(), connect());
 
-    let request = headers
-        .into_iter()
-        .fold(ActionRequest::new("Originate"), |request, (name, value)| {
-            request.header(name, value)
-        })
-        .timeout(Duration::from_secs(20));
+    // Two calls at the same time: the server makes one after the other.
+    let call = || {
+        let request = ActionRequest::new("Originate").timeout(Duration::from_secs(20));
+        let request = headers("7000")
+            .into_iter()
+            .fold(request, |request, (name, value)| {
+                request.header(name, value)
+            });
+        manager.send(request)
+    };
     // `send_action` stops waiting after 10 seconds, but the server is still busy.
-    let (result, old_result) = tokio::join!(
-        manager.send(request),
-        old_manager.send_action(custom("Originate", &headers))
-    );
-    assert!(matches!(result, Err(SendError::Refused(_))), "{result:?}");
+    let old_call = custom("Originate", &headers("13000"));
+    let (first, second, old_result) =
+        tokio::join!(call(), call(), old_manager.send_action(old_call));
+    for result in [first, second] {
+        assert!(matches!(result, Err(SendError::Refused(_))), "{result:?}");
+    }
     assert!(matches!(old_result, Err(AmiError::Timeout)));
 
-    // After the call, both connections still work.
+    // After the calls, both connections still work.
     for (manager, updates) in [(manager, &mut updates), (old_manager, &mut old_updates)] {
         manager.send(ActionRequest::new("Ping")).await.unwrap();
         while let Ok(update) = timeout(Duration::from_millis(100), updates.next()).await {
