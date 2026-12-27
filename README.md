@@ -286,6 +286,35 @@ while let Some(event) = events.next().await {
 
 `infinite_events_stream` only logs a warning.
 
+### Complete Messages
+
+`AmiEvent` has one value for each header. `messages_stream` returns each event as the server sent it, with every header in order, also the repeated ones. It also tells about the connection, so that you know when to query again what you may have missed:
+
+```rust,no_run
+let mut updates = Box::pin(ResilientBuilder::new(options).messages_stream().await?);
+while let Some(update) = updates.next().await {
+    match update? {
+        Update::Connected => query_current_state().await,
+        Update::Message(message) => {
+            println!("{} on {:?}", message.name(), message.get("Channel"));
+            for variable in message.get_all("ChanVariable") {
+                println!("{variable}");
+            }
+            // [["Event","Hangup"],["Channel","PJSIP/100-00000001"], ...]
+            publish(serde_json::to_string(&message)?).await;
+        }
+        Update::Disconnected { reason, .. } => log::warn!("disconnected: {reason}"),
+        Update::Missed(count) => {
+            log::error!("{count} updates lost");
+            query_current_state().await;
+        }
+        _ => {} // Later versions may have more
+    }
+}
+```
+
+`message.event()` converts it to an `AmiEvent`. To send actions, use another `Manager`.
+
 ## 🔌 Reconnection Strategy
 
 ### Traditional Approach

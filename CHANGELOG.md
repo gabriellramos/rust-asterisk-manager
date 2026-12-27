@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 -   TLS connections, with the new `tls` feature: `TlsOptions` and `Manager::with_tls`. The certificate of the server is always verified, against the authorities of the system or your own, and reconnections also use TLS. ([#22](https://github.com/gabriellramos/rust-asterisk-manager/issues/22))
 -   `resilient::ResilientBuilder`, which combines TLS and `Backoff` for resilient connections.
+-   `messages_stream`, in `Manager` and in `ResilientBuilder`: a stream of `AmiMessage`, each event as the server sent it, with every header in order and all the values of the repeated ones, such as `ChanVariable`. It also has the events that lack a header of their type, and tells when the connection is made and lost, and how many updates a slow reader missed. The current streams do not change. ([#19](https://github.com/gabriellramos/rust-asterisk-manager/issues/19))
 
 ### Changed
 

@@ -399,6 +399,7 @@ async fn resilient_functions_keep_their_behavior() {
         metrics: Some(ResilientMetrics::new()),
         cumulative_attempts_counter: None,
     };
+    let metrics = options.metrics.clone().unwrap();
     tokio::spawn(async move {
         // The first is for `connect_resilient`, and the others for the stream.
         let mut manager = BufReader::new(listener.accept().await.unwrap().0);
@@ -420,7 +421,12 @@ async fn resilient_functions_keep_their_behavior() {
     let mut names = Vec::new();
     while names.last().map(String::as_str) != Some("Second") {
         names.push(match next_event(&mut events).await {
-            AmiEvent::InternalConnectionLost { .. } => "lost".to_string(),
+            AmiEvent::InternalConnectionLost { .. } => {
+                // The loss is counted before the application knows about it.
+                let (attempts, successes, failures, losses, _) = metrics.snapshot();
+                assert_eq!((attempts, successes, failures, losses), (0, 0, 0, 1));
+                "lost".to_string()
+            }
             event => describe_event(event),
         });
     }

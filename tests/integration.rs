@@ -14,7 +14,8 @@ use asterisk_manager::resilient::{
     ResilientOptions,
 };
 use asterisk_manager::{
-    ActionRequest, AmiAction, AmiError, AmiEvent, AmiResponse, Manager, ManagerOptions, SendError,
+    ActionRequest, AmiAction, AmiError, AmiEvent, AmiMessage, AmiResponse, Manager, ManagerOptions,
+    SendError, Update,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1326,6 +1327,81 @@ async fn slow_reader_reconnects_when_the_connection_is_lost() {
     proxy.set(Network::Up);
     wait_until_events_flow(&mut events).await;
     wait_until_events_flow(&mut with_backoff).await;
+}
+
+/// Returns the first value that `select` extracts from the messages.
+async fn wait_for_message<T>(
+    updates: &mut (impl Stream<Item = Update> + Unpin),
+    mut select: impl FnMut(&AmiMessage) -> Option<T>,
+) -> T {
+    let search = async {
+        loop {
+            if let Update::Message(message) = updates.next().await.expect("stream ended") {
+                if let Some(value) = select(&message) {
+                    return value;
+                }
+            }
+        }
+    };
+    let result = timeout(EVENT_TIMEOUT, search).await;
+    result.expect("expected message did not arrive")
+}
+
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn messages_have_every_repeated_header_in_order() {
+    let manager = connect().await;
+    let mut updates = manager.messages_stream().await;
+    let mut events = manager.all_events_stream().await;
+    let id = &unique_id();
+    originate(&manager, "Local/answer@ami-test", id).await;
+
+    let hangup = wait_for_message(&mut updates, |message| {
+        let is_hangup = message.name() == "Hangup" && message.get("Uniqueid") == Some(id);
+        is_hangup.then(|| message.clone())
+    })
+    .await;
+    // One for each of the `channelvars` in manager.conf.
+    let variables: Vec<_> = hangup.get_all("ChanVariable").collect();
+    assert_eq!(variables, ["FOO=", "BAR="]);
+    assert_eq!(hangup.headers().next(), Some(("Event", "Hangup")));
+
+    let event = wait_for(&mut events, |event| match event {
+        AmiEvent::Hangup(data) if data.uniqueid == *id => Some(event.clone()),
+        _ => None,
+    })
+    .await;
+    let json = |event: &AmiEvent| serde_json::to_value(event).unwrap();
+    assert_eq!(json(&hangup.event().unwrap()), json(&event));
+}
+
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn messages_stream_reports_each_connection() {
+    let proxy = Proxy::start().await;
+    let builder = ResilientBuilder::new(proxy.resilient_options()).backoff(short_backoff());
+    let stream = builder.messages_stream().await.unwrap();
+    let mut updates = Box::pin(stream.map(|update| update.unwrap()));
+
+    for _ in 0..2 {
+        let first = timeout(RECOVERY_TIMEOUT, updates.next()).await.unwrap();
+        assert_eq!(first, Some(Update::Connected));
+        // Sent right after the login, on every connection.
+        wait_for_message(&mut updates, |message| {
+            (message.name() == "FullyBooted").then_some(())
+        })
+        .await;
+
+        proxy.set(Network::Down);
+        let rest = updates.as_mut().take_while(|update| match update {
+            Update::Message(_) => true,
+            Update::Disconnected { .. } => false,
+            update => panic!("unexpected update: {update:?}"),
+        });
+        let read = timeout(EVENT_TIMEOUT, rest.collect::<Vec<_>>()).await;
+        read.expect("the loss was not reported");
+        proxy.set(Network::Up);
+    }
 }
 
 #[cfg(feature = "tls")]

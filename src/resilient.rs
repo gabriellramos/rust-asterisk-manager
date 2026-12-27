@@ -54,12 +54,11 @@
 
 #[cfg(feature = "tls")]
 use crate::TlsOptions;
-use crate::{AmiError, AmiEvent, EventStream, Manager, ManagerOptions};
+use crate::{AmiError, AmiEvent, Broadcast, Manager, ManagerOptions, Subscription, Update};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::broadcast::error::RecvError;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tokio_stream::{Stream, StreamExt};
 
@@ -277,7 +276,7 @@ impl ResilientBuilder {
 
     /// Like [`connect_resilient`], with these settings.
     pub async fn connect(&self) -> Result<Manager, AmiError> {
-        let (manager, _) = connect(self).await?;
+        let (manager, _) = connect::<AmiEvent>(self).await?;
         Ok(manager)
     }
 
@@ -291,12 +290,29 @@ impl ResilientBuilder {
     pub async fn events_stream(
         &self,
     ) -> Result<impl Stream<Item = Result<AmiEvent, AmiError>>, AmiError> {
+        self.infinite_stream().await
+    }
+
+    /// An infinite stream of messages as the server sent them, with
+    /// [updates](Update) about the connection.
+    ///
+    /// It reconnects by itself, and only returns an error, and ends, if the
+    /// [`Backoff`] has a limit of attempts.
+    pub async fn messages_stream(
+        &self,
+    ) -> Result<impl Stream<Item = Result<Update, AmiError>> + Send, AmiError> {
+        self.infinite_stream().await
+    }
+
+    async fn infinite_stream<T: Broadcast>(
+        &self,
+    ) -> Result<impl Stream<Item = Result<T, AmiError>> + Send, AmiError> {
         // The stream reconnects with a new manager, so a watchdog would only add
         // a second connection.
         let mut builder = self.clone();
         builder.options.enable_watchdog = false;
-        let (manager, events) = connect(&builder).await?;
-        Ok(create_infinite_stream(manager, events, builder))
+        let (manager, items) = connect(&builder).await?;
+        Ok(create_infinite_stream(manager, items, builder))
     }
 }
 
@@ -323,9 +339,11 @@ pub async fn connect_resilient_with_backoff(
         .await
 }
 
-/// Also returns a stream that has every event since the login, and the loss of
+/// Also returns a stream that has everything since the login, and the loss of
 /// the connection, however early it happens.
-async fn connect(builder: &ResilientBuilder) -> Result<(Manager, EventStream), AmiError> {
+async fn connect<T: Broadcast>(
+    builder: &ResilientBuilder,
+) -> Result<(Manager, Subscription<T>), AmiError> {
     let options = builder.options.clone();
     let mut manager = Manager::new_with_buffer(options.buffer_size);
     #[cfg(feature = "tls")]
@@ -342,7 +360,7 @@ async fn connect(builder: &ResilientBuilder) -> Result<(Manager, EventStream), A
         options.manager_options.port
     );
 
-    let events = manager.subscribe().await;
+    let items = manager.subscribe().await;
     manager
         .connect_and_login(options.manager_options.clone())
         .await?;
@@ -368,7 +386,7 @@ async fn connect(builder: &ResilientBuilder) -> Result<(Manager, EventStream), A
     }
 
     log::debug!("[{instance_id}] Resilient AMI manager connected successfully");
-    Ok((manager, events))
+    Ok((manager, items))
 }
 
 /// Create an infinite events stream that automatically handles reconnection and lag
@@ -404,11 +422,11 @@ fn without_lag_errors(
     stream.filter(|item| !matches!(item, Err(AmiError::EventStreamLagged(_))))
 }
 
-fn create_infinite_stream(
+fn create_infinite_stream<T: Broadcast>(
     manager: Manager,
-    events: EventStream,
+    mut items: Subscription<T>,
     builder: ResilientBuilder,
-) -> impl Stream<Item = Result<AmiEvent, AmiError>> {
+) -> impl Stream<Item = Result<T, AmiError>> + Send {
     async_stream::stream! {
         let options = &builder.options;
         // Generate a unique ID for this stream instance to track lifecycle
@@ -416,7 +434,6 @@ fn create_infinite_stream(
         log::debug!("Creating new resilient stream instance [{}]", stream_id);
 
         let mut current_manager = manager;
-        let mut event_stream = events;
         let mut retry_count = 0;
 
         // Use global counter if provided, otherwise create a local one
@@ -426,29 +443,27 @@ fn create_infinite_stream(
 
         loop {
             loop {
-                match event_stream.next().await {
-                    Some(Ok(event)) => {
+                match items.next().await {
+                    Some(Ok(item)) => {
                         // Reset retry count on successful event
                         retry_count = 0;
 
-                        // Check for internal connection lost events
-                        if let AmiEvent::InternalConnectionLost { error } = &event {
-                            log::warn!("[{stream_id}] AMI connection lost: {error}");
+                        if let Some(reason) = item.loss() {
+                            log::warn!("[{stream_id}] AMI connection lost: {reason}");
                             // Record connection lost event in metrics if available
                             if let Some(ref metrics) = options.metrics {
                                 metrics.record_connection_lost();
                             }
                             // Connection lost, break to outer loop to reconnect
-                            yield Ok(event);
+                            yield Ok(item);
                             break;
-                        } else {
-                            yield Ok(event);
                         }
+                        yield Ok(item);
                     }
                     Some(Err(BroadcastStreamRecvError::Lagged(count))) => {
                         log::warn!("[{stream_id}] {count} events lost: they are read too slowly for the buffer");
                         // The stream goes on with the oldest event in the buffer.
-                        yield Err(RecvError::Lagged(count).into());
+                        yield T::lagged(count);
                     }
                     None => {
                         // Stream ended, try to reconnect
@@ -500,7 +515,7 @@ fn create_infinite_stream(
                 // Try to reconnect and log result with attempt number
                 log::debug!("[{stream_id}] Attempting to reconnect now (attempt #{retry_count}, cumulative #{cumulative_attempts})");
                 match connect(&builder).await {
-                    Ok((new_manager, new_events)) => {
+                    Ok((new_manager, new_items)) => {
                         let reconnection_duration = reconnection_start.elapsed();
                         // Record successful reconnection in metrics
                         if let Some(ref metrics) = options.metrics {
@@ -514,7 +529,7 @@ fn create_infinite_stream(
                             reconnection_duration.as_secs_f64()
                         );
                         current_manager = new_manager;
-                        event_stream = new_events;
+                        items = new_items;
                         retry_count = 0;
                         // Note: we don't reset cumulative_attempts here to track total attempts across all failures
                         break 'reconnect_loop; // Exit reconnection loop, go back to event streaming
@@ -568,6 +583,7 @@ fn create_infinite_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::sync::broadcast::error::RecvError;
 
     #[test]
     fn test_backoff_doubles_up_to_the_maximum_with_jitter() {
@@ -810,5 +826,63 @@ mod tests {
             matches!(second, Ok(AmiEvent::InternalConnectionLost { .. })),
             "unexpected item: {second:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_messages_stream_reports_each_connection() {
+        let (listener, manager_options) = crate::tests::fake_server().await;
+        let builder = ResilientBuilder::new(ResilientOptions {
+            manager_options,
+            enable_heartbeat: false,
+            ..Default::default()
+        });
+        let message_read = Arc::new(tokio::sync::Notify::new());
+        let close = message_read.clone();
+        let serve = tokio::spawn(async move {
+            for name in ["First", "Second"] {
+                let mut server = crate::tests::accept_login(&listener).await;
+                let event = format!("Event: {name}\r\n\r\n");
+                tokio::io::AsyncWriteExt::write_all(&mut server, event.as_bytes())
+                    .await
+                    .unwrap();
+                // Closing it during the login is an error of the login.
+                close.notified().await;
+            }
+        });
+        let mut stream = Box::pin(builder.messages_stream().await.unwrap());
+        let mut seen = Vec::new();
+        while seen.len() < 6 {
+            let update = tokio::time::timeout(Duration::from_secs(1), stream.next()).await;
+            seen.push(match update.expect("no update").unwrap().unwrap() {
+                Update::Connected => "connected".to_string(),
+                Update::Message(message) => {
+                    message_read.notify_one();
+                    message.name().to_string()
+                }
+                Update::Disconnected { .. } => "disconnected".to_string(),
+                Update::Missed(_) => "missed".to_string(),
+            });
+        }
+        let first = ["connected", "First", "disconnected"];
+        let second = ["connected", "Second", "disconnected"];
+        assert_eq!(seen, [first, second].concat());
+        serve.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_messages_stream_tells_how_many_updates_were_missed() {
+        let manager = Manager::new_with_buffer(4);
+        let items = manager.subscribe().await;
+        let builder = ResilientBuilder::new(ResilientOptions::default());
+        let mut stream = Box::pin(create_infinite_stream(manager.clone(), items, builder));
+        {
+            let mut inner = manager.inner.lock().await;
+            for connection_id in 1..=3 {
+                inner.announce_connection(connection_id);
+            }
+        }
+        // Three connections, and the end of the first two.
+        let first = tokio::time::timeout(Duration::from_secs(1), stream.next()).await;
+        assert!(matches!(first, Ok(Some(Ok(Update::Missed(1))))));
     }
 }
