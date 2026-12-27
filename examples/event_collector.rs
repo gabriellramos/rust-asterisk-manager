@@ -7,15 +7,20 @@
 //! curl -i http://127.0.0.1:8080
 //! ```
 //!
-//! After each connection it publishes the current calls and queues again, so the
-//! consumers must accept repeated data.
+//! Each event has an `id`, the same in every collector of a server, so that the
+//! consumers can ignore duplicates. It needs `timestampevents = yes` in `manager.conf`,
+//! and the same `AMI_SERVER` in those collectors. The messages without an `id` belong
+//! to a connection: `FullyBooted`, after a login, and the answers to the queries of the
+//! current state, which have an `ActionID` and replace what the consumers had.
 //!
-//! Other variables: `AMI_PORT` (5038), `AMI_BUFFER_SIZE` (2048), `HEALTH_ADDRESS`
+//! Other variables: `AMI_SERVER`, a fixed name for the server (`AMI_HOST`),
+//! `AMI_PORT` (5038), `AMI_BUFFER_SIZE` (2048), `HEALTH_ADDRESS`
 //! (127.0.0.1:8080), and `EXCLUDED_EVENTS`, such as `VarSet,RTCPSent`, for a user
 //! with the `system` class in the `write` option of `manager.conf`.
 
 use asterisk_manager::resilient::{Backoff, ResilientBuilder, ResilientOptions};
-use asterisk_manager::{ActionRequest, EventFilter, Manager, ManagerOptions, Update};
+use asterisk_manager::{ActionRequest, AmiMessage, EventFilter, Manager, ManagerOptions, Update};
+use serde_json::{json, Value};
 use std::env;
 use std::error::Error;
 use std::pin::pin;
@@ -26,6 +31,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use tokio_stream::StreamExt;
+use uuid::Uuid;
 
 /// What the health check shows.
 #[derive(Default)]
@@ -44,9 +50,11 @@ fn variable<T: std::str::FromStr>(name: &str, default: &str) -> Result<T, String
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     env_logger::init_from_env(env_logger::Env::default().default_filter_or("info"));
+    let host: String = variable("AMI_HOST", "127.0.0.1")?;
+    let server: String = variable("AMI_SERVER", &host)?;
     let options = ResilientOptions {
         manager_options: ManagerOptions {
-            host: variable("AMI_HOST", "127.0.0.1")?,
+            host,
             port: variable("AMI_PORT", "5038")?,
             username: env::var("AMI_USERNAME").map_err(|_| "AMI_USERNAME is not set")?,
             password: env::var("AMI_PASSWORD").map_err(|_| "AMI_PASSWORD is not set")?,
@@ -92,7 +100,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             }
             Update::Message(message) => {
                 status.received.fetch_add(1, Relaxed);
-                publish(serde_json::to_string(&message)?).await;
+                publish(record(&server, &message)?).await;
             }
             Update::Disconnected { reason, .. } => {
                 status.connected.store(false, Relaxed);
@@ -150,10 +158,28 @@ async fn query_state(manager: Manager, query: Arc<Notify>) {
     }
 }
 
-/// Replace this with your message broker. The order of the headers and the repeated
-/// ones are kept: `[["Event","Hangup"],["Channel","PJSIP/100-00000001"],...]`.
-async fn publish(message: String) {
-    println!("{message}");
+/// The message with every header in order, `[["Event","Hangup"],["Cause","16"],...]`,
+/// its ID, and a key for the call, so that a broker keeps its events in order. A call
+/// can get another key when it is transferred or joined with another one.
+fn record(server: &str, message: &AmiMessage) -> serde_json::Result<Value> {
+    let body = serde_json::to_string(message)?;
+    // The server writes the time once, so all the connections receive the same.
+    let id = message
+        .get("Timestamp")
+        .map(|_| Uuid::new_v5(&Uuid::NAMESPACE_OID, format!("{server}{body}").as_bytes()));
+    let call = ["Linkedid", "DestLinkedid", "Uniqueid"]
+        .into_iter()
+        .find_map(|name| message.get(name));
+    Ok(json!({
+        "id": id.map(|id| id.to_string()),
+        "key": format!("{server}/{}", call.unwrap_or_default()),
+        "message": message,
+    }))
+}
+
+/// Replace this with your message broker.
+async fn publish(record: Value) {
+    println!("{record}");
 }
 
 /// Answers any HTTP request with the counters, and with 503 while disconnected.

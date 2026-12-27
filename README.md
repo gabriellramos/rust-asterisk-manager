@@ -43,7 +43,7 @@ Add `asterisk-manager` to your `Cargo.toml`.
 
 ```toml
 [dependencies]
-asterisk-manager = "2.2.0" # Or the latest version
+asterisk-manager = "2.3.0" # Or the latest version
 tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
 ```
@@ -52,7 +52,7 @@ To enable automatic API documentation support for frameworks like Actix-web or A
 
 ```toml
 [dependencies]
-asterisk-manager = { version = "2.2.0", features = ["docs"] }
+asterisk-manager = { version = "2.3.0", features = ["docs"] }
 ```
 
 ### 2. Usage Example
@@ -188,7 +188,7 @@ This feature is available starting from version `2.0.0`.
 
 To enable it, add the `docs` feature in your `Cargo.toml`:
 ```toml
-asterisk-manager = { version = "2.2.0", features = ["docs"] }
+asterisk-manager = { version = "2.3.0", features = ["docs"] }
 ```
 With this feature enabled, all public types like `AmiResponse` and `AmiEvent` will derive `utoipa::ToSchema`. You can then reference them directly in your Actix-web or Axum controller documentation.
 
@@ -247,7 +247,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         enable_watchdog: true,
         heartbeat_interval: 30,
         watchdog_interval: 1,
-    max_retries: 3,
+        max_retries: 3,
+        metrics: None,
+        cumulative_attempts_counter: None,
     };
 
     // Option 1: Connect with resilient features
@@ -322,6 +324,21 @@ let (manager, mut updates) = ResilientBuilder::new(options).connect_with_message
 ```
 
 The example [`event_collector`](examples/event_collector.rs) is a complete application: it queries the state after each connection, publishes the messages as JSON, and has a health check with counters.
+
+### Avoiding Duplicates
+
+An application may receive the same event twice, for example when two of them collect from the same server during a deploy. AMI has no ID for events, but you can make one. With `timestampevents = yes` in `manager.conf`, the server adds a `Timestamp` with microseconds, once for each event, so every connection receives the same message:
+
+```rust,no_run
+// With the `v5` feature of the `uuid` crate. `server` is a fixed name for this Asterisk.
+let id = message
+    .get("Timestamp")
+    .map(|_| Uuid::new_v5(&Uuid::NAMESPACE_OID, format!("{server}{json}").as_bytes()));
+```
+
+The same event always has the same ID, and the consumer can ignore the ones that it already has. Every collector of the same server must use the same `server`. The answers of an action, such as `QueueStatus`, have no `Timestamp`: they are the current state, so replace the previous one instead.
+
+This avoids duplicates, not losses: the server does not send again what happened without a connection. That is what `Update::Connected` and `Update::Missed` are for.
 
 ### Choosing the Events
 
