@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+-   An action that took more than 10 seconds, such as an `Originate` without `Async`, made the heartbeat close a working connection. The server handles one action at a time in each connection, so the heartbeat now gives its ping more time while others are pending, up to five minutes. A dead connection may take that much longer to be detected. ([#63](https://github.com/gabriellramos/rust-asterisk-manager/issues/63))
+-   When the server closed the connection, the actions that were waiting for a response only failed after their timeout, 10 seconds by default. They now fail at once with `AmiError::ConnectionClosed`, as documented. The heartbeat no longer keeps the memory of a closed connection for that time. ([#63](https://github.com/gabriellramos/rust-asterisk-manager/issues/63))
+-   Two logins at the same time, in clones of a manager, could receive the response of each other. ([#63](https://github.com/gabriellramos/rust-asterisk-manager/issues/63))
+
 ## [2.3.0] - 2026-12-27
 
 ### Added

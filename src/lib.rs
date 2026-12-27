@@ -98,6 +98,7 @@ use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -107,7 +108,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex};
 use tokio::task::JoinHandle;
-use tokio::time::{timeout, Duration};
+use tokio::time::{timeout, Duration, Instant, MissedTickBehavior};
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::Stream;
@@ -482,6 +483,9 @@ struct Settings {
 /// Shared by all clones, like the connection.
 type SharedSettings = Arc<std::sync::Mutex<Settings>>;
 
+/// How long a ping of the heartbeat may take, when the server is not busy.
+const PING_TIMEOUT: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 10_000 });
+
 /// The `ActionID` of the login.
 const LOGIN_ID: &str = "rust-ami-login";
 
@@ -512,8 +516,11 @@ struct InnerManager {
     /// The connection of the last `Update::Connected`, until its
     /// `Update::Disconnected`.
     announced_connection: Option<u64>,
-    /// Responders mapped for each action ID
-    pending_responses: HashMap<String, oneshot::Sender<Result<AmiResponse, AmiError>>>,
+    /// The actions that wait for a response, by their connection and `ActionID`
+    pending_responses: HashMap<(u64, String), PendingAction>,
+    /// The connections of the lists being received. The other half ends when this
+    /// one is dropped, because the connection was lost.
+    pending_lists: Vec<(u64, oneshot::Sender<Infallible>)>,
     /// Number of the latest connection. Tasks of older ones must not change the state.
     connection_id: u64,
     /// The last connection to log in, until its loss is reported.
@@ -530,7 +537,77 @@ struct InnerManager {
     instance_id: String,
 }
 
+/// The longest that the heartbeat waits for the actions before its ping. After that,
+/// a connection without answers is lost.
+const MAX_BUSY_TIME: Duration = Duration::from_secs(300);
+
+struct PendingAction {
+    responder: oneshot::Sender<Result<AmiResponse, AmiError>>,
+    /// Until when the server may be busy with it, also if its caller has stopped
+    /// waiting.
+    busy_until: Instant,
+    /// When the server ends the actions that say how long they take, up to this one.
+    /// It handles them one after the other.
+    ends_at: Instant,
+}
+
+impl PendingAction {
+    fn is_over(&self) -> bool {
+        self.responder.is_closed() && self.busy_until <= Instant::now()
+    }
+}
+
 impl InnerManager {
+    /// How long a ping may take. The server handles one action at a time in each
+    /// connection, so the ping waits for the ones that were sent before.
+    fn ping_timeout(&self) -> Duration {
+        let pending = self.pending_responses.iter();
+        let busy = pending
+            .filter(|((id, _), _)| *id == self.connection_id)
+            .map(|(_, action)| action.busy_until.saturating_duration_since(Instant::now()));
+        busy.max().unwrap_or_default() + PING_TIMEOUT
+    }
+
+    /// Adds an action to the ones that wait for a response of the current connection.
+    fn add_pending_action(
+        &mut self,
+        action_id: &str,
+        responder: oneshot::Sender<Result<AmiResponse, AmiError>>,
+        time_limit: Duration,
+        server_time: Duration,
+    ) {
+        // Left behind by callers that stopped waiting.
+        self.pending_responses.retain(|_, action| !action.is_over());
+
+        let now = Instant::now();
+        let latest = now + MAX_BUSY_TIME;
+        let pending = self.pending_responses.iter();
+        let previous = pending
+            .filter(|((id, _), _)| *id == self.connection_id)
+            .map(|(_, action)| action.ends_at);
+        let starts_at = previous.max().unwrap_or(now).max(now);
+        let ends_at = (starts_at + server_time.min(MAX_BUSY_TIME)).min(latest);
+        let action = PendingAction {
+            responder,
+            busy_until: ends_at.max(now + time_limit.min(MAX_BUSY_TIME)),
+            ends_at,
+        };
+        let key = (self.connection_id, action_id.to_string());
+        self.pending_responses.insert(key, action);
+    }
+
+    /// Fails the actions that wait for a response of a closed connection.
+    fn fail_pending_responses(&mut self, connection_id: u64) {
+        let pending = std::mem::take(&mut self.pending_responses);
+        for ((id, action_id), action) in pending {
+            if id == connection_id {
+                let _ = action.responder.send(Err(AmiError::ConnectionClosed));
+            } else {
+                self.pending_responses.insert((id, action_id), action);
+            }
+        }
+    }
+
     fn send_update(&self, update: impl FnOnce() -> Update) {
         let channel = self.update_broadcaster.get();
         if let Some(channel) = channel.filter(|channel| channel.receiver_count() > 0) {
@@ -696,6 +773,7 @@ impl Manager {
             buffer_size,
             announced_connection: None,
             pending_responses: HashMap::new(),
+            pending_lists: Vec::new(),
             connection_id: 0,
             logged_in_connection: None,
             lost_connection: 0,
@@ -721,6 +799,16 @@ impl Manager {
     pub fn with_event_filter(self, filter: EventFilter) -> Self {
         self.settings.lock().unwrap().filter = Some(filter);
         self
+    }
+
+    /// A handle that does not keep the connection open.
+    fn not_in_use(self) -> Self {
+        Self {
+            in_use: Arc::new(InUse {
+                stop: CancellationToken::new(),
+            }),
+            ..self
+        }
     }
 
     /// Uses TLS in every connection from now on, including the ones that the
@@ -820,6 +908,49 @@ impl Manager {
         result
     }
 
+    /// Collects the events of a list until the one that completes it.
+    async fn collect_events(
+        &self,
+        stream: &mut (impl Stream<Item = Result<AmiEvent, BroadcastStreamRecvError>> + Unpin),
+        connection_id: u64,
+        action_id: &str,
+    ) -> Result<Vec<AmiEvent>, AmiError> {
+        use tokio_stream::StreamExt;
+        let (tx, mut lost) = oneshot::channel::<Infallible>();
+        {
+            let mut inner = self.inner.lock().await;
+            if connection_id > inner.lost_connection {
+                inner.pending_lists.retain(|(_, list)| !list.is_closed());
+                inner.pending_lists.push((connection_id, tx));
+            }
+        }
+        let mut collected = Vec::new();
+        loop {
+            let next = tokio::select! {
+                // First the events that had arrived, which may complete the list.
+                biased;
+                next = stream.next() => next,
+                _ = &mut lost => None,
+            };
+            let event = match next {
+                Some(Ok(event)) => event,
+                // Some of the lost events may belong to this list.
+                Some(Err(BroadcastStreamRecvError::Lagged(count))) => {
+                    return Err(broadcast::error::RecvError::Lagged(count).into());
+                }
+                None => return Err(AmiError::ConnectionClosed),
+            };
+            if let AmiEvent::UnknownEvent { event_type, fields } = &event {
+                if fields.get("ActionID").map(String::as_str) == Some(action_id) {
+                    if event_type.ends_with("Complete") {
+                        return Ok(collected);
+                    }
+                    collected.push(event);
+                }
+            }
+        }
+    }
+
     /// Sends an action of the login, which must not go to another connection.
     async fn send_login(
         &self,
@@ -827,8 +958,14 @@ impl Manager {
         request: ActionRequest,
     ) -> Result<AmiResponse, AmiError> {
         let (message, action_id) = request.serialize()?;
-        let response = self
-            .send_message(Some(connection_id), message, &action_id, request.timeout)
+        let (response, _) = self
+            .send_message(
+                Some(connection_id),
+                message,
+                &action_id,
+                request.timeout,
+                Duration::ZERO,
+            )
             .await?;
         Ok(response)
     }
@@ -890,6 +1027,8 @@ impl Manager {
             inner.authenticated = false;
             inner.write_tx = None;
         }
+        // Its events are not delivered after this, so its lists cannot be completed.
+        inner.pending_lists.retain(|(id, _)| *id != connection_id);
         if inner.announced_connection == Some(connection_id) {
             inner.announce_loss(&error);
         }
@@ -922,8 +1061,14 @@ impl Manager {
         let (message, action_id) = request.serialize().map_err(SendError::NotSent)?;
         let mut stream = self.all_events_stream().await;
 
-        let response = self
-            .send_message(None, message, &action_id, request.timeout)
+        let (response, connection_id) = self
+            .send_message(
+                None,
+                message,
+                &action_id,
+                request.timeout,
+                request.server_time(),
+            )
             .await?;
         if response.response.eq_ignore_ascii_case("Error") {
             return Err(SendError::Refused(response));
@@ -932,11 +1077,14 @@ impl Manager {
             return Ok(response);
         }
 
-        let events = timeout(request.timeout, collect_events(&mut stream, &action_id))
-            .await
-            .unwrap_or(Err(AmiError::Timeout))
-            .and_then(|events| Ok(serde_json::to_value(events)?))
-            .map_err(SendError::NoResponse)?;
+        let events = timeout(
+            request.timeout,
+            self.collect_events(&mut stream, connection_id, &action_id),
+        )
+        .await
+        .unwrap_or(Err(AmiError::Timeout))
+        .and_then(|events| Ok(serde_json::to_value(events)?))
+        .map_err(SendError::NoResponse)?;
         let mut fields = response.fields;
         fields.insert("CollectedEvents".to_string(), events);
         Ok(AmiResponse {
@@ -949,16 +1097,18 @@ impl Manager {
     }
 
     /// Sends a serialized action and waits for its response.
-    /// Only sends to the connection with this number, if there is one.
+    /// Only sends to the connection with this number, if there is one. Also returns
+    /// the number of the connection that it used.
     async fn send_message(
         &self,
         connection_id: Option<u64>,
         message: String,
         action_id: &str,
         time_limit: Duration,
-    ) -> Result<AmiResponse, SendError> {
-        let (tx, rx) = oneshot::channel();
-        let writer = {
+        server_time: Duration,
+    ) -> Result<(AmiResponse, u64), SendError> {
+        let (tx, mut rx) = oneshot::channel();
+        let (writer, connection_id) = {
             let mut inner = self.inner.lock().await;
             let is_open = |id| id == inner.connection_id && inner.write_tx.is_some();
             if connection_id.is_some_and(|id| !is_open(id)) {
@@ -967,10 +1117,8 @@ impl Manager {
             let Some(writer) = inner.write_tx.clone() else {
                 return Err(SendError::NotSent(AmiError::NotConnected));
             };
-            // Left behind by callers that stopped waiting.
-            inner.pending_responses.retain(|_, tx| !tx.is_closed());
-            inner.pending_responses.insert(action_id.to_string(), tx);
-            writer
+            inner.add_pending_action(action_id, tx, time_limit, server_time);
+            (writer, inner.connection_id)
         };
 
         let taken = Arc::new(AtomicBool::new(false));
@@ -979,10 +1127,15 @@ impl Manager {
             taken: taken.clone(),
         };
         let response = timeout(time_limit, async {
-            if writer.send(outgoing).await.is_err() {
-                return Err(AmiError::ConnectionClosed);
-            }
-            rx.await
+            let received = tokio::select! {
+                // Also while there is no room in the queue of the writer.
+                received = &mut rx => received,
+                sent = writer.send(outgoing) => match sent {
+                    Ok(()) => rx.await,
+                    Err(_) => return Err(AmiError::ConnectionClosed),
+                },
+            };
+            received
                 .unwrap_or_else(|_| Err(AmiError::ChannelError("Responder dropped".to_string())))
         })
         .await
@@ -990,8 +1143,11 @@ impl Manager {
 
         if response.is_err() {
             let mut inner = self.inner.lock().await;
-            inner.pending_responses.retain(|_, tx| !tx.is_closed());
+            inner
+                .pending_responses
+                .retain(|_, action| !action.is_over());
         }
+        let response = response.map(|response| (response, connection_id));
         response.map_err(|e| {
             if taken.swap(true, Ordering::SeqCst) {
                 SendError::NoResponse(e)
@@ -1071,6 +1227,8 @@ impl Manager {
         let manager = self.downgrade();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(interval_secs.max(1)));
+            // Does not make up for the pings missed while the server was busy.
+            interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
             log::debug!("[{instance_id}] Heartbeat task started");
             loop {
                 tokio::select! {
@@ -1079,17 +1237,29 @@ impl Manager {
                         break;
                     }
                     _ = interval.tick() => {
-                        let Some(manager) = manager.upgrade() else { break };
-                        let connection_id = {
-                            let inner = manager.inner.lock().await;
-                            inner.authenticated.then_some(inner.connection_id)
+                        // The ping may take long, and must not keep the manager in use.
+                        let Some(manager) = manager.upgrade().map(|m| m.not_in_use()) else {
+                            break;
                         };
-                        if let Some(connection_id) = connection_id {
-                            match manager.send_action(AmiAction::Ping { action_id: None }).await {
-                                Ok(_) => {
+                        let connection = {
+                            let inner = manager.inner.lock().await;
+                            inner
+                                .authenticated
+                                .then(|| (inner.connection_id, inner.ping_timeout()))
+                        };
+                        if let Some((connection_id, ping_timeout)) = connection {
+                            let ping = ActionRequest::new("Ping").timeout(ping_timeout);
+                            let result = tokio::select! {
+                                _ = token.cancelled() => break,
+                                result = manager.send(ping) => result,
+                            };
+                            match result {
+                                // Any answer shows that the server is there.
+                                Ok(_) | Err(SendError::Refused(_)) => {
                                     log::debug!("[{instance_id}] Heartbeat ping successful");
                                 }
                                 Err(e) => {
+                                    let e = AmiError::from(e);
                                     log::warn!("[{instance_id}] Heartbeat ping failed: {e}");
                                     // Keep running: the watchdog may reconnect.
                                     manager
@@ -1280,6 +1450,9 @@ fn spawn_reader_task(
         log::warn!("AMI connection lost: {reason}");
         dispatched.cancelled().await;
         manager.connection_lost(connection_id, reason).await;
+        // Not when the heartbeat declares the loss: a slow server may still answer.
+        let mut inner = manager.inner.lock().await;
+        inner.fail_pending_responses(connection_id);
     };
     tokio::spawn(async move {
         tokio::select! {
@@ -1334,7 +1507,9 @@ fn spawn_dispatcher_task(
 
                     if let Some(action_id) = value_msg.get("ActionID").and_then(|v| v.as_str()) {
                         // A closed responder means that the caller stopped waiting.
-                        let responder = inner.pending_responses.remove(action_id);
+                        let key = (connection_id, action_id.to_string());
+                        let responder = inner.pending_responses.remove(&key);
+                        let responder = responder.map(|action| action.responder);
                         if let Some(responder) = responder.filter(|tx| !tx.is_closed()) {
                             match AmiResponse::deserialize(&value_msg) {
                                 Ok(resp) => {
@@ -1431,33 +1606,6 @@ fn parse_ami_protocol_message(raw_data: &str) -> Result<Vec<serde_json::Value>, 
         }
     }
     Ok(messages)
-}
-
-/// Collects the events of a list until the one that completes it.
-async fn collect_events(
-    stream: &mut (impl Stream<Item = Result<AmiEvent, BroadcastStreamRecvError>> + Unpin),
-    action_id: &str,
-) -> Result<Vec<AmiEvent>, AmiError> {
-    use tokio_stream::StreamExt;
-    let mut collected = Vec::new();
-    loop {
-        let event = match stream.next().await {
-            Some(Ok(event)) => event,
-            // Some of the lost events may belong to this list.
-            Some(Err(BroadcastStreamRecvError::Lagged(count))) => {
-                return Err(broadcast::error::RecvError::Lagged(count).into());
-            }
-            None => return Err(AmiError::ConnectionClosed),
-        };
-        if let AmiEvent::UnknownEvent { event_type, fields } = &event {
-            if fields.get("ActionID").map(String::as_str) == Some(action_id) {
-                if event_type.ends_with("Complete") {
-                    return Ok(collected);
-                }
-                collected.push(event);
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1915,10 +2063,20 @@ mod tests {
         );
     }
 
+    fn pending(responder: oneshot::Sender<Result<AmiResponse, AmiError>>) -> PendingAction {
+        PendingAction {
+            responder,
+            busy_until: Instant::now() + Duration::from_secs(10),
+            ends_at: Instant::now(),
+        }
+    }
+
     // --- Dispatcher-level tests: exercise spawn_dispatcher_task through its channel ---
 
     fn spawn_test_dispatcher(inner: Arc<Mutex<InnerManager>>) -> mpsc::Sender<String> {
         let (dispatch_tx, dispatch_rx) = mpsc::channel::<String>(64);
+        // The one whose messages it delivers.
+        inner.try_lock().unwrap().connection_id = 1;
         spawn_dispatcher_task(inner, 1, LOGIN_ID, dispatch_rx, CancellationToken::new());
         dispatch_tx
     }
@@ -2035,7 +2193,7 @@ mod tests {
             let mut inner = manager.inner.lock().await;
             inner
                 .pending_responses
-                .insert(action_id.to_string(), pending_tx);
+                .insert((1, action_id.to_string()), pending(pending_tx));
         }
 
         let dispatch_tx = spawn_test_dispatcher(manager.inner.clone());
@@ -2134,7 +2292,7 @@ mod tests {
             let mut inner = manager.inner.lock().await;
             inner
                 .pending_responses
-                .insert(action_id.to_string(), pending_tx);
+                .insert((1, action_id.to_string()), pending(pending_tx));
         }
 
         let dispatch_tx = spawn_test_dispatcher(manager.inner.clone());
@@ -2561,7 +2719,8 @@ mod tests {
                 "EventList": "start",
             }))
             .unwrap();
-            let responder = inner.pending_responses.remove("list").unwrap();
+            let responder = inner.pending_responses.remove(&(0, "list".to_string()));
+            let responder = responder.unwrap().responder;
             responder.send(Ok(response)).unwrap();
         }
 
@@ -3387,5 +3546,299 @@ mod tests {
         start.await.unwrap();
         let connection = timeout(Duration::from_secs(3), listener.accept()).await;
         assert!(connection.is_ok(), "the watchdog did not connect");
+    }
+
+    #[tokio::test]
+    async fn test_actions_fail_at_once_when_the_connection_is_lost() {
+        let list = "Response: Success\r\nActionID: list\r\nEventList: start\r\n\r\n\
+            Event: QueueParams\r\nActionID: list\r\n\r\n";
+        for (answer, declared) in [("", false), (list, false), (list, true)] {
+            let (manager, server) = connect_to_fake_server().await;
+            let mut server = BufReader::new(server);
+            let send = tokio::spawn({
+                let manager = manager.clone();
+                let request = ActionRequest::new("QueueStatus").header("ActionID", "list");
+                async move { manager.send(request).await }
+            });
+            let mut action = String::new();
+            while !action.ends_with("\r\n\r\n") {
+                server.read_line(&mut action).await.unwrap();
+            }
+            server.write_all(answer.as_bytes()).await.unwrap();
+            while !answer.is_empty() && manager.inner.lock().await.pending_lists.is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            if declared {
+                // As the heartbeat does, with the connection still open.
+                manager.connection_lost(1, "test".to_string()).await;
+            } else {
+                drop(server);
+            }
+            let result = timeout(Duration::from_secs(1), send).await;
+            let result = result.expect("waited for the timeout").unwrap();
+            assert!(
+                matches!(
+                    result,
+                    Err(SendError::NoResponse(AmiError::ConnectionClosed))
+                ),
+                "unexpected result: {result:?}"
+            );
+            assert!(manager.inner.lock().await.pending_responses.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_responses_belong_to_their_connection() {
+        let (listener, options) = fake_server().await;
+        let manager = Manager::new();
+        let login = |mut manager: Manager| {
+            let options = options.clone();
+            tokio::spawn(async move { manager.connect_and_login(options).await })
+        };
+        let read_login = || async {
+            let mut server = BufReader::new(listener.accept().await.unwrap().0);
+            let mut line = String::new();
+            while line != "\r\n" {
+                line.clear();
+                server.read_line(&mut line).await.unwrap();
+            }
+            server
+        };
+        let first = login(manager.clone());
+        let mut first_server = read_login().await;
+        let second = login(manager.clone());
+        let mut second_server = read_login().await;
+
+        let respond =
+            |response: &str| format!("Response: {response}\r\nActionID: rust-ami-login\r\n\r\n");
+        first_server
+            .write_all(respond("Error").as_bytes())
+            .await
+            .unwrap();
+        let first = timeout(Duration::from_secs(1), first).await.unwrap();
+        assert!(first.unwrap().is_err());
+        second_server
+            .write_all(respond("Success").as_bytes())
+            .await
+            .unwrap();
+        second.await.unwrap().unwrap();
+
+        // Neither does the loss of the first affect the second.
+        let ping = tokio::spawn({
+            let manager = manager.clone();
+            let request = ActionRequest::new("Ping").header("ActionID", "current");
+            async move { manager.send(request).await }
+        });
+        let mut line = String::new();
+        while line != "\r\n" {
+            line.clear();
+            second_server.read_line(&mut line).await.unwrap();
+        }
+        drop(first_server);
+        while manager.inner.lock().await.lost_connection == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let response = "Response: Success\r\nActionID: current\r\n\r\n";
+        second_server.write_all(response.as_bytes()).await.unwrap();
+        ping.await.unwrap().unwrap();
+        assert!(manager.is_authenticated().await);
+    }
+
+    /// Reads an action that `manager` sends, which is still waiting.
+    async fn start_action(
+        manager: &Manager,
+        server: &mut BufReader<TcpStream>,
+        id: &str,
+    ) -> JoinHandle<Result<AmiResponse, SendError>> {
+        let manager = manager.clone();
+        let request = ActionRequest::new("QueueStatus").header("ActionID", id);
+        let action = tokio::spawn(async move { manager.send(request).await });
+        let mut line = String::new();
+        while line != "\r\n" {
+            line.clear();
+            server.read_line(&mut line).await.unwrap();
+        }
+        action
+    }
+
+    #[tokio::test]
+    async fn test_slow_server_may_answer_after_the_heartbeat_declares_the_loss() {
+        let (manager, server) = connect_to_fake_server().await;
+        let mut server = BufReader::new(server);
+        let action = start_action(&manager, &mut server, "slow").await;
+        manager.connection_lost(1, "test".to_string()).await;
+        let response = "Response: Success\r\nActionID: slow\r\n\r\n";
+        server.write_all(response.as_bytes()).await.unwrap();
+        action.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_list_fails_when_its_replaced_connection_is_lost() {
+        let (listener, options) = fake_server().await;
+        let mut manager = Manager::new();
+        let (login, server) = tokio::join!(
+            manager.connect_and_login(options.clone()),
+            accept_login(&listener)
+        );
+        login.unwrap();
+        let mut server = BufReader::new(server);
+        let list = start_action(&manager, &mut server, "list").await;
+        let start = "Response: Success\r\nActionID: list\r\nEventList: start\r\n\r\n";
+        server.write_all(start.as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let (login, _server) =
+            tokio::join!(manager.connect_and_login(options), accept_login(&listener));
+        login.unwrap();
+        assert!(!list.is_finished());
+        drop(server);
+        let result = timeout(Duration::from_secs(1), list).await;
+        let result = result.expect("waited for the timeout").unwrap();
+        assert!(matches!(
+            result,
+            Err(SendError::NoResponse(AmiError::ConnectionClosed))
+        ));
+        assert!(manager.is_authenticated().await);
+    }
+
+    #[tokio::test]
+    async fn test_action_without_room_in_the_queue_fails_with_the_connection() {
+        let manager = Manager::new();
+        let (write_tx, _write_rx) = mpsc::channel(1);
+        {
+            let mut inner = manager.inner.lock().await;
+            inner.connection_id = 1;
+            inner.write_tx = Some(write_tx);
+        }
+        let send = |id: &str| {
+            let manager = manager.clone();
+            let request = ActionRequest::new("Ping").header("ActionID", id);
+            tokio::spawn(async move { manager.send(request).await })
+        };
+        // The first one fills the queue, and nobody reads it.
+        let actions = [send("queued"), send("no-room")];
+        while manager.inner.lock().await.pending_responses.len() < 2 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        manager.inner.lock().await.fail_pending_responses(1);
+        for action in actions {
+            let result = timeout(Duration::from_secs(1), action).await;
+            let result = result.expect("waited for the timeout").unwrap();
+            assert!(matches!(
+                result,
+                Err(SendError::NotSent(AmiError::ConnectionClosed))
+            ));
+        }
+    }
+
+    /// Sends `requests` to a server that is busy with them for two seconds, while the
+    /// heartbeat runs. Returns why the connection was lost, if it was.
+    async fn heartbeat_during(requests: Vec<ActionRequest>, answers: bool) -> Option<String> {
+        let (manager, server) = connect_to_fake_server().await;
+        let mut updates = manager.messages_stream().await;
+        let serve = tokio::spawn(async move {
+            let mut server = BufReader::new(server);
+            let busy = Duration::from_secs(if answers { 2 } else { 60 });
+            tokio::time::sleep(busy).await;
+            answer_actions(&mut server, usize::MAX, |_| "Success").await;
+        });
+        let actions = requests.into_iter().map(|request| {
+            let manager = manager.clone();
+            tokio::spawn(async move { manager.send(request).await })
+        });
+        let actions: Vec<_> = actions.collect();
+        // The first ping is sent now, after the actions.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        manager.start_heartbeat_with_interval(1).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+        let lost = tokio_stream::StreamExt::filter_map(&mut updates, |update| match update {
+            Update::Disconnected { reason } => Some(reason),
+            _ => None,
+        });
+        let lost = timeout(Duration::from_millis(100), Box::pin(lost).next()).await;
+        serve.abort();
+        actions.iter().for_each(JoinHandle::abort);
+        lost.ok().flatten()
+    }
+
+    #[tokio::test]
+    async fn test_heartbeat_waits_while_the_server_is_busy() {
+        let originate = || ActionRequest::new("Originate").header("Channel", "PJSIP/100");
+        let short = Duration::from_millis(50);
+        let ringing = |milliseconds: &str| originate().header("Timeout", milliseconds);
+        let status = || ActionRequest::new("Status").timeout(Duration::from_secs(1));
+        let (waiting, without_caller, in_a_row, dead) = tokio::join!(
+            heartbeat_during(vec![originate().timeout(Duration::from_secs(3))], true),
+            // The caller stops waiting even before the ping, as `send_action` may do.
+            heartbeat_during(vec![ringing("3000").timeout(short)], true),
+            // The server makes one call after the other.
+            heartbeat_during(vec![ringing("1100").timeout(short); 2], true),
+            heartbeat_during(vec![status(); 20], false),
+        );
+        assert_eq!(waiting, None);
+        assert_eq!(without_caller, None);
+        assert_eq!(in_a_row, None);
+        // A dead connection is still detected.
+        let reason = "Heartbeat failed: Operation timed out";
+        assert_eq!(dead.as_deref(), Some(reason));
+    }
+
+    #[tokio::test]
+    async fn test_heartbeat_does_not_keep_the_connection() {
+        for disconnects in [true, false] {
+            let (manager, server) = connect_to_fake_server().await;
+            let mut server = BufReader::new(server);
+            let request = ActionRequest::new("Status").timeout(Duration::from_secs(3600));
+            let action = tokio::spawn({
+                let manager = manager.clone();
+                async move { manager.send(request).await }
+            });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            manager.start_heartbeat_with_interval(1).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            action.abort();
+            let _ = action.await;
+            if disconnects {
+                manager.disconnect().await.unwrap();
+            }
+            let _manager = disconnects.then_some(manager);
+            let mut rest = String::new();
+            let read = tokio::io::AsyncReadExt::read_to_string(&mut server, &mut rest);
+            let closed = timeout(Duration::from_secs(1), read).await;
+            assert!(closed.is_ok(), "still open, disconnects: {disconnects}");
+            assert!(rest.contains("Action: Ping"));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_action_may_wait_forever() {
+        let (manager, server) = connect_to_fake_server().await;
+        let mut server = BufReader::new(server);
+        let request = ActionRequest::new("Ping").timeout(Duration::MAX);
+        let (result, _) = tokio::join!(
+            manager.send(request),
+            answer_actions(&mut server, 1, |_| "Success")
+        );
+        result.unwrap();
+    }
+
+    #[test]
+    fn test_only_a_call_without_async_says_how_long_it_takes() {
+        let originate = |headers: &[(&str, &str)]| {
+            let request = ActionRequest::new("originate");
+            headers
+                .iter()
+                .fold(request, |request, (name, value)| {
+                    request.header(*name, *value)
+                })
+                .server_time()
+        };
+        assert_eq!(originate(&[]), Duration::from_secs(30));
+        assert_eq!(originate(&[("timeout", "5000")]), Duration::from_secs(5));
+        assert_eq!(originate(&[("Timeout", "-1")]), Duration::MAX);
+        assert_eq!(originate(&[("Async", "false")]), Duration::from_secs(30));
+        assert_eq!(originate(&[("async", "Yes")]), Duration::ZERO);
+        let hangup = ActionRequest::new("Hangup").header("Timeout", "5000");
+        assert_eq!(hangup.server_time(), Duration::ZERO);
     }
 }

@@ -1607,6 +1607,91 @@ async fn event_is_identical_in_every_connection() {
     assert_ne!(events[0], events[1]);
 }
 
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn action_fails_at_once_when_the_connection_is_lost() {
+    let proxy = Proxy::start().await;
+    let builder = ResilientBuilder::new(proxy.resilient_options());
+    let manager = builder.connect().await.unwrap();
+    let call = tokio::spawn(async move {
+        // Without `Async`, the response comes when the call is answered or fails.
+        let request = ActionRequest::new("Originate")
+            .header("Channel", "Local/ringing@ami-test/n")
+            .header("Application", "Wait")
+            .header("Data", "1")
+            .header("Timeout", "20000")
+            .timeout(Duration::from_secs(30));
+        manager.send(request).await
+    });
+    sleep(Duration::from_millis(500)).await;
+    assert!(!call.is_finished());
+
+    proxy.set(Network::Down);
+    let result = timeout(Duration::from_secs(2), call).await;
+    let result = result.expect("waited for the timeout").unwrap();
+    assert!(
+        matches!(
+            result,
+            Err(SendError::NoResponse(AmiError::ConnectionClosed))
+        ),
+        "unexpected result: {result:?}"
+    );
+}
+
+/// The server handles one action at a time in each connection, so the ping of the
+/// heartbeat waits for the call.
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn heartbeat_waits_for_an_action_that_takes_long() {
+    let options = ResilientOptions {
+        manager_options: options(),
+        heartbeat_interval: 1,
+        ..Default::default()
+    };
+    let headers = |timeout| {
+        [
+            ("Channel", "Local/ringing@ami-test/n"),
+            ("Application", "Wait"),
+            ("Data", "1"),
+            ("Timeout", timeout),
+        ]
+    };
+    let connect = || async {
+        let builder = ResilientBuilder::new(options.clone());
+        builder.connect_with_messages().await.unwrap()
+    };
+    let ((manager, mut updates), (old_manager, mut old_updates)) =
+        tokio::join!(connect(), connect());
+
+    // Two calls at the same time: the server makes one after the other.
+    let call = || {
+        let request = ActionRequest::new("Originate").timeout(Duration::from_secs(20));
+        let request = headers("7000")
+            .into_iter()
+            .fold(request, |request, (name, value)| {
+                request.header(name, value)
+            });
+        manager.send(request)
+    };
+    // `send_action` stops waiting after 10 seconds, but the server is still busy.
+    let old_call = custom("Originate", &headers("13000"));
+    let (first, second, old_result) =
+        tokio::join!(call(), call(), old_manager.send_action(old_call));
+    for result in [first, second] {
+        assert!(matches!(result, Err(SendError::Refused(_))), "{result:?}");
+    }
+    assert!(matches!(old_result, Err(AmiError::Timeout)));
+
+    // After the calls, both connections still work.
+    for (manager, updates) in [(manager, &mut updates), (old_manager, &mut old_updates)] {
+        manager.send(ActionRequest::new("Ping")).await.unwrap();
+        while let Ok(update) = timeout(Duration::from_millis(100), updates.next()).await {
+            let is_loss = matches!(update, Some(Update::Disconnected { .. }));
+            assert!(!is_loss, "declared lost: {update:?}");
+        }
+    }
+}
+
 #[cfg(feature = "tls")]
 mod tls {
     use super::*;
