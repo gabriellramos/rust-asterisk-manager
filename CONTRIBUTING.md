@@ -45,6 +45,19 @@ A test that puts callers in a queue needs its own queue in
 `tests/asterisk/queues.conf`, and only one run of the suite can use a server at a
 time: callers of another run would be ahead in the same queues.
 
+## Fuzzing
+
+`fuzz/` feeds random input to the message parser and to the action serializer. It
+needs a nightly Rust and [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz):
+
+```sh
+cargo +nightly fuzz run incoming_message fuzz/corpus/incoming_message \
+    fuzz/seeds/incoming_message -- -dict=fuzz/ami.dict -max_total_time=60
+```
+
+The other target is `outgoing_action`. What they check is in `src/fuzzing.rs`. When
+one finds a bug, add a unit test with the input to the fix.
+
 ## Versions and releases
 
 - One release groups several issues, tracked by a milestone. Merged changes wait
