@@ -202,22 +202,21 @@ async fn main() -> std::io::Result<()> {
     //==================================================================================//
     let app_state_for_task = app_state.clone();
     tokio::spawn(async move {
-        loop {
-            info!("[EVENT_TASK] Starting event collection cycle...");
+        // One stream for every connection of the manager: it does not end when one is
+        // lost, and it has the events of the next one since its login.
+        let manager = app_state_for_task.manager.lock().await.clone();
+        let mut event_stream = manager.all_events_stream().await;
 
+        loop {
             if let Err(e) = ensure_manager_connected(&app_state_for_task).await {
                 error!("[EVENT_TASK] Failed to ensure manager connection: {e}. Retrying in 5s...");
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 continue;
             }
-
-            let manager = app_state_for_task.manager.lock().await.clone();
-            let mut event_stream = manager.all_events_stream().await;
-            info!("[EVENT_TASK] Connected and subscribed to event stream.");
+            info!("[EVENT_TASK] Connected.");
 
             while let Some(event_result) = event_stream.next().await {
                 match event_result {
-                    // The stream does not end: it goes on after the next login.
                     Ok(AmiEvent::InternalConnectionLost { error }) => {
                         error!("[EVENT_TASK] Connection lost: {error}");
                         break;
@@ -229,22 +228,13 @@ async fn main() -> std::io::Result<()> {
 
                         let len = evs.len();
                         if len > MAX_EVENT_BUFFER_SIZE {
-                            let amount_to_drain = len - MAX_EVENT_BUFFER_SIZE;
-                            info!(
-                                "[EVENT_TASK] Event limit reached, discarding {amount_to_drain} old events."
-                            );
-                            evs.drain(0..amount_to_drain);
+                            evs.drain(0..len - MAX_EVENT_BUFFER_SIZE);
                         }
                     }
-                    Err(e) => {
-                        error!("[EVENT_TASK] Error receiving event from stream: {e:?}. Restarting cycle.");
-                        break;
-                    }
+                    // Read too slowly: some events were lost, and the stream goes on.
+                    Err(e) => error!("[EVENT_TASK] {e}"),
                 }
             }
-
-            info!("[EVENT_TASK] Event stream ended or was broken. Restarting collection cycle in 2 seconds...");
-            tokio::time::sleep(Duration::from_secs(2)).await;
         }
     });
 

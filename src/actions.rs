@@ -308,7 +308,7 @@ impl QueueAdd {
         self.with("Paused", "true")
     }
 
-    /// Why it is paused, as the events show it.
+    /// Why it is paused, as the events show it. Use it with [`paused`](Self::paused).
     pub fn reason(self, reason: impl Into<String>) -> Self {
         self.with("Reason", reason)
     }

@@ -138,7 +138,7 @@ AMI sends the password and everything else in plain text. If the connection leav
 asterisk-manager = { version = "2.3.1", features = ["tls"] }
 ```
 
-```rust,no_run
+```rust,ignore
 let tls = TlsOptions::with_ca_pem(std::fs::read("ca.crt")?)?;
 
 let mut manager = Manager::new().with_tls(tls.clone());
@@ -171,7 +171,7 @@ Use the `manager.send_action()` method. It intelligently handles different types
 
 Use `send` to handle refusals and failures as errors. The `actions` module has types for the most used actions:
 
-```rust,no_run
+```rust,ignore
 use asterisk_manager::actions::{Originate, QueuePause};
 
 // Before the call, to receive its result
@@ -196,7 +196,7 @@ manager.send(QueuePause::pause("PJSIP/100").reason("lunch")).await?;
 
 For any other action, use an `ActionRequest`. It keeps the order of the headers, can repeat them, and has its own timeout:
 
-```rust,no_run
+```rust,ignore
 let request = ActionRequest::new("MessageSend")
     .header("To", "pjsip:100")
     .header("From", "sip:sales@example.com")
@@ -211,7 +211,7 @@ If you send an `Originate` as an `ActionRequest`, add `Async: true`. Without it,
 
 The library uses a broadcast channel to fan-out events. To consume them, obtain a stream with `manager.all_events_stream().await`. This allows multiple parts of your application to independently listen to the same AMI events.
 
-```rust,no_run
+```rust,ignore
 let mut stream = manager.all_events_stream().await;
 while let Some(Ok(event)) = stream.next().await {
     println!("Event received: {:?}", event);
@@ -315,7 +315,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Events wait in a buffer (`buffer_size`) until your application reads them. If it is slower than the server for too long, for example while a message broker does not respond, the oldest events are lost. `ResilientBuilder` tells you how many, and the stream goes on:
 
-```rust,no_run
+```rust,ignore
 let mut events = Box::pin(ResilientBuilder::new(options).events_stream().await?);
 while let Some(event) = events.next().await {
     match event {
@@ -332,7 +332,7 @@ while let Some(event) = events.next().await {
 
 `AmiEvent` has one value for each header. `messages_stream` returns each event as the server sent it, with every header in order, also the repeated ones. It also tells about the connection, so that you know when to query again what you may have missed:
 
-```rust,no_run
+```rust,ignore
 let mut updates = Box::pin(ResilientBuilder::new(options).messages_stream().await?);
 while let Some(update) = updates.next().await {
     match update? {
@@ -357,7 +357,7 @@ while let Some(update) = updates.next().await {
 
 `message.event()` converts it to an `AmiEvent`. For the events of queues, calls, bridges and transfers, `events::Event` has more types. It never fails: what the server omits is `None`, and an event without a type is `Other`.
 
-```rust,no_run
+```rust,ignore
 match Event::from(&message) {
     Event::AgentConnect(event) => {
         println!("{} answered after {:?}", event.interface, event.hold_time);
@@ -371,7 +371,7 @@ match Event::from(&message) {
 
 To also send actions in the same connection, use `connect_with_messages`:
 
-```rust,no_run
+```rust,ignore
 let (manager, mut updates) = ResilientBuilder::new(options).connect_with_messages().await?;
 ```
 
@@ -381,7 +381,7 @@ The example [`event_collector`](examples/event_collector.rs) is a complete appli
 
 An application may receive the same event twice, for example when two of them collect from the same server during a deploy. AMI has no ID for events, but you can make one. With `timestampevents = yes` in `manager.conf`, the server adds a `Timestamp` with microseconds, once for each event, so every connection receives the same message:
 
-```rust,no_run
+```rust,ignore
 // With the `v5` feature of the `uuid` crate. `server` is a fixed name for this Asterisk.
 let id = message
     .get("Timestamp")
@@ -396,7 +396,7 @@ This avoids duplicates, not losses: the server does not send again what happened
 
 A busy server sends many events that your application may not need. `EventFilter` tells the server which ones to send, in every connection:
 
-```rust,no_run
+```rust,ignore
 let builder = ResilientBuilder::new(options)
     .event_filter(EventFilter::except(["VarSet", "RTCPSent", "RTCPReceived"]));
 
@@ -426,7 +426,7 @@ For applications that need automatic reconnection without manual implementation,
 
 By default, it retries at fixed intervals. When many clients use the same server, prefer a growing delay with a random part, so that they do not all come back at the same moment:
 
-```rust,no_run
+```rust,ignore
 let backoff = Backoff::new(Duration::from_millis(500), Duration::from_secs(30));
 let events = infinite_events_stream_with_backoff(options, backoff).await?;
 ```

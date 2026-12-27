@@ -408,7 +408,8 @@ pub struct QueueMember {
     pub interface: String,
     /// The name of the member, or its interface if it has none.
     pub member_name: Option<String>,
-    /// The device whose state counts, if it is not the interface.
+    /// The device whose state says if the member is available. The server sends the
+    /// interface if there is no other.
     pub state_interface: Option<String>,
     /// `dynamic`, `realtime` or `static`.
     pub membership: Option<String>,
@@ -433,7 +434,8 @@ pub struct QueueMember {
     pub paused_reason: Option<String>,
     /// Whether the queue calls the member during another call.
     pub ring_in_use: Option<bool>,
-    /// How long the member rests after each call.
+    /// How long the member rests after each call. If it is zero, the time of the queue
+    /// applies.
     pub wrapup_time: Option<Duration>,
 }
 

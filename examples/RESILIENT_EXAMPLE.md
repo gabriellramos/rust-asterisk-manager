@@ -18,6 +18,6 @@ The server has no authentication, and `/action` can do anything that the user of
 | `POST /action` | The response to an action: `{"action": "Status", "headers": [["Channel", "PJSIP/100-00000001"]]}` |
 | `GET /health` | Whether it is connected (200, or 503 if not), and how many connections, losses and missed updates there were |
 
-An action that the server refuses returns 400. If the action did not reach the server, it is 503, and the client can try again. Otherwise it is 502, and the action may have run.
+An action that is not valid, or that the server refuses, returns 400. If the action did not reach the server, it is 503, and the client can try again. Otherwise it is 502, and the action may have run.
 
 To see it reconnect, restart Asterisk and watch `/health`.

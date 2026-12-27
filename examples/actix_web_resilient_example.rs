@@ -3,11 +3,13 @@
 
 use actix_web::{web, App, HttpResponse, HttpServer, Responder};
 use asterisk_manager::resilient::{Backoff, ResilientBuilder, ResilientOptions};
-use asterisk_manager::{ActionRequest, AmiMessage, Manager, ManagerOptions, SendError, Update};
+use asterisk_manager::{
+    ActionRequest, AmiError, AmiMessage, Manager, ManagerOptions, SendError, Update,
+};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio_stream::StreamExt;
@@ -18,7 +20,6 @@ struct AppState {
     // `Manager` is made to be shared: it needs no lock.
     manager: Manager,
     messages: Mutex<VecDeque<AmiMessage>>,
-    connected: AtomicBool,
     connections: AtomicU64,
     losses: AtomicU64,
     missed: AtomicU64,
@@ -66,7 +67,10 @@ async fn get_calls(state: web::Data<AppState>) -> impl Responder {
 fn error_response(error: SendError) -> HttpResponse {
     let body = json!({ "error": error.to_string() });
     match error {
-        SendError::Refused(_) => HttpResponse::BadRequest().json(body),
+        // Sending the same action again would fail again.
+        SendError::Refused(_) | SendError::NotSent(AmiError::SerializeError(_)) => {
+            HttpResponse::BadRequest().json(body)
+        }
         // The server did not get it: the client can try again.
         SendError::NotSent(_) => HttpResponse::ServiceUnavailable().json(body),
         _ => HttpResponse::BadGateway().json(body),
@@ -74,7 +78,7 @@ fn error_response(error: SendError) -> HttpResponse {
 }
 
 async fn get_health(state: web::Data<AppState>) -> impl Responder {
-    let connected = state.connected.load(Ordering::Relaxed);
+    let connected = state.manager.is_authenticated().await;
     let body = json!({
         "connected": connected,
         "connections": state.connections.load(Ordering::Relaxed),
@@ -126,7 +130,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = Arc::new(AppState {
         manager,
         messages: Mutex::default(),
-        connected: AtomicBool::new(false),
         connections: AtomicU64::new(0),
         losses: AtomicU64::new(0),
         missed: AtomicU64::new(0),
@@ -138,7 +141,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             match update {
                 Update::Connected => {
                     log::info!("connected");
-                    reader.connected.store(true, Ordering::Relaxed);
                     reader.connections.fetch_add(1, Ordering::Relaxed);
                 }
                 Update::Message(message) => {
@@ -150,7 +152,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Update::Disconnected { reason, .. } => {
                     log::warn!("disconnected: {reason}");
-                    reader.connected.store(false, Ordering::Relaxed);
                     reader.losses.fetch_add(1, Ordering::Relaxed);
                 }
                 Update::Missed(count) => {
