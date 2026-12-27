@@ -109,6 +109,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 The `Manager` struct is the main entry point. You first create an empty `Manager` with `Manager::new()` and then establish a connection with `manager.connect_and_login(options).await`. This method starts the internal, non-blocking I/O tasks. `Manager` is `Clone`, `Send`, and `Sync`, allowing it to be safely shared between multiple tasks.
 
+### TLS
+
+AMI sends the password and everything else in plain text. If the connection leaves a trusted network, turn on `tlsenable` in `manager.conf`, and use the `tls` feature:
+
+```toml
+asterisk-manager = { version = "2.3.0", features = ["tls"] }
+```
+
+```rust,no_run
+let tls = TlsOptions::with_ca_pem(std::fs::read("ca.crt")?)?;
+
+let mut manager = Manager::new().with_tls(tls.clone());
+manager.connect_and_login(options).await?; // Usually on port 5039
+
+// With automatic reconnection
+let manager = ResilientBuilder::new(resilient_options).tls(tls).connect().await?;
+```
+
+The certificate is always verified. Use `TlsOptions::with_system_roots` if it comes from a public authority, and `server_name` if you connect to an address that is not in it.
+
+The certificates of the `ast_tls_cert` script of Asterisk are refused, because they do not have the name of the server in a `subjectAltName`. To create your own authority and a certificate with OpenSSL 3:
+
+```sh
+openssl req -x509 -newkey rsa:2048 -noenc -days 3650 \
+    -keyout ca.key -out ca.crt -subj "/CN=My PBX CA"
+openssl req -x509 -newkey rsa:2048 -noenc -days 825 \
+    -keyout asterisk.key -out asterisk.crt -subj "/CN=pbx.example.com" \
+    -CA ca.crt -CAkey ca.key -addext "basicConstraints=critical,CA:FALSE" \
+    -addext "subjectAltName=DNS:pbx.example.com,IP:10.0.0.10"
+```
+
+Set `asterisk.crt` as `tlscertfile` and `asterisk.key` as `tlsprivatekey` in `manager.conf`. The application only needs `ca.crt`. Keep `ca.key` away from both.
+
 ### Sending Actions
 
 Use the `manager.send_action()` method. It intelligently handles different types of responses:

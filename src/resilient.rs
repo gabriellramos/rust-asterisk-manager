@@ -52,6 +52,8 @@
 //! }
 //! ```
 
+#[cfg(feature = "tls")]
+use crate::TlsOptions;
 use crate::{AmiError, AmiEvent, Manager, ManagerOptions};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -228,12 +230,74 @@ impl Default for Backoff {
     }
 }
 
+/// Resilient connections with more settings than [`ResilientOptions`] has.
+///
+/// ```rust,no_run
+/// # async fn example() -> Result<(), asterisk_manager::AmiError> {
+/// use asterisk_manager::resilient::{Backoff, ResilientBuilder, ResilientOptions};
+///
+/// let builder = ResilientBuilder::new(ResilientOptions::default()).backoff(Backoff::default());
+/// let manager = builder.connect().await?;
+/// let events = builder.events_stream().await?;
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug, Clone)]
+pub struct ResilientBuilder {
+    options: ResilientOptions,
+    backoff: Option<Backoff>,
+    #[cfg(feature = "tls")]
+    tls: Option<TlsOptions>,
+}
+
+impl ResilientBuilder {
+    pub fn new(options: ResilientOptions) -> Self {
+        Self {
+            options,
+            backoff: None,
+            #[cfg(feature = "tls")]
+            tls: None,
+        }
+    }
+
+    /// Waits longer after each failed reconnection.
+    pub fn backoff(mut self, backoff: Backoff) -> Self {
+        self.backoff = Some(backoff);
+        self
+    }
+
+    /// Uses TLS in every connection, including the reconnections. Needs the
+    /// `tls` feature.
+    #[cfg(feature = "tls")]
+    pub fn tls(mut self, tls: TlsOptions) -> Self {
+        self.tls = Some(tls);
+        self
+    }
+
+    /// Like [`connect_resilient`], with these settings.
+    pub async fn connect(&self) -> Result<Manager, AmiError> {
+        connect(self).await
+    }
+
+    /// Like [`infinite_events_stream`], with these settings.
+    pub async fn events_stream(
+        &self,
+    ) -> Result<impl Stream<Item = Result<AmiEvent, AmiError>>, AmiError> {
+        // The stream reconnects with a new manager, so a watchdog would only add
+        // a second connection.
+        let mut builder = self.clone();
+        builder.options.enable_watchdog = false;
+        let manager = builder.connect().await?;
+        Ok(create_infinite_stream(manager, builder))
+    }
+}
+
 /// Connect a manager with resilient features enabled
 ///
 /// This function creates a Manager instance with the specified buffer size,
 /// connects it, and optionally starts heartbeat and watchdog monitoring.
 pub async fn connect_resilient(options: ResilientOptions) -> Result<Manager, AmiError> {
-    connect(options, None).await
+    ResilientBuilder::new(options).connect().await
 }
 
 /// Like [`connect_resilient`], but the watchdog waits longer after each failure.
@@ -245,11 +309,19 @@ pub async fn connect_resilient_with_backoff(
     options: ResilientOptions,
     backoff: Backoff,
 ) -> Result<Manager, AmiError> {
-    connect(options, Some(backoff)).await
+    ResilientBuilder::new(options)
+        .backoff(backoff)
+        .connect()
+        .await
 }
 
-async fn connect(options: ResilientOptions, backoff: Option<Backoff>) -> Result<Manager, AmiError> {
+async fn connect(builder: &ResilientBuilder) -> Result<Manager, AmiError> {
+    let options = builder.options.clone();
     let mut manager = Manager::new_with_buffer(options.buffer_size);
+    #[cfg(feature = "tls")]
+    if let Some(tls) = &builder.tls {
+        manager = manager.with_tls(tls.clone());
+    }
     let instance_id = manager.inner.lock().await.instance_id.clone();
 
     log::debug!(
@@ -277,7 +349,11 @@ async fn connect(options: ResilientOptions, backoff: Option<Backoff>) -> Result<
     if options.enable_watchdog {
         log::debug!("[{instance_id}] Starting watchdog for resilient AMI manager");
         manager
-            .spawn_watchdog(options.manager_options, options.watchdog_interval, backoff)
+            .spawn_watchdog(
+                options.manager_options,
+                options.watchdog_interval,
+                builder.backoff.clone(),
+            )
             .await?;
     }
 
@@ -293,7 +369,7 @@ async fn connect(options: ResilientOptions, backoff: Option<Backoff>) -> Result<
 pub async fn infinite_events_stream(
     options: ResilientOptions,
 ) -> Result<impl Stream<Item = Result<AmiEvent, AmiError>>, AmiError> {
-    events_stream(options, None).await
+    ResilientBuilder::new(options).events_stream().await
 }
 
 /// Like [`infinite_events_stream`], but waits longer after each failure.
@@ -304,29 +380,18 @@ pub async fn infinite_events_stream_with_backoff(
     options: ResilientOptions,
     backoff: Backoff,
 ) -> Result<impl Stream<Item = Result<AmiEvent, AmiError>>, AmiError> {
-    events_stream(options, Some(backoff)).await
-}
-
-async fn events_stream(
-    options: ResilientOptions,
-    backoff: Option<Backoff>,
-) -> Result<impl Stream<Item = Result<AmiEvent, AmiError>>, AmiError> {
-    // The stream reconnects with a new manager, so a watchdog would only add
-    // a second connection.
-    let options = ResilientOptions {
-        enable_watchdog: false,
-        ..options
-    };
-    let manager = connect_resilient(options.clone()).await?;
-    Ok(create_infinite_stream(manager, options, backoff))
+    ResilientBuilder::new(options)
+        .backoff(backoff)
+        .events_stream()
+        .await
 }
 
 fn create_infinite_stream(
     manager: Manager,
-    options: ResilientOptions,
-    backoff: Option<Backoff>,
+    builder: ResilientBuilder,
 ) -> impl Stream<Item = Result<AmiEvent, AmiError>> {
     async_stream::stream! {
+        let options = &builder.options;
         // Generate a unique ID for this stream instance to track lifecycle
         let stream_id = uuid::Uuid::new_v4().to_string()[..8].to_string();
         log::debug!("Creating new resilient stream instance [{}]", stream_id);
@@ -382,7 +447,7 @@ fn create_infinite_stream(
             // Reconnection attempts with max_retries cycles
             let mut failures = 0;
             'reconnect_loop: loop {
-                if let Some(backoff) = &backoff {
+                if let Some(backoff) = &builder.backoff {
                     tokio::time::sleep(backoff.delay(failures)).await;
                 }
 
@@ -399,7 +464,7 @@ fn create_infinite_stream(
                 let cumulative_attempts = cumulative_counter.fetch_add(1, Ordering::SeqCst) + 1;
 
                 // Determine delay based on retry_count and max_retries
-                let retry_delay = if backoff.is_some() || retry_count <= options.max_retries {
+                let retry_delay = if builder.backoff.is_some() || retry_count <= options.max_retries {
                     0 // Immediate retry for the first max_retries attempts
                 } else {
                     RECONNECTION_DELAY_SECONDS // Fixed delay after exceeding max_retries
@@ -417,7 +482,7 @@ fn create_infinite_stream(
 
                 // Try to reconnect and log result with attempt number
                 log::debug!("[{stream_id}] Attempting to reconnect now (attempt #{retry_count}, cumulative #{cumulative_attempts})");
-                match connect_resilient(options.clone()).await {
+                match builder.connect().await {
                     Ok(new_manager) => {
                         let reconnection_duration = reconnection_start.elapsed();
                         // Record successful reconnection in metrics
@@ -442,7 +507,7 @@ fn create_infinite_stream(
                             metrics.record_failed_reconnection();
                         }
                         failures += 1;
-                        if backoff.as_ref().is_some_and(|b| b.gives_up_after(failures)) {
+                        if builder.backoff.as_ref().is_some_and(|b| b.gives_up_after(failures)) {
                             log::error!("[{stream_id}] Giving up after {failures} reconnection attempts: {e}");
                             yield Err(e);
                             return;

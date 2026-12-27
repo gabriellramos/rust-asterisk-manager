@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+-   TLS connections, with the new `tls` feature: `TlsOptions` and `Manager::with_tls`. The certificate of the server is always verified, against the authorities of the system or your own, and reconnections also use TLS. ([#22](https://github.com/gabriellramos/rust-asterisk-manager/issues/22))
+-   `resilient::ResilientBuilder`, which combines TLS and `Backoff` for resilient connections.
+
 ## [2.2.0] - 2026-12-26
 
 ### Added

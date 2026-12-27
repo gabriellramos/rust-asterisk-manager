@@ -832,6 +832,10 @@ struct Proxy {
 
 impl Proxy {
     async fn start() -> Self {
+        Self::start_for(options().port).await
+    }
+
+    async fn start_for(server_port: u16) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (network, state) = watch::channel(Network::Up);
@@ -845,7 +849,7 @@ impl Proxy {
                 let (mut state, counter) = (state.clone(), counter.clone());
                 tokio::spawn(async move {
                     counter.fetch_add(1, Ordering::SeqCst);
-                    Self::forward(client, &mut state).await;
+                    Self::forward(client, server_port, &mut state).await;
                     counter.fetch_sub(1, Ordering::SeqCst);
                 });
             }
@@ -858,9 +862,13 @@ impl Proxy {
     }
 
     /// Copies data until one side closes the connection or the network goes down.
-    async fn forward(mut client: TcpStream, state: &mut watch::Receiver<Network>) {
-        let ManagerOptions { host, port, .. } = options();
-        let mut server = TcpStream::connect((host, port)).await.unwrap();
+    async fn forward(
+        mut client: TcpStream,
+        server_port: u16,
+        state: &mut watch::Receiver<Network>,
+    ) {
+        let server = TcpStream::connect((options().host, server_port)).await;
+        let mut server = server.unwrap();
         loop {
             let now = *state.borrow_and_update();
             match now {
@@ -1222,4 +1230,118 @@ async fn manager_with_backoff_reconnects_until_the_limit_of_attempts() {
     proxy.set(Network::Up);
     sleep(Duration::from_secs(3)).await;
     assert!(!manager.is_authenticated().await);
+}
+
+#[cfg(feature = "tls")]
+mod tls {
+    use super::*;
+    use asterisk_manager::resilient::ResilientBuilder;
+    use asterisk_manager::TlsOptions;
+
+    fn tls_port() -> u16 {
+        let port = std::env::var("AMI_TEST_TLS_PORT").unwrap_or_else(|_| "5039".to_string());
+        port.parse()
+            .expect("AMI_TEST_TLS_PORT must be a port number")
+    }
+
+    fn tls_manager_options() -> ManagerOptions {
+        ManagerOptions {
+            port: tls_port(),
+            ..options()
+        }
+    }
+
+    /// Trusts the authority created with the image of the server.
+    async fn test_authority() -> TlsOptions {
+        let request = ActionRequest::new("Getvar").header("Variable", "TEST_CA");
+        let response = connect().await.send(request).await.unwrap();
+        let pem = response.fields["Value"]
+            .as_str()
+            .unwrap()
+            .replace('|', "\n");
+        TlsOptions::with_ca_pem(pem).unwrap()
+    }
+
+    async fn valid_tls() -> TlsOptions {
+        test_authority().await.server_name("asterisk.test").unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn tls_connection_carries_actions_and_events() {
+        let mut manager = Manager::new().with_tls(valid_tls().await);
+        manager
+            .connect_and_login(tls_manager_options())
+            .await
+            .unwrap();
+        let mut events = manager.all_events_stream().await;
+        wait_until_events_flow(&mut events).await;
+
+        let response = manager
+            .send(ActionRequest::new("QueueStatus"))
+            .await
+            .unwrap();
+        assert!(!collected_event_types(&response).is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn tls_refuses_certificates_that_are_not_valid() {
+        let unknown_authority = TlsOptions::with_system_roots()
+            .unwrap()
+            .server_name("asterisk.test")
+            .unwrap();
+        let another_name = test_authority().await.server_name("another.test").unwrap();
+        // The certificate does not have the address of the server.
+        let default_name = test_authority().await;
+
+        for (tls, reason) in [
+            (unknown_authority, "UnknownIssuer"),
+            (another_name, "NotValidForName"),
+            (default_name, "NotValidForName"),
+        ] {
+            let mut manager = Manager::new().with_tls(tls);
+            let result = manager.connect_and_login(tls_manager_options()).await;
+            match result {
+                Err(AmiError::Io(e)) => assert!(format!("{e:?}").contains(reason), "{e:?}"),
+                result => panic!("expected {reason}, got {result:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn tls_is_used_to_reconnect() {
+        let proxy = Proxy::start_for(tls_port()).await;
+        let builder = ResilientBuilder::new(proxy.resilient_options())
+            .tls(valid_tls().await)
+            .backoff(short_backoff());
+        let manager = builder.connect().await.unwrap();
+        let mut events = Box::pin(builder.events_stream().await.unwrap());
+
+        proxy.set(Network::Down);
+        wait_for_connection_lost(&mut events).await;
+        eventually("report the loss", async || {
+            !manager.is_authenticated().await
+        })
+        .await;
+        proxy.set(Network::Up);
+        wait_until_events_flow(&mut events).await;
+        eventually("reconnect", async || manager.is_authenticated().await).await;
+        manager.send(ActionRequest::new("Ping")).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn tls_connection_closes() {
+        let proxy = Proxy::start_for(tls_port()).await;
+        let builder = ResilientBuilder::new(proxy.resilient_options()).tls(valid_tls().await);
+
+        let manager = builder.connect().await.unwrap();
+        manager.disconnect().await.unwrap();
+        wait_until_closed(&proxy).await;
+
+        drop(builder.connect().await.unwrap());
+        wait_until_closed(&proxy).await;
+    }
 }
