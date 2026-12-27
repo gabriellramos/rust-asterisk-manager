@@ -30,6 +30,11 @@
 use crate::{ActionRequest, AmiResponse};
 use std::time::Duration;
 
+/// Whether the server takes the value of a header for an empty one.
+fn is_empty(value: &str) -> bool {
+    value.chars().all(|c| c <= ' ' || c.is_whitespace())
+}
+
 /// Escapes what separates or groups the arguments of the server.
 fn escape(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
@@ -63,7 +68,7 @@ macro_rules! action {
             /// missing header, and could act on something else.
             fn with_required(mut self, header: &str, value: impl Into<String>) -> Self {
                 let value = value.into();
-                if value.trim().is_empty() {
+                if is_empty(&value) {
                     self.0.refuse(format!("header '{header}' is empty"));
                 }
                 self.with(header, value)
@@ -158,7 +163,7 @@ impl Originate {
     /// a variable has more than about 1000 bytes.
     pub fn variable(mut self, name: impl AsRef<str>, value: impl AsRef<str>) -> Self {
         let (name, value) = (name.as_ref(), value.as_ref());
-        if name.trim().is_empty() || name.contains('=') {
+        if is_empty(name) || name.contains('=') {
             self.0
                 .refuse("name of a variable is empty or contains '='".to_string());
         }
@@ -225,9 +230,9 @@ impl Hangup {
         Self::action().with_required("Channel", channel)
     }
 
-    /// The Q.850 cause, such as 16 for a normal clearing or 17 for busy.
+    /// The Q.850 cause, up to 127, such as 16 for a normal clearing or 17 for busy.
     pub fn cause(self, cause: u8) -> Self {
-        self.with("Cause", cause.to_string())
+        self.with("Cause", cause.min(127).to_string())
     }
 }
 
@@ -256,21 +261,21 @@ impl Redirect {
     }
 
     /// Transfers another channel at the same time, such as the other side of the
-    /// call, to the same extension or to the one of
-    /// [`extra_destination`](Self::extra_destination).
+    /// call, to the same extension.
     pub fn extra_channel(self, channel: impl Into<String>) -> Self {
         self.with_required("ExtraChannel", channel)
     }
 
-    /// Where to transfer the extra channel: the context, the extension and the
-    /// priority.
-    pub fn extra_destination(
+    /// Transfers another channel at the same time, to its own extension.
+    pub fn extra_channel_to(
         self,
+        channel: impl Into<String>,
         context: impl Into<String>,
         extension: impl Into<String>,
         priority: impl Into<String>,
     ) -> Self {
-        self.with_required("ExtraContext", context)
+        self.extra_channel(channel)
+            .with_required("ExtraContext", context)
             .with_required("ExtraExten", extension)
             .with_required("ExtraPriority", priority)
     }
@@ -503,6 +508,8 @@ mod tests {
         refused(Originate::to_extension("a", "b", "").into());
         refused(Hangup::new("").into());
         refused(Redirect::new("a", "b", "c").extra_channel("").into());
+        // The server skips the control characters too.
+        refused(Getvar::of_channel("\u{1}", "A").into());
         // These would act on every queue, or on a global variable.
         refused(QueuePause::pause("a").queue(" ").into());
         refused(Getvar::of_channel("", "A").into());
@@ -522,5 +529,70 @@ mod tests {
         let headers = headers(member);
         assert!(headers.contains(&"Penalty: 2147483647".to_string()));
         assert!(headers.contains(&"Wrapuptime: 2147483647".to_string()));
+    }
+
+    #[test]
+    fn test_every_required_value_is_checked() {
+        type Build = fn([&str; 4]) -> ActionRequest;
+        // How many values each one requires.
+        let actions: [(usize, Build); 14] = [
+            (3, |v| Originate::to_extension(v[0], v[1], v[2]).into()),
+            (2, |v| Originate::to_application(v[0], v[1], "").into()),
+            (1, |v| {
+                Originate::to_extension("a", "b", "c").priority(v[0]).into()
+            }),
+            (1, |v| Hangup::new(v[0]).into()),
+            (3, |v| Redirect::new(v[0], v[1], v[2]).into()),
+            (1, |v| Redirect::new("a", "b", "c").priority(v[0]).into()),
+            (4, |v| {
+                let redirect = Redirect::new("a", "b", "c");
+                redirect.extra_channel_to(v[0], v[1], v[2], v[3]).into()
+            }),
+            (2, |v| QueueAdd::new(v[0], v[1]).into()),
+            (2, |v| QueueRemove::new(v[0], v[1]).into()),
+            (1, |v| QueuePause::pause(v[0]).into()),
+            (1, |v| QueuePause::unpause(v[0]).into()),
+            (1, |v| Getvar::global(v[0]).into()),
+            (2, |v| Getvar::of_channel(v[0], v[1]).into()),
+            (2, |v| Setvar::of_channel(v[0], v[1], "").into()),
+        ];
+        for (index, (required, build)) in actions.into_iter().enumerate() {
+            let valid = ["1", "2", "3", "4"];
+            build(valid).serialize().unwrap();
+            for missing in 0..required {
+                let mut values = valid;
+                values[missing] = "";
+                assert!(build(values).serialize().is_err(), "{index} {missing}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_optional_values_have_the_headers_of_the_server() {
+        let optional = |action: ActionRequest, expected: &[&str]| {
+            let headers = headers(action);
+            for header in expected {
+                assert!(headers.iter().any(|h| h == header), "{header}");
+            }
+        };
+        let call = Originate::to_extension("a", "b", "c")
+            .early_media()
+            .codecs("ulaw,alaw")
+            .account("d")
+            .channel_id("1")
+            .other_channel_id("2");
+        let expected = [
+            "Earlymedia: true",
+            "Codecs: ulaw,alaw",
+            "Account: d",
+            "ChannelId: 1",
+            "OtherChannelId: 2",
+        ];
+        optional(call.into(), &expected);
+        optional(Hangup::new("a").cause(17).into(), &["Cause: 17"]);
+        // The server ignores a cause above this one.
+        optional(Hangup::new("a").cause(200).into(), &["Cause: 127"]);
+        let member = QueueAdd::new("a", "b").paused("lunch");
+        optional(member.into(), &["Paused: true", "Reason: lunch"]);
     }
 }

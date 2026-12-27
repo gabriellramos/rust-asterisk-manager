@@ -1792,8 +1792,7 @@ mod actions {
         }
 
         let redirect = Redirect::new(id, "ami-test", "busy")
-            .extra_channel(other_id)
-            .extra_destination("ami-test", "busy", "1");
+            .extra_channel_to(other_id, "ami-test", "busy", "1");
         manager.send(redirect).await.unwrap();
         let mut left = vec![id, other_id];
         while !left.is_empty() {
