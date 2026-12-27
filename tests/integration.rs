@@ -1638,6 +1638,31 @@ async fn action_fails_at_once_when_the_connection_is_lost() {
     );
 }
 
+/// The server handles one action at a time in each connection, so the ping of the
+/// heartbeat waits for the call.
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn heartbeat_waits_for_an_action_that_takes_long() {
+    let proxy = Proxy::start().await;
+    let builder = ResilientBuilder::new(proxy.resilient_options());
+    let (manager, mut updates) = builder.connect_with_messages().await.unwrap();
+    let request = ActionRequest::new("Originate")
+        .header("Channel", "Local/ringing@ami-test/n")
+        .header("Application", "Wait")
+        .header("Data", "1")
+        .header("Timeout", "13000")
+        .timeout(Duration::from_secs(20));
+    let result = manager.send(request).await;
+    assert!(matches!(result, Err(SendError::Refused(_))), "{result:?}");
+    sleep(Duration::from_secs(1)).await;
+    while let Ok(Some(update)) = timeout(Duration::from_millis(100), updates.next()).await {
+        assert!(
+            !matches!(update, Update::Disconnected { .. }),
+            "declared lost: {update:?}"
+        );
+    }
+}
+
 #[cfg(feature = "tls")]
 mod tls {
     use super::*;
