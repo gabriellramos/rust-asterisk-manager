@@ -116,6 +116,7 @@ fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> AmiErr
 mod tests {
     use super::*;
     use crate::{Manager, ManagerOptions};
+    use std::future::Future;
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
 
@@ -135,7 +136,7 @@ mod tests {
     }
 
     /// Whether the connection made by `connect` starts with a TLS handshake.
-    async fn uses_tls<T>(connect: impl AsyncFnOnce(ManagerOptions) -> T) -> bool {
+    async fn uses_tls<F: Future>(connect: impl FnOnce(ManagerOptions) -> F) -> bool {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let options = ManagerOptions {
             host: "127.0.0.1".to_string(),
@@ -151,7 +152,10 @@ mod tests {
         const HANDSHAKE: u8 = 0x16;
         tokio::select! {
             byte = first_byte => byte == HANDSHAKE,
-            _ = async { connect(options).await; std::future::pending::<()>().await } => unreachable!(),
+            _ = async {
+                let _result = connect(options).await;
+                std::future::pending::<()>().await
+            } => unreachable!(),
         }
     }
 
@@ -159,23 +163,24 @@ mod tests {
     async fn test_every_clone_uses_tls() {
         let tls = TlsOptions::new(RootCertStore::empty()).unwrap();
         let manager = Manager::new();
-        let mut before = manager.clone();
+        let before = manager.clone();
         let manager = manager.with_tls(tls);
-        let mut after = manager.clone();
+        let after = manager.clone();
 
-        assert!(uses_tls(async |options| after.connect_and_login(options).await).await);
-        assert!(uses_tls(async |options| before.connect_and_login(options).await).await);
+        for mut clone in [after, before] {
+            let connect = |options| async move { clone.connect_and_login(options).await };
+            assert!(uses_tls(connect).await);
+        }
     }
 
     #[tokio::test]
     async fn test_watchdog_started_before_uses_tls() {
         let tls = TlsOptions::new(RootCertStore::empty()).unwrap();
         let manager = Manager::new();
-        let mut with_tls = None;
-        let connect = async |options| {
+        let connect = |options| async move {
             let watchdog = manager.start_watchdog_with_interval(options, 1).await;
             watchdog.unwrap();
-            with_tls = Some(manager.clone().with_tls(tls));
+            manager.with_tls(tls)
         };
         assert!(uses_tls(connect).await);
     }
