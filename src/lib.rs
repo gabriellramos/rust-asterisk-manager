@@ -488,8 +488,9 @@ const LOGIN_ID: &str = "rust-ami-login";
 /// The `ActionID` of the action that starts the events, if there is a filter.
 const EVENTS_ID: &str = "rust-ami-events";
 
-type Reader = Box<dyn AsyncRead + Send + Unpin>;
-type Writer = Box<dyn AsyncWrite + Send + Unpin>;
+// `Sync`, as the futures and the streams of the crate have always been.
+type Reader = Box<dyn AsyncRead + Send + Sync + Unpin>;
+type Writer = Box<dyn AsyncWrite + Send + Sync + Unpin>;
 
 /// A message on its way to the connection.
 struct Outgoing {
@@ -542,6 +543,8 @@ impl InnerManager {
         if connection_id > self.lost_connection {
             self.announce_loss("Replaced by another login");
             self.announced_connection = Some(connection_id);
+            // Already true for the reader of the update.
+            self.authenticated |= connection_id == self.connection_id && self.write_tx.is_some();
             self.send_update(|| Update::Connected);
         }
     }
@@ -1067,7 +1070,7 @@ impl Manager {
 
         let manager = self.downgrade();
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
+            let mut interval = tokio::time::interval(Duration::from_secs(interval_secs.max(1)));
             log::debug!("[{instance_id}] Heartbeat task started");
             loop {
                 tokio::select! {
@@ -1156,7 +1159,7 @@ impl Manager {
 
         let weak_manager = self.downgrade();
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
+            let mut interval = tokio::time::interval(Duration::from_secs(interval_secs.max(1)));
             log::debug!(
                 "[{}] Watchdog task started (interval={}s) for '{}'@{}:{}",
                 instance_id,
@@ -3358,5 +3361,31 @@ mod tests {
             assert_eq!(login.is_ok(), is_accepted);
             assert_eq!(manager.is_authenticated().await, is_accepted);
         }
+    }
+
+    #[tokio::test]
+    async fn test_manager_is_authenticated_when_connected_is_sent() {
+        let manager = Manager::new();
+        let mut inner = manager.inner.lock().await;
+        inner.connection_id = 1;
+        inner.write_tx = Some(mpsc::channel(1).0);
+        inner.announce_connection(1);
+        assert!(inner.authenticated);
+
+        // `disconnect` during the login.
+        inner.authenticated = false;
+        inner.write_tx = None;
+        inner.announce_connection(1);
+        assert!(!inner.authenticated);
+    }
+
+    #[tokio::test]
+    async fn test_watchdog_with_interval_zero_does_not_stop() {
+        let (listener, options) = fake_server().await;
+        let manager = Manager::new();
+        let start = manager.start_watchdog_with_interval(options, 0);
+        start.await.unwrap();
+        let connection = timeout(Duration::from_secs(3), listener.accept()).await;
+        assert!(connection.is_ok(), "the watchdog did not connect");
     }
 }

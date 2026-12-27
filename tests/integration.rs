@@ -1577,6 +1577,36 @@ async fn state_is_queried_in_the_connection_of_the_messages() {
     wait_until_closed(&proxy).await;
 }
 
+/// Applications can make an ID from the message, to ignore duplicates.
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn event_is_identical_in_every_connection() {
+    let (first, second) = (connect().await, connect().await);
+    let mut first_updates = first.messages_stream().await;
+    let mut second_updates = second.messages_stream().await;
+    let name = &unique_id();
+    let request = || {
+        ActionRequest::new("UserEvent")
+            .header("UserEvent", name)
+            .header("ActionID", "same")
+    };
+    let sender = connect().await;
+    sender.send(request()).await.unwrap();
+    sender.send(request()).await.unwrap();
+
+    let is_mine =
+        |message: &AmiMessage| (message.get("UserEvent") == Some(name)).then(|| message.clone());
+    let mut events = Vec::new();
+    for _ in 0..2 {
+        let event = wait_for_message(&mut first_updates, is_mine).await;
+        assert!(event.get("Timestamp").is_some(), "{event:?}");
+        assert_eq!(wait_for_message(&mut second_updates, is_mine).await, event);
+        events.push(event);
+    }
+    // Two events with the same content are not the same event.
+    assert_ne!(events[0], events[1]);
+}
+
 #[cfg(feature = "tls")]
 mod tls {
     use super::*;

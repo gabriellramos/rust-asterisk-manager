@@ -106,6 +106,28 @@ fn describe_action(action: AmiAction) -> &'static str {
     }
 }
 
+/// Applications share these between threads, and store them in boxes that need it.
+/// Only has to build.
+#[allow(dead_code)]
+async fn types_keep_their_auto_traits(options: ResilientOptions, mut manager: Manager) {
+    fn shared<T: Send + Sync>(_: &T) {}
+    let ping = || AmiAction::Ping { action_id: None };
+    shared(&manager.connect_and_login(options.manager_options.clone()));
+    shared(&connect_resilient(options.clone()));
+    let stream = infinite_events_stream(options.clone());
+    shared(&stream);
+    shared(&stream.await);
+    shared(&manager.send_action(ping()));
+    shared(&manager.disconnect());
+    shared(&manager.is_authenticated());
+    shared(&manager.start_heartbeat());
+    shared(&manager.start_watchdog(options.manager_options.clone()));
+    let events = manager.all_events_stream();
+    shared(&events);
+    shared(&events.await);
+    shared(&(options, ping(), manager.clone()));
+}
+
 #[test]
 fn events_keep_their_json() {
     for event in [

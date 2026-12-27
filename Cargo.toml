@@ -26,6 +26,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc
 rustls-native-certs = { version = "0.8", optional = true }
 
 [dev-dependencies]
+uuid = { version = "1", features = ["v5"] }
 chrono = "0.4.41"
 actix-web = "4"
 dotenv = "0.15.0"
