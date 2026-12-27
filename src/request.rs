@@ -73,6 +73,25 @@ impl std::fmt::Debug for ActionRequest {
 }
 
 impl ActionRequest {
+    /// How long the server may be busy with it, if it says so. Without `Async`, an
+    /// `Originate` takes until the call is answered.
+    pub(crate) fn server_time(&self) -> Duration {
+        let header = |name: &str| {
+            let mut headers = self.headers.iter();
+            headers
+                .find(|(header, _)| header.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.trim().to_ascii_lowercase())
+        };
+        let is_true = |value: &str| ["yes", "true", "y", "t", "1", "on"].contains(&value);
+        if !self.action.eq_ignore_ascii_case("Originate")
+            || header("Async").is_some_and(|value| is_true(&value))
+        {
+            return Duration::ZERO;
+        }
+        let milliseconds = header("Timeout").and_then(|value| value.parse().ok());
+        Duration::from_millis(milliseconds.unwrap_or(30_000))
+    }
+
     pub fn new(action: impl Into<String>) -> Self {
         Self {
             action: action.into(),

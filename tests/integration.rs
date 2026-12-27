@@ -1643,23 +1643,45 @@ async fn action_fails_at_once_when_the_connection_is_lost() {
 #[tokio::test]
 #[ignore = "requires a running Asterisk server"]
 async fn heartbeat_waits_for_an_action_that_takes_long() {
-    let proxy = Proxy::start().await;
-    let builder = ResilientBuilder::new(proxy.resilient_options());
-    let (manager, mut updates) = builder.connect_with_messages().await.unwrap();
-    let request = ActionRequest::new("Originate")
-        .header("Channel", "Local/ringing@ami-test/n")
-        .header("Application", "Wait")
-        .header("Data", "1")
-        .header("Timeout", "13000")
+    let options = ResilientOptions {
+        manager_options: options(),
+        heartbeat_interval: 1,
+        ..Default::default()
+    };
+    let headers = [
+        ("Channel", "Local/ringing@ami-test/n"),
+        ("Application", "Wait"),
+        ("Data", "1"),
+        ("Timeout", "13000"),
+    ];
+    let connect = || async {
+        let builder = ResilientBuilder::new(options.clone());
+        builder.connect_with_messages().await.unwrap()
+    };
+    let ((manager, mut updates), (old_manager, mut old_updates)) =
+        tokio::join!(connect(), connect());
+
+    let request = headers
+        .into_iter()
+        .fold(ActionRequest::new("Originate"), |request, (name, value)| {
+            request.header(name, value)
+        })
         .timeout(Duration::from_secs(20));
-    let result = manager.send(request).await;
+    // `send_action` stops waiting after 10 seconds, but the server is still busy.
+    let (result, old_result) = tokio::join!(
+        manager.send(request),
+        old_manager.send_action(custom("Originate", &headers))
+    );
     assert!(matches!(result, Err(SendError::Refused(_))), "{result:?}");
-    sleep(Duration::from_secs(1)).await;
-    while let Ok(Some(update)) = timeout(Duration::from_millis(100), updates.next()).await {
-        assert!(
-            !matches!(update, Update::Disconnected { .. }),
-            "declared lost: {update:?}"
-        );
+    assert!(matches!(old_result, Err(AmiError::Timeout)));
+
+    // After the call, both connections still work.
+    for (manager, updates) in [(manager, &mut updates), (old_manager, &mut old_updates)] {
+        manager.send(ActionRequest::new("Ping")).await.unwrap();
+        while let Ok(update) = timeout(Duration::from_millis(100), updates.next()).await {
+            let is_loss = matches!(update, Some(Update::Disconnected { .. }));
+            assert!(!is_loss, "declared lost: {update:?}");
+        }
     }
 }
 
