@@ -1,6 +1,7 @@
 //! Actions with their own settings, sent with [`Manager::send`](crate::Manager::send).
 
 use crate::{AmiAction, AmiError, AmiResponse};
+use std::collections::HashMap;
 use std::time::Duration;
 use thiserror::Error;
 use uuid::Uuid;
@@ -59,18 +60,38 @@ pub struct ActionRequest {
     pub(crate) timeout: Duration,
 }
 
+/// The value of a header, for the `Debug` output.
+fn shown<'a>(name: &str, value: &'a str) -> &'a str {
+    let secrets = ["secret", "password"];
+    let is_secret = secrets
+        .iter()
+        .any(|secret| name.eq_ignore_ascii_case(secret));
+    if is_secret {
+        "[hidden]"
+    } else {
+        value
+    }
+}
+
+/// The parameters of [`AmiAction::Custom`], for its `Debug` output.
+pub(crate) struct HideSecrets<'a>(pub(crate) &'a HashMap<String, String>);
+
+impl std::fmt::Debug for HideSecrets<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let shown = |(name, value): (&'_ String, &'_ String)| {
+            (name.clone(), shown(name, value).to_string())
+        };
+        f.debug_map().entries(self.0.iter().map(shown)).finish()
+    }
+}
+
 impl std::fmt::Debug for ActionRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let hide = |(name, value): &(String, String)| match name.to_ascii_lowercase().as_str() {
-            "secret" | "password" => (name.clone(), "[hidden]".to_string()),
-            _ => (name.clone(), value.clone()),
-        };
+        let headers = self.headers.iter();
+        let headers = headers.map(|(name, value)| (name, shown(name, value)));
         f.debug_struct("ActionRequest")
             .field("action", &self.action)
-            .field(
-                "headers",
-                &self.headers.iter().map(hide).collect::<Vec<_>>(),
-            )
+            .field("headers", &headers.collect::<Vec<_>>())
             .field("timeout", &self.timeout)
             .finish()
     }

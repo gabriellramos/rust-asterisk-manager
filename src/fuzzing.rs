@@ -1,6 +1,7 @@
 //! Entry points for the fuzz targets in `fuzz/`. They panic when a property does
 //! not hold. Only compiled by `cargo fuzz`.
 
+use crate::events::Event;
 use crate::{
     describe_dropped, parse_ami_protocol_message, ActionRequest, AmiEvent, AmiMessage, AmiResponse,
 };
@@ -38,6 +39,8 @@ pub fn incoming_message(data: &[u8]) {
 fn complete_message(text: &str) {
     for block in text.split_inclusive("\r\n\r\n") {
         let message = AmiMessage::parse(block);
+        // The types of the events accept anything.
+        let _ = Event::from(&message);
         let json = serde_json::to_string(&message).unwrap();
         assert_eq!(serde_json::from_str::<AmiMessage>(&json).unwrap(), message);
 

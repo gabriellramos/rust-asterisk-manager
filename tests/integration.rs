@@ -1826,7 +1826,8 @@ mod actions {
         let add = QueueAdd::new("members", interface)
             .member_name("Ana, sales")
             .penalty(3)
-            .paused("new")
+            .paused()
+            .reason("new")
             .state_interface("PJSIP/sipp-answer")
             .wrapup_time(Duration::from_secs(7));
         manager.send(add).await.unwrap();

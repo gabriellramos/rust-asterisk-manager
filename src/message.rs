@@ -32,9 +32,24 @@ impl AmiMessage {
     /// The value of a header, or the last one if it is repeated, as in
     /// [`AmiEvent`]. The name is not case-sensitive.
     pub fn get(&self, name: &str) -> Option<&str> {
+        self.get_prefixed("", name)
+    }
+
+    /// Like [`get`](Self::get), for the header that is `name` after `prefix`.
+    pub(crate) fn get_prefixed(&self, prefix: &str, name: &str) -> Option<&str> {
         let mut headers = self.0.iter().rev();
-        let found = headers.find(|(header, _)| header.eq_ignore_ascii_case(name));
+        let found = headers.find(|(header, _)| is_header(header, prefix, name));
         found.map(|(_, value)| &**value)
+    }
+
+    pub(crate) fn get_all_prefixed<'a>(
+        &'a self,
+        prefix: &'a str,
+        name: &'a str,
+    ) -> impl Iterator<Item = &'a str> + 'a {
+        self.headers()
+            .filter(move |(header, _)| is_header(header, prefix, name))
+            .map(|(_, value)| value)
     }
 
     /// Every value of a header, in order. The name is not case-sensitive.
@@ -53,6 +68,9 @@ impl AmiMessage {
     /// Converts it to the event of
     /// [`all_events_stream`](crate::Manager::all_events_stream), which fails if it
     /// lacks a header that its type needs.
+    ///
+    /// [`events::Event`](crate::events::Event) has types for more events, and its
+    /// conversion never fails.
     pub fn event(&self) -> Result<AmiEvent, AmiError> {
         // The current events do not have an empty header at the end.
         let headers = match self.0.split_last() {
@@ -66,6 +84,13 @@ impl AmiMessage {
         let fields = serde_json::Value::Object(fields.collect());
         Ok(AmiEvent::deserialize(fields)?)
     }
+}
+
+/// Whether `header` is `name` after `prefix`.
+fn is_header(header: &str, prefix: &str, name: &str) -> bool {
+    let start = header.get(..prefix.len());
+    start.is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+        && header[prefix.len()..].eq_ignore_ascii_case(name)
 }
 
 /// What a stream of messages returns. See
