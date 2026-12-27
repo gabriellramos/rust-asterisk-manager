@@ -51,6 +51,7 @@ time: callers of another run would be ahead in the same queues.
 needs a nightly Rust and [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz):
 
 ```sh
+mkdir -p fuzz/corpus/incoming_message
 cargo +nightly fuzz run incoming_message fuzz/corpus/incoming_message \
     fuzz/seeds/incoming_message -- -dict=fuzz/ami.dict -max_total_time=60
 ```
@@ -64,8 +65,8 @@ one finds a bug, add a unit test with the input to the fix.
   under `Unreleased` in `CHANGELOG.md`.
 - A patch release goes out on its own only for security fixes, data loss or regressions.
 - `rust-version` in `Cargo.toml` is the oldest Rust that the library supports, with
-  every feature. Raising it needs a minor version. The tests and examples can use
-  newer versions.
+  every feature. Raising it needs a minor version. `tests/` and `examples/` can use
+  newer versions, but not the unit tests in `src/`: their syntax must also be valid.
 - Changes that break the public API or the serialized format wait for the next
   major version. CI checks the API with `cargo semver-checks`, which does not
   detect changes in behavior, so describe those in the pull request.
