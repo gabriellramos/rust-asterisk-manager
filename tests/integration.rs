@@ -1234,20 +1234,18 @@ async fn manager_with_backoff_reconnects_until_the_limit_of_attempts() {
     assert!(!manager.is_authenticated().await);
 }
 
-const BURST: usize = 200;
-
-/// Causes many events, numbered from 1 to `BURST`, while nobody reads the stream.
-async fn send_burst(name: &str) {
+/// Causes events numbered from 1 to `count`, while nobody reads the stream.
+async fn send_burst(name: &str, count: usize) {
     let sender = connect().await;
     let mut seen = sender.all_events_stream().await;
-    for number in 1..=BURST {
+    for number in 1..=count {
         let request = ActionRequest::new("UserEvent")
             .header("UserEvent", name)
             .header("Number", number.to_string());
         sender.send(request).await.unwrap();
     }
     wait_for(&mut seen, |event| {
-        burst_number(event, name).filter(|number| *number == BURST)
+        burst_number(event, name).filter(|number| *number == count)
     })
     .await;
     // The other connection receives them at about the same time.
@@ -1263,7 +1261,10 @@ fn burst_number(event: &AmiEvent, name: &str) -> Option<usize> {
 #[tokio::test]
 #[ignore = "requires a running Asterisk server"]
 async fn slow_reader_loses_only_what_does_not_fit_and_is_told() {
-    const BUFFER: usize = 64;
+    // Large enough for the events that other tests cause meanwhile, and small
+    // enough to not overflow the buffers of those tests.
+    const BUFFER: usize = 256;
+    const BURST: usize = 300;
     let builder = ResilientBuilder::new(ResilientOptions {
         manager_options: options(),
         buffer_size: BUFFER,
@@ -1272,12 +1273,11 @@ async fn slow_reader_loses_only_what_does_not_fit_and_is_told() {
     let mut events = Box::pin(builder.events_stream().await.unwrap());
     wait_until_events_flow(&mut events).await;
     let name = unique_id();
-    send_burst(&name).await;
+    send_burst(&name, BURST).await;
 
     let first = timeout(EVENT_TIMEOUT, events.next())
         .await
         .expect("nothing to read");
-    // The events of other tests also count.
     assert!(
         matches!(first, Some(Err(AmiError::EventStreamLagged(RecvError::Lagged(lost))))
             if lost as usize >= BURST - BUFFER),
@@ -1291,7 +1291,9 @@ async fn slow_reader_loses_only_what_does_not_fit_and_is_told() {
         .iter()
         .filter_map(|event| burst_number(event.as_ref().unwrap(), &name))
         .collect();
-    assert!(numbers.windows(2).all(|pair| pair[1] == pair[0] + 1));
+    let first = BURST + 1 - numbers.len();
+    assert!(!numbers.is_empty());
+    assert_eq!(numbers, (first..=BURST).collect::<Vec<_>>());
 
     wait_until_events_flow(&mut events).await;
 }
@@ -1304,17 +1306,22 @@ async fn slow_reader_reconnects_when_the_connection_is_lost() {
         buffer_size: 64,
         ..proxy.resilient_options()
     };
-    let mut events = Box::pin(infinite_events_stream(options).await.unwrap());
+    let mut events = Box::pin(infinite_events_stream(options.clone()).await.unwrap());
+    let with_backoff = infinite_events_stream_with_backoff(options, short_backoff()).await;
+    let mut with_backoff = Box::pin(with_backoff.unwrap());
     wait_until_events_flow(&mut events).await;
+    wait_until_events_flow(&mut with_backoff).await;
 
-    send_burst(&unique_id()).await;
+    send_burst(&unique_id(), 100).await;
     proxy.set(Network::Down);
     sleep(Duration::from_millis(500)).await;
 
-    // Also checks that this function does not return an error for lost events.
+    // Also checks that these functions do not return an error for lost events.
     wait_for_connection_lost(&mut events).await;
+    wait_for_connection_lost(&mut with_backoff).await;
     proxy.set(Network::Up);
     wait_until_events_flow(&mut events).await;
+    wait_until_events_flow(&mut with_backoff).await;
 }
 
 #[cfg(feature = "tls")]

@@ -18,7 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
--   When the events of an infinite stream were read too slowly for its buffer, the stream also discarded the ones still in the buffer. If the loss of the connection was one of them, the stream never reconnected. Now only what does not fit is lost, with a warning in the log. `ResilientBuilder::events_stream` also returns `AmiError::EventStreamLagged` with the number of lost events, and goes on. ([#50](https://github.com/gabriellramos/rust-asterisk-manager/issues/50))
+-   When the events of an infinite stream were read too slowly for its buffer, the stream also discarded the ones still in the buffer. Now only what does not fit is lost, with a warning in the log. `ResilientBuilder::events_stream` also returns `AmiError::EventStreamLagged` with the number of lost events, and goes on. ([#50](https://github.com/gabriellramos/rust-asterisk-manager/issues/50))
+-   An infinite stream that was read too slowly could miss the loss of the connection, and then never reconnected. `InternalConnectionLost` now always comes after every other event of the connection. ([#50](https://github.com/gabriellramos/rust-asterisk-manager/issues/50))
 
 ## [2.2.0] - 2026-12-26
 

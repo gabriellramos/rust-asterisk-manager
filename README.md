@@ -279,7 +279,7 @@ while let Some(event) = events.next().await {
     match event {
         Ok(event) => publish(event).await,
         Err(AmiError::EventStreamLagged(e)) => log::error!("events lost: {e}"),
-        Err(e) => return Err(e), // The `Backoff` reached its limit of attempts
+        Err(e) => return Err(e), // Only if you set a `Backoff` with a limit of attempts
     }
 }
 ```
