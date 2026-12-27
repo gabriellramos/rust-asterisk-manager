@@ -73,6 +73,12 @@ impl std::fmt::Debug for ActionRequest {
 }
 
 impl ActionRequest {
+    /// Like [`header`](Self::header), but replaces the one that it has.
+    pub(crate) fn set_header(&mut self, name: &str, value: impl Into<String>) {
+        self.headers.retain(|(header, _)| header != name);
+        self.headers.push((name.to_string(), value.into()));
+    }
+
     /// How long the server may be busy with it, if it says so. Without `Async`, an
     /// `Originate` takes until the call is answered.
     pub(crate) fn server_time(&self) -> Duration {

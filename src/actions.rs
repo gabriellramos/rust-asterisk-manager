@@ -1,0 +1,444 @@
+//! Types for the most used actions, to send with [`Manager::send`](crate::Manager::send).
+//!
+//! Each one becomes an [`ActionRequest`], which can have other headers and a timeout.
+//!
+//! ```rust,no_run
+//! # async fn example(manager: asterisk_manager::Manager) -> Result<(), asterisk_manager::SendError> {
+//! use asterisk_manager::actions::{Hangup, Originate, QueuePause};
+//! use asterisk_manager::ActionRequest;
+//! use std::time::Duration;
+//!
+//! let call = Originate::to_extension("PJSIP/100", "default", "200")
+//!     .caller_id("Sales <200>")
+//!     .variable("CUSTOMER", "Silva, João")
+//!     .ring_timeout(Duration::from_secs(20));
+//! manager.send(call).await?;
+//!
+//! manager.send(QueuePause::pause("PJSIP/100").reason("lunch")).await?;
+//!
+//! let hangup = ActionRequest::from(Hangup::new("PJSIP/100-00000001"));
+//! manager.send(hangup.timeout(Duration::from_secs(2))).await?;
+//! # Ok(())
+//! # }
+//! ```
+
+use crate::{ActionRequest, AmiResponse};
+use std::time::Duration;
+
+/// Escapes what separates or groups the arguments of the server.
+fn escape(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for c in value.chars() {
+        if matches!(c, '\\' | '"' | ',') {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
+}
+
+macro_rules! action {
+    ($(#[$doc:meta])* $name:ident) => {
+        $(#[$doc])*
+        #[derive(Debug, Clone)]
+        #[must_use = "an action does nothing until it is sent"]
+        pub struct $name(ActionRequest);
+
+        impl $name {
+            fn action() -> Self {
+                Self(ActionRequest::new(stringify!($name)))
+            }
+
+            fn with(mut self, header: &str, value: impl Into<String>) -> Self {
+                self.0.set_header(header, value);
+                self
+            }
+        }
+
+    };
+}
+
+macro_rules! into_request {
+    ($($name:ident),*) => {
+        $(impl From<$name> for ActionRequest {
+            fn from(action: $name) -> Self {
+                action.0
+            }
+        })*
+    };
+}
+
+into_request!(
+    Hangup,
+    Redirect,
+    QueueAdd,
+    QueueRemove,
+    QueuePause,
+    Getvar,
+    Setvar
+);
+
+action! {
+    /// Calls a channel, and connects it to an extension or an application when it
+    /// answers.
+    ///
+    /// The response only says that the server accepted the call. The result comes
+    /// later, in the `OriginateResponse` event with the same `ActionID` as the
+    /// response. To get it as the response, see [`wait_for_answer`](Self::wait_for_answer).
+    Originate
+}
+
+impl Originate {
+    /// Connects the call to the first priority of an extension.
+    pub fn to_extension(
+        channel: impl Into<String>,
+        context: impl Into<String>,
+        extension: impl Into<String>,
+    ) -> Self {
+        Self::call(channel)
+            .with("Context", context)
+            .with("Exten", extension)
+            .with("Priority", "1")
+    }
+
+    /// Connects the call to an application, such as `Playback` with `hello-world`.
+    pub fn to_application(
+        channel: impl Into<String>,
+        application: impl Into<String>,
+        data: impl Into<String>,
+    ) -> Self {
+        Self::call(channel)
+            .with("Application", application)
+            .with("Data", data)
+    }
+
+    fn call(channel: impl Into<String>) -> Self {
+        Self::action()
+            .with("Channel", channel)
+            .with("Async", "true")
+    }
+
+    /// The number or the label of a priority of the extension.
+    pub fn priority(self, priority: impl Into<String>) -> Self {
+        self.with("Priority", priority)
+    }
+
+    /// Such as `Sales <200>`.
+    pub fn caller_id(self, caller_id: impl Into<String>) -> Self {
+        self.with("CallerID", caller_id)
+    }
+
+    /// The account code of the call.
+    pub fn account(self, account: impl Into<String>) -> Self {
+        self.with("Account", account)
+    }
+
+    /// Sets a variable in the new channel. Can be used several times.
+    ///
+    /// The channel gets the exact value. In the `Variable` header of an
+    /// [`ActionRequest`], a comma starts another variable.
+    pub fn variable(mut self, name: impl AsRef<str>, value: impl AsRef<str>) -> Self {
+        let variable = format!("{}={}", name.as_ref(), escape(value.as_ref()));
+        self.0 = self.0.header("Variable", variable);
+        self
+    }
+
+    /// How long the channel rings: 30 seconds by default.
+    pub fn ring_timeout(self, timeout: Duration) -> Self {
+        let milliseconds = timeout.as_millis().min(i32::MAX as u128);
+        self.with("Timeout", milliseconds.to_string())
+    }
+
+    /// The codecs that the channel may use, separated by commas.
+    pub fn codecs(self, codecs: impl Into<String>) -> Self {
+        self.with("Codecs", codecs)
+    }
+
+    /// Connects the audio before the answer.
+    pub fn early_media(self) -> Self {
+        self.with("Earlymedia", "true")
+    }
+
+    /// The unique ID of the new channel, instead of one made by the server.
+    pub fn channel_id(self, id: impl Into<String>) -> Self {
+        self.with("ChannelId", id)
+    }
+
+    /// The unique ID of the second half of a `Local` channel.
+    pub fn other_channel_id(self, id: impl Into<String>) -> Self {
+        self.with("OtherChannelId", id)
+    }
+
+    /// Makes the response wait until the call is answered or fails.
+    ///
+    /// Until then, the server holds the events and the other actions of the
+    /// connection. Use it only in a connection for this.
+    pub fn wait_for_answer(self) -> Self {
+        self.with("Async", "false")
+    }
+}
+
+impl From<Originate> for ActionRequest {
+    fn from(call: Originate) -> Self {
+        let ring_time = call.0.server_time();
+        if ring_time == Duration::ZERO {
+            return call.0;
+        }
+        // The response comes after the call rings.
+        let timeout = call.0.timeout + ring_time;
+        call.0.timeout(timeout)
+    }
+}
+
+action! {
+    /// Hangs up a channel.
+    Hangup
+}
+
+impl Hangup {
+    pub fn new(channel: impl Into<String>) -> Self {
+        Self::action().with("Channel", channel)
+    }
+
+    /// The Q.850 cause, such as 16 for a normal clearing or 17 for busy.
+    pub fn cause(self, cause: u8) -> Self {
+        self.with("Cause", cause.to_string())
+    }
+}
+
+action! {
+    /// Transfers a channel to an extension.
+    Redirect
+}
+
+impl Redirect {
+    /// Transfers to the first priority of the extension.
+    pub fn new(
+        channel: impl Into<String>,
+        context: impl Into<String>,
+        extension: impl Into<String>,
+    ) -> Self {
+        Self::action()
+            .with("Channel", channel)
+            .with("Context", context)
+            .with("Exten", extension)
+            .with("Priority", "1")
+    }
+
+    /// The number or the label of a priority of the extension.
+    pub fn priority(self, priority: impl Into<String>) -> Self {
+        self.with("Priority", priority)
+    }
+
+    /// Transfers another channel at the same time, such as the other side of the
+    /// call, to the same extension or to the one of
+    /// [`extra_destination`](Self::extra_destination).
+    pub fn extra_channel(self, channel: impl Into<String>) -> Self {
+        self.with("ExtraChannel", channel)
+    }
+
+    /// Where to transfer the extra channel: the context, the extension and the
+    /// priority.
+    pub fn extra_destination(
+        self,
+        context: impl Into<String>,
+        extension: impl Into<String>,
+        priority: impl Into<String>,
+    ) -> Self {
+        self.with("ExtraContext", context)
+            .with("ExtraExten", extension)
+            .with("ExtraPriority", priority)
+    }
+}
+
+action! {
+    /// Adds a member to a queue.
+    QueueAdd
+}
+
+impl QueueAdd {
+    /// `interface` is what the queue calls, such as `PJSIP/100`.
+    pub fn new(queue: impl Into<String>, interface: impl Into<String>) -> Self {
+        Self::action()
+            .with("Queue", queue)
+            .with("Interface", interface)
+    }
+
+    /// The queue calls the members with a lower penalty first.
+    pub fn penalty(self, penalty: u32) -> Self {
+        self.with("Penalty", penalty.to_string())
+    }
+
+    /// Adds it paused, for a reason that the events show.
+    pub fn paused(self, reason: impl Into<String>) -> Self {
+        self.with("Paused", "true").with("Reason", reason)
+    }
+
+    /// The name of the member in the events and in the log.
+    pub fn member_name(self, name: impl Into<String>) -> Self {
+        self.with("MemberName", name)
+    }
+
+    /// The device whose state says if the member is available, if it is not the
+    /// interface.
+    pub fn state_interface(self, interface: impl Into<String>) -> Self {
+        self.with("StateInterface", interface)
+    }
+
+    /// How long the member rests after each call, in whole seconds.
+    pub fn wrapup_time(self, time: Duration) -> Self {
+        self.with("Wrapuptime", time.as_secs().to_string())
+    }
+}
+
+action! {
+    /// Removes a member that was added to a queue. It cannot remove the ones of
+    /// `queues.conf`.
+    QueueRemove
+}
+
+impl QueueRemove {
+    pub fn new(queue: impl Into<String>, interface: impl Into<String>) -> Self {
+        Self::action()
+            .with("Queue", queue)
+            .with("Interface", interface)
+    }
+}
+
+action! {
+    /// Pauses a member, so that the queues do not call it, or ends its pause. Acts on
+    /// every queue of the member, unless [`queue`](Self::queue) chooses one.
+    QueuePause
+}
+
+impl QueuePause {
+    pub fn pause(interface: impl Into<String>) -> Self {
+        Self::action()
+            .with("Interface", interface)
+            .with("Paused", "true")
+    }
+
+    pub fn unpause(interface: impl Into<String>) -> Self {
+        Self::action()
+            .with("Interface", interface)
+            .with("Paused", "false")
+    }
+
+    /// Only in this queue.
+    pub fn queue(self, queue: impl Into<String>) -> Self {
+        self.with("Queue", queue)
+    }
+
+    /// Why, as the events show it.
+    pub fn reason(self, reason: impl Into<String>) -> Self {
+        self.with("Reason", reason)
+    }
+}
+
+action! {
+    /// Reads a variable or a function. Use [`value`](Self::value) to get it from the
+    /// response.
+    Getvar
+}
+
+impl Getvar {
+    pub fn global(name: impl Into<String>) -> Self {
+        Self::action().with("Variable", name)
+    }
+
+    pub fn of_channel(channel: impl Into<String>, name: impl Into<String>) -> Self {
+        Self::global(name).with("Channel", channel)
+    }
+
+    /// The value in a response, without the spaces around it. It is empty if the
+    /// variable is empty or does not exist, and then the response has no `Value`.
+    pub fn value(response: &AmiResponse) -> &str {
+        let value = response.fields.get("Value");
+        value.and_then(|value| value.as_str()).unwrap_or_default()
+    }
+}
+
+action! {
+    /// Sets a variable or a function.
+    Setvar
+}
+
+impl Setvar {
+    pub fn global(name: impl Into<String>, value: impl Into<String>) -> Self {
+        Self::action().with("Variable", name).with("Value", value)
+    }
+
+    pub fn of_channel(
+        channel: impl Into<String>,
+        name: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Self {
+        Self::global(name, value).with("Channel", channel)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(action: impl Into<ActionRequest>) -> Vec<String> {
+        let (message, _) = action.into().serialize().unwrap();
+        let lines = message.lines().filter(|line| !line.is_empty());
+        lines
+            .filter(|line| !line.starts_with("ActionID: "))
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn test_later_calls_replace_a_header_except_the_variables() {
+        let call = Originate::to_extension("PJSIP/100", "default", "200")
+            .priority("start")
+            .caller_id("a")
+            .caller_id("b")
+            .variable("A", "1")
+            .variable("A", "2");
+        let expected = [
+            "Action: Originate",
+            "Channel: PJSIP/100",
+            "Async: true",
+            "Context: default",
+            "Exten: 200",
+            "Priority: start",
+            "CallerID: b",
+            "Variable: A=1",
+            "Variable: A=2",
+        ];
+        assert_eq!(headers(call), expected);
+    }
+
+    #[test]
+    fn test_times_have_the_unit_of_the_server() {
+        let call = Originate::to_application("a", "b", "c").ring_timeout(Duration::from_secs(5));
+        assert!(headers(call).contains(&"Timeout: 5000".to_string()));
+        let forever = Originate::to_application("a", "b", "c").ring_timeout(Duration::MAX);
+        assert!(headers(forever).contains(&"Timeout: 2147483647".to_string()));
+        let member = QueueAdd::new("a", "b").wrapup_time(Duration::from_secs(5));
+        assert!(headers(member).contains(&"Wrapuptime: 5".to_string()));
+    }
+
+    #[test]
+    fn test_action_that_waits_for_the_answer_has_time_for_it() {
+        let timeout = |call: Originate| ActionRequest::from(call).timeout;
+        let call = Originate::to_application("a", "b", "c");
+        let default = timeout(call.clone());
+        assert_eq!(default, ActionRequest::new("Ping").timeout);
+        let waits = call.wait_for_answer();
+        assert_eq!(timeout(waits.clone()), default + Duration::from_secs(30));
+        let waits = waits.ring_timeout(Duration::from_secs(5));
+        assert_eq!(timeout(waits), default + Duration::from_secs(5));
+    }
+
+    #[test]
+    fn test_line_breaks_are_refused() {
+        let hangup = ActionRequest::from(Hangup::new("a\r\nAction: Logoff"));
+        assert!(hangup.serialize().is_err());
+        let call = Originate::to_application("a", "b", "c").variable("A", "1\r\nExten: 2");
+        assert!(ActionRequest::from(call).serialize().is_err());
+    }
+}

@@ -148,26 +148,40 @@ Use the `manager.send_action()` method. It intelligently handles different types
 -   For simple actions like `Ping`, it returns the direct response immediately.
 -   For actions that return a list (e.g., `PJSIPShowEndpoints`), it automatically collects all related events, bundles them into a `CollectedEvents` field in the final `AmiResponse`, and returns after the list is complete.
 
-Use `send` with an `ActionRequest` to repeat a header, to set a timeout, or to handle refusals and failures as errors:
+Use `send` to handle refusals and failures as errors. The `actions` module has types for the most used actions:
 
 ```rust,no_run
-let request = ActionRequest::new("Originate")
-    .header("Channel", "PJSIP/100")
-    .header("Context", "default")
-    .header("Exten", "200")
-    .header("Priority", "1")
-    .header("Variable", "CUSTOMER=42")
-    .header("Variable", "CAMPAIGN=summer")
-    .timeout(Duration::from_secs(40));
+use asterisk_manager::actions::{Originate, QueuePause};
 
-match manager.send(request).await {
-    Ok(_) => println!("calling"),
+let call = Originate::to_extension("PJSIP/100", "default", "200")
+    .caller_id("Sales <200>")
+    .variable("CUSTOMER", "Silva, João")
+    .ring_timeout(Duration::from_secs(20));
+
+match manager.send(call).await {
+    // The result comes later, in the `OriginateResponse` event with this ID
+    Ok(response) => println!("calling: {:?}", response.action_id),
     Err(SendError::Refused(response)) => println!("refused: {:?}", response.message),
     // Safe to try again
     Err(SendError::NotSent(e)) => println!("the call was not placed: {e}"),
     Err(e) => println!("the call may have been placed: {e}"),
 }
+
+manager.send(QueuePause::pause("PJSIP/100").reason("lunch")).await?;
 ```
+
+For any other action, use an `ActionRequest`. It keeps the order of the headers, can repeat them, and has its own timeout:
+
+```rust,no_run
+let request = ActionRequest::new("MessageSend")
+    .header("To", "pjsip:100")
+    .header("From", "sip:sales@example.com")
+    .header("Body", "Hello")
+    .timeout(Duration::from_secs(5));
+manager.send(request).await?;
+```
+
+If you send an `Originate` as an `ActionRequest`, add `Async: true`. Without it, the server holds the events and the other actions of the connection until the call is answered.
 
 ### Consuming Events
 

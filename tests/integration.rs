@@ -1692,6 +1692,199 @@ async fn heartbeat_waits_for_an_action_that_takes_long() {
     }
 }
 
+mod actions {
+    use super::*;
+    use asterisk_manager::actions::{
+        Getvar, Hangup, Originate, QueueAdd, QueuePause, QueueRemove, Redirect, Setvar,
+    };
+
+    /// Reads a variable of a channel, by the name or the unique ID of the channel.
+    async fn variable(manager: &Manager, channel: &str, name: &str) -> String {
+        let response = manager.send(Getvar::of_channel(channel, name)).await;
+        Getvar::value(&response.unwrap()).to_string()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn originate_sets_the_exact_value_of_each_variable() {
+        let manager = connect().await;
+        let mut events = manager.all_events_stream().await;
+        let id = &unique_id();
+        let values = [
+            ("PLAIN", "42"),
+            ("COMMA", "Silva, João"),
+            ("INJECTED", "x,ADMIN=1"),
+            ("QUOTES", r#""Ana" said "a,b""#),
+            ("BACKSLASH", r"C:\calls\, \\"),
+            ("PARENTHESES", "(a,b) [c,d] )("),
+            ("EQUALS", "a=b=c"),
+            ("DOLLAR", "${EXTEN} $[1+1]"),
+            ("EMPTY", ""),
+        ];
+        let call = Originate::to_application("Local/answer@ami-test/n", "Wait", "3")
+            .channel_id(id)
+            .caller_id("Sales <200>")
+            .account("acme")
+            .ring_timeout(Duration::from_secs(5));
+        let call = values
+            .into_iter()
+            .fold(call, |call, (name, value)| call.variable(name, value));
+        let response = manager.send(call).await.unwrap();
+
+        let result = wait_for(&mut events, |event| {
+            unknown(event, "OriginateResponse")
+                .filter(|fields| fields.get("ActionID") == response.action_id.as_ref())
+                .cloned()
+        })
+        .await;
+        assert_eq!(result["Response"], "Success");
+        for (name, value) in values {
+            assert_eq!(variable(&manager, id, name).await, value, "{name}");
+        }
+        assert_eq!(variable(&manager, id, "ADMIN").await, "");
+
+        manager.send(Hangup::new(id).cause(17)).await.unwrap();
+        let hangup = wait_for(&mut events, |event| match event {
+            AmiEvent::Hangup(data) if data.uniqueid == *id => Some(data.clone()),
+            _ => None,
+        })
+        .await;
+        assert_eq!(hangup.cause.as_deref(), Some("17"));
+        assert_eq!(hangup.other["AccountCode"], "acme");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn originate_can_wait_for_the_answer() {
+        let manager = connect().await;
+        let answered = Originate::to_application("Local/answer@ami-test/n", "Wait", "1");
+        manager.send(answered.wait_for_answer()).await.unwrap();
+
+        // Rings for longer than the default timeout of an action.
+        let ringing = Originate::to_application("Local/ringing@ami-test/n", "Wait", "1")
+            .ring_timeout(Duration::from_secs(11));
+        let result = manager.send(ringing.wait_for_answer()).await;
+        assert!(matches!(result, Err(SendError::Refused(_))), "{result:?}");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn redirect_moves_both_sides_of_a_call() {
+        let manager = connect().await;
+        let mut events = manager.all_events_stream().await;
+        let (id, other_id) = (&unique_id(), &unique_id());
+        let call = Originate::to_extension("Local/answer@ami-test/n", "ami-test", "answer")
+            .channel_id(id)
+            .other_channel_id(other_id);
+        manager.send(call).await.unwrap();
+        // Both sides are in the dialplan or in an application by then.
+        for channel in [id, other_id] {
+            wait_for(&mut events, |event| {
+                unknown(event, "Newexten")
+                    .filter(|fields| fields["Uniqueid"] == *channel)
+                    .filter(|fields| fields["Application"] == "Wait")
+                    .map(|_| ())
+            })
+            .await;
+        }
+
+        let redirect = Redirect::new(id, "ami-test", "busy")
+            .extra_channel(other_id)
+            .extra_destination("ami-test", "busy", "1");
+        manager.send(redirect).await.unwrap();
+        let mut left = vec![id, other_id];
+        while !left.is_empty() {
+            let (hung_up, cause) = wait_for(&mut events, |event| match event {
+                AmiEvent::Hangup(data) if left.iter().any(|id| **id == data.uniqueid) => {
+                    Some((data.uniqueid.clone(), data.cause.clone()))
+                }
+                _ => None,
+            })
+            .await;
+            assert_eq!(cause.as_deref(), Some("17"));
+            left.retain(|id| **id != hung_up);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn queue_member_has_what_the_actions_say() {
+        let manager = connect().await;
+        let mut events = manager.all_events_stream().await;
+        let interface = &format!("Local/{}@ami-test", unique_id());
+        let member = async |events: &mut _, name: &str| {
+            wait_for(events, |event| {
+                unknown(event, name)
+                    .filter(|fields| fields["Interface"] == *interface)
+                    .cloned()
+            })
+            .await
+        };
+
+        let add = QueueAdd::new("members", interface)
+            .member_name("Ana, sales")
+            .penalty(3)
+            .paused("new")
+            .state_interface("PJSIP/sipp-answer")
+            .wrapup_time(Duration::from_secs(7));
+        manager.send(add).await.unwrap();
+        let added = member(&mut events, "QueueMemberAdded").await;
+        for (name, value) in [
+            ("Queue", "members"),
+            ("MemberName", "Ana, sales"),
+            ("Penalty", "3"),
+            ("Paused", "1"),
+            ("PausedReason", "new"),
+            ("StateInterface", "PJSIP/sipp-answer"),
+            ("Wrapuptime", "7"),
+        ] {
+            assert_eq!(added[name], value, "{name}");
+        }
+
+        let unpause = QueuePause::unpause(interface).queue("members");
+        manager.send(unpause).await.unwrap();
+        let unpaused = member(&mut events, "QueueMemberPause").await;
+        assert_eq!(unpaused["Paused"], "0");
+        manager
+            .send(QueuePause::pause(interface).reason("lunch"))
+            .await
+            .unwrap();
+        let paused = member(&mut events, "QueueMemberPause").await;
+        assert_eq!(paused["PausedReason"], "lunch");
+
+        manager
+            .send(QueueRemove::new("members", interface))
+            .await
+            .unwrap();
+        member(&mut events, "QueueMemberRemoved").await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn variables_are_set_and_read() {
+        let manager = connect().await;
+        let name = &unique_id();
+        let read = async || {
+            let response = manager.send(Getvar::global(name)).await.unwrap();
+            Getvar::value(&response).to_string()
+        };
+        assert_eq!(read().await, "");
+        let value = r#"a, "b" \ c=d"#;
+        manager.send(Setvar::global(name, value)).await.unwrap();
+        assert_eq!(read().await, value);
+
+        let id = &unique_id();
+        let call = Originate::to_application("Local/answer@ami-test/n", "Wait", "2");
+        manager.send(call.channel_id(id)).await.unwrap();
+        eventually("create the channel", async || {
+            let set = Setvar::of_channel(id, "CUSTOMER", "42");
+            manager.send(set).await.is_ok()
+        })
+        .await;
+        assert_eq!(variable(&manager, id, "CUSTOMER").await, "42");
+    }
+}
+
 #[cfg(feature = "tls")]
 mod tls {
     use super::*;

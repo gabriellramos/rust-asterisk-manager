@@ -117,6 +117,7 @@ use tokio_util::sync::CancellationToken;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+pub mod actions;
 mod filter;
 #[cfg(fuzzing)]
 #[doc(hidden)]
