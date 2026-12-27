@@ -1607,6 +1607,37 @@ async fn event_is_identical_in_every_connection() {
     assert_ne!(events[0], events[1]);
 }
 
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn action_fails_at_once_when_the_connection_is_lost() {
+    let proxy = Proxy::start().await;
+    let builder = ResilientBuilder::new(proxy.resilient_options());
+    let manager = builder.connect().await.unwrap();
+    let call = tokio::spawn(async move {
+        // Without `Async`, the response comes when the call is answered or fails.
+        let request = ActionRequest::new("Originate")
+            .header("Channel", "Local/ringing@ami-test/n")
+            .header("Application", "Wait")
+            .header("Data", "1")
+            .header("Timeout", "20000")
+            .timeout(Duration::from_secs(30));
+        manager.send(request).await
+    });
+    sleep(Duration::from_millis(500)).await;
+    assert!(!call.is_finished());
+
+    proxy.set(Network::Down);
+    let result = timeout(Duration::from_secs(2), call).await;
+    let result = result.expect("waited for the timeout").unwrap();
+    assert!(
+        matches!(
+            result,
+            Err(SendError::NoResponse(AmiError::ConnectionClosed))
+        ),
+        "unexpected result: {result:?}"
+    );
+}
+
 #[cfg(feature = "tls")]
 mod tls {
     use super::*;
