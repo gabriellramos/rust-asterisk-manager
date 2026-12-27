@@ -552,8 +552,11 @@ impl Manager {
     }
 
     /// Uses TLS in every connection from now on, including the ones that the
-    /// watchdog makes. Like the connection, this is shared with every clone,
-    /// also the ones made before. Needs the `tls` feature.
+    /// watchdog makes. Needs the `tls` feature.
+    ///
+    /// Like the connection, this is shared with every clone, also the ones made
+    /// before. Call it before connecting: it does not change a connection that
+    /// is already open or being made.
     #[cfg(feature = "tls")]
     pub fn with_tls(self, tls: TlsOptions) -> Self {
         *self.tls.lock().unwrap() = Some(tls);
