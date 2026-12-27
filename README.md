@@ -330,7 +330,7 @@ let calls = Manager::new().with_event_filter(EventFilter::only(["Newchannel", "H
 let actions = Manager::new().with_event_filter(EventFilter::none());
 ```
 
-The user in `manager.conf` needs the `system` class in its `write` option for `only` and `except`. Otherwise the connection fails with the response of the server.
+The user in `manager.conf` needs the `system` class in its `write` option for `only` and `except`. Otherwise the connection fails with the response of the server. See the documentation of `EventFilter` for other details, such as how it combines with the `eventfilter` option.
 
 ## 🔌 Reconnection Strategy
 

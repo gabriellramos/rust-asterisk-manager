@@ -12,6 +12,13 @@ use crate::ActionRequest;
 /// fails, instead of receiving every event. They do not work if `manager.conf` has
 /// `brokeneventsaction`, because the server does not answer then.
 ///
+/// - Names are case-sensitive.
+/// - The user in `manager.conf` may have its own `eventfilter`. The ones that
+///   exclude events still apply, but the ones that include them add to `only`.
+/// - The server sends `FullyBooted` during a login only if there is no filter. To
+///   know when the connection is ready, use
+///   [`Update::Connected`](crate::Update::Connected).
+///
 /// ```rust
 /// use asterisk_manager::EventFilter;
 ///
@@ -56,10 +63,12 @@ impl EventFilter {
         let not = if self.exclude { "!" } else { "" };
         let filter = |name: &String| {
             let escape = |c: char| match c {
-                _ if c.is_alphanumeric() => vec![c],
-                // Refused later, when the request is sent.
-                _ if c.is_control() => vec![c],
-                _ => vec!['\\', c],
+                // Before other characters, a backslash has its own meaning.
+                '.' | '[' | ']' | '{' | '}' | '(' | ')' | '*' | '+' | '?' | '^' | '$' | '|'
+                | '\\' => {
+                    vec!['\\', c]
+                }
+                _ => vec![c],
             };
             let name: String = name.chars().flat_map(escape).collect();
             // The class matches the end of the line.
@@ -90,10 +99,10 @@ mod tests {
     fn test_filter_matches_complete_names() {
         // One action for each, because the server limits the length of a line.
         assert_eq!(
-            filters(EventFilter::only(["Hangup", "a.b"])),
+            filters(EventFilter::only(["Hangup", "a.b<'é"])),
             [
                 "Filter: ^Event: Hangup[[:cntrl:]]",
-                r"Filter: ^Event: a\.b[[:cntrl:]]"
+                r"Filter: ^Event: a\.b<'é[[:cntrl:]]"
             ]
         );
         assert_eq!(

@@ -898,4 +898,20 @@ mod tests {
         let first = tokio::time::timeout(Duration::from_secs(1), stream.next()).await;
         assert!(matches!(first, Ok(Some(Ok(Update::Missed(1))))));
     }
+
+    #[tokio::test]
+    async fn test_builder_sets_the_filter() {
+        let (listener, manager_options) = crate::tests::fake_server().await;
+        let builder = ResilientBuilder::new(ResilientOptions {
+            manager_options,
+            ..Default::default()
+        })
+        .event_filter(EventFilter::only(["Hangup"]));
+        let (stream, (actions, _server)) = tokio::join!(
+            builder.events_stream(),
+            crate::tests::serve_actions(&listener, 3, |_| "Success")
+        );
+        assert!(stream.is_ok());
+        assert!(actions[1].contains("^Event: Hangup"), "{actions:?}");
+    }
 }

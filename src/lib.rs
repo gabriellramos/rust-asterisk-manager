@@ -788,7 +788,7 @@ impl Manager {
         // The dispatcher ends when the connection does, after delivering every message.
         let result = tokio::select! {
             biased;
-            result = self.log_in(options, filter) => result,
+            result = self.log_in(connection_id, options, filter) => result,
             _ = dispatcher => Err(AmiError::ConnectionClosed),
         };
 
@@ -806,9 +806,23 @@ impl Manager {
         result
     }
 
+    /// Sends an action of the login, which must not go to another connection.
+    async fn send_login(
+        &self,
+        connection_id: u64,
+        request: ActionRequest,
+    ) -> Result<AmiResponse, AmiError> {
+        let (message, action_id) = request.serialize()?;
+        let response = self
+            .send_message(Some(connection_id), message, &action_id, request.timeout)
+            .await?;
+        Ok(response)
+    }
+
     /// With a filter, only asks for events after setting it.
     async fn log_in(
         &self,
+        connection_id: u64,
         options: ManagerOptions,
         filter: Option<EventFilter>,
     ) -> Result<(), AmiError> {
@@ -819,7 +833,7 @@ impl Manager {
             events: Some(events.to_string()),
             action_id: Some(LOGIN_ID.to_string()),
         };
-        let response = self.send_action(login).await?;
+        let response = self.send_login(connection_id, login.into()).await?;
         if !response.is_success() {
             let message = response.message.unwrap_or_default();
             return Err(AmiError::AuthenticationFailed(message));
@@ -832,10 +846,10 @@ impl Manager {
             .header("EventMask", "on")
             .header("ActionID", EVENTS_ID);
         for request in filter.requests().into_iter().chain([start_events]) {
-            self.send(request).await.map_err(|error| match error {
-                SendError::Refused(response) => AmiError::ActionFailed { response },
-                error => error.into(),
-            })?;
+            let response = self.send_login(connection_id, request).await?;
+            if !response.is_success() {
+                return Err(AmiError::ActionFailed { response });
+            }
         }
         Ok(())
     }
@@ -895,7 +909,7 @@ impl Manager {
         let mut stream = self.all_events_stream().await;
 
         let response = self
-            .send_message(message, &action_id, request.timeout)
+            .send_message(None, message, &action_id, request.timeout)
             .await?;
         if response.response.eq_ignore_ascii_case("Error") {
             return Err(SendError::Refused(response));
@@ -921,8 +935,10 @@ impl Manager {
     }
 
     /// Sends a serialized action and waits for its response.
+    /// Only sends to the connection with this number, if there is one.
     async fn send_message(
         &self,
+        connection_id: Option<u64>,
         message: String,
         action_id: &str,
         time_limit: Duration,
@@ -930,6 +946,10 @@ impl Manager {
         let (tx, rx) = oneshot::channel();
         let writer = {
             let mut inner = self.inner.lock().await;
+            let is_open = |id| id == inner.connection_id && inner.write_tx.is_some();
+            if connection_id.is_some_and(|id| !is_open(id)) {
+                return Err(SendError::NotSent(AmiError::ConnectionClosed));
+            }
             let Some(writer) = inner.write_tx.clone() else {
                 return Err(SendError::NotSent(AmiError::NotConnected));
             };
@@ -3105,14 +3125,13 @@ mod tests {
         assert_eq!(update_names(&updates), ["disconnected"]);
     }
 
-    /// Answers each action with `respond`, which receives its text without the
-    /// `ActionID`. Returns the actions after `count` of them.
-    async fn serve_actions(
-        listener: &tokio::net::TcpListener,
+    /// Reads `count` actions, or until the end, and answers each with `respond`,
+    /// which receives its text without the `ActionID`. Returns the actions.
+    async fn answer_actions(
+        server: &mut BufReader<TcpStream>,
         count: usize,
         respond: impl Fn(&str) -> &'static str,
-    ) -> (Vec<String>, BufReader<TcpStream>) {
-        let mut server = BufReader::new(listener.accept().await.unwrap().0);
+    ) -> Vec<String> {
         let mut actions = Vec::new();
         while actions.len() < count {
             let mut action = String::new();
@@ -3121,7 +3140,7 @@ mod tests {
                 let mut line = String::new();
                 let read = timeout(Duration::from_secs(2), server.read_line(&mut line));
                 if read.await.expect("no action").unwrap() == 0 {
-                    return (actions, server);
+                    return actions;
                 }
                 match line.strip_prefix("ActionID: ") {
                     _ if line == "\r\n" => break,
@@ -3133,6 +3152,16 @@ mod tests {
             server.write_all(response.as_bytes()).await.unwrap();
             actions.push(action);
         }
+        actions
+    }
+
+    pub(crate) async fn serve_actions(
+        listener: &tokio::net::TcpListener,
+        count: usize,
+        respond: impl Fn(&str) -> &'static str,
+    ) -> (Vec<String>, BufReader<TcpStream>) {
+        let mut server = BufReader::new(listener.accept().await.unwrap().0);
+        let actions = answer_actions(&mut server, count, respond).await;
         (actions, server)
     }
 
@@ -3181,6 +3210,22 @@ mod tests {
         let updates = read_updates(&mut updates).await;
         assert_eq!(update_names(&updates), ["connected", "First"]);
         assert!(login.await.unwrap().is_authenticated().await);
+    }
+
+    #[tokio::test]
+    async fn test_loss_while_setting_the_filter_fails_the_login() {
+        let (listener, options) = fake_server().await;
+        let mut manager = Manager::new().with_event_filter(EventFilter::only(["Hangup"]));
+        let mut updates = manager.messages_stream().await;
+        let (login, _) = tokio::join!(manager.connect_and_login(options), async {
+            drop(serve_actions(&listener, 1, |_| "Success").await);
+        });
+        assert!(
+            matches!(login, Err(AmiError::ConnectionClosed)),
+            "{login:?}"
+        );
+        assert!(!manager.is_authenticated().await);
+        assert_eq!(read_updates(&mut updates).await, []);
     }
 
     #[tokio::test]
@@ -3237,5 +3282,44 @@ mod tests {
         }
         let ping = AmiAction::Ping { action_id: None };
         assert_eq!(format!("{ping:?}"), "Ping { action_id: None }");
+    }
+
+    #[tokio::test]
+    async fn test_login_does_not_continue_in_another_connection() {
+        let (listener, options) = fake_server().await;
+        let filter = EventFilter::except(["First", "Second"]);
+        let mut first = Manager::new().with_event_filter(filter);
+        let mut second = first.clone();
+        let login = tokio::spawn({
+            let options = options.clone();
+            async move { first.connect_and_login(options).await }
+        });
+        // The first connection waits for the answer to its first filter.
+        let (_, mut old_server) = serve_actions(&listener, 1, |_| "Success").await;
+        let mut filter = String::new();
+        while !filter.ends_with("\r\n\r\n") {
+            old_server.read_line(&mut filter).await.unwrap();
+        }
+
+        let (replaced, (actions, _server)) =
+            tokio::join!(second.connect_and_login(options), async {
+                let mut server = BufReader::new(listener.accept().await.unwrap().0);
+                let id = filter.split_once("ActionID: ").unwrap().1;
+                let response = format!("Response: Success\r\nActionID: {id}");
+                // Only now, when the second connection has replaced the first.
+                old_server.write_all(response.as_bytes()).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                (answer_actions(&mut server, 4, |_| "Success").await, server)
+            });
+        replaced.unwrap();
+        assert!(actions[0].starts_with("Action: Login|"), "{actions:?}");
+        assert!(actions[1].contains("First"), "{actions:?}");
+        assert!(actions[2].contains("Second"), "{actions:?}");
+        assert_eq!(actions[3], "Action: Events|EventMask: on|");
+        let result = login.await.unwrap();
+        assert!(
+            matches!(result, Err(AmiError::ConnectionClosed)),
+            "{result:?}"
+        );
     }
 }
