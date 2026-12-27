@@ -322,7 +322,14 @@ impl ResilientBuilder {
     /// actions after [`Update::Connected`]: in between, they fail.
     ///
     /// Read the stream while you wait for an action, for example in another task.
-    /// Otherwise the messages wait in the buffer.
+    /// Otherwise the messages wait in the buffer. The events of a list also come in
+    /// the stream.
+    ///
+    /// The stream does not end by itself. If the [`Backoff`] has a limit of attempts,
+    /// the last update is [`Update::GaveUp`]. After
+    /// [`disconnect`](Manager::disconnect), it is [`Update::Disconnected`]. The
+    /// `max_retries`, `metrics` and `cumulative_attempts_counter` options are not
+    /// used.
     ///
     /// ```rust,no_run
     /// # async fn example() -> Result<(), asterisk_manager::AmiError> {
@@ -988,7 +995,9 @@ mod tests {
 
             drop(server);
             // The watchdog connects again.
-            (_, server) = serve_actions(&listener, 1, |_| "Success").await;
+            let connection = serve_actions(&listener, 1, |_| "Success");
+            let connection = tokio::time::timeout(Duration::from_secs(5), connection).await;
+            (_, server) = connection.expect("did not reconnect");
             while !manager.is_authenticated().await {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -1022,5 +1031,69 @@ mod tests {
         }
         let expected = ["connected", "disconnected", "gave up"];
         assert_eq!(crate::tests::update_names(&seen), expected);
+    }
+
+    /// A manager that lost its connection, whose watchdog tries again once, after
+    /// about `delay`.
+    async fn manager_without_connection(
+        listener: &tokio::net::TcpListener,
+        manager_options: ManagerOptions,
+        delay: Duration,
+    ) -> (Manager, impl Stream<Item = Update> + Unpin) {
+        let builder = ResilientBuilder::new(ResilientOptions {
+            manager_options,
+            enable_heartbeat: false,
+            ..Default::default()
+        })
+        .backoff(Backoff::new(delay, delay).max_attempts(1));
+        let ((manager, updates), (_, server)) = tokio::join!(
+            async { builder.connect_with_messages().await.unwrap() },
+            crate::tests::serve_actions(listener, 1, |_| "Success")
+        );
+        // The first check of the watchdog comes at once, and the next after a second.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(server);
+        while manager.is_authenticated().await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        (manager, updates)
+    }
+
+    #[tokio::test]
+    async fn test_watchdog_keeps_a_connection_made_while_it_waited() {
+        let (listener, options) = crate::tests::fake_server().await;
+        let delay = Duration::from_secs(2);
+        let (mut manager, mut updates) =
+            manager_without_connection(&listener, options.clone(), delay).await;
+        // Waits until the watchdog is in its delay, which is at least half of it.
+        tokio::time::sleep(Duration::from_millis(1400)).await;
+        let (login, (_, _server)) = tokio::join!(
+            manager.connect_and_login(options),
+            crate::tests::serve_actions(&listener, 1, |_| "Success")
+        );
+        login.unwrap();
+
+        let another = tokio::time::timeout(Duration::from_secs(2), listener.accept()).await;
+        assert!(another.is_err(), "the watchdog connected again");
+        assert!(manager.is_authenticated().await);
+        let updates = crate::tests::read_updates(&mut updates).await;
+        let expected = ["connected", "disconnected", "connected"];
+        assert_eq!(crate::tests::update_names(&updates), expected);
+    }
+
+    #[tokio::test]
+    async fn test_manager_does_not_give_up_after_disconnect() {
+        let (listener, options) = crate::tests::fake_server().await;
+        let delay = Duration::from_millis(1);
+        let (manager, mut updates) = manager_without_connection(&listener, options, delay).await;
+        // The watchdog waits for the answer to its login.
+        let _server = listener.accept().await.unwrap();
+        manager.disconnect().await.unwrap();
+        drop(_server);
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let updates = crate::tests::read_updates(&mut updates).await;
+        let expected = ["connected", "disconnected"];
+        assert_eq!(crate::tests::update_names(&updates), expected);
     }
 }

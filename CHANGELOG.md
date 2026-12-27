@@ -20,6 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 -   The oldest supported Rust version is 1.75, declared in the package and checked in CI. The documentation said 1.70, which did not work with the current dependencies. ([#27](https://github.com/gabriellramos/rust-asterisk-manager/issues/27))
 -   The `Debug` output of `ManagerOptions`, `ResilientOptions` and `AmiAction::Login` does not show the password.
 
+### Fixed
+
+-   After a refused login, `is_authenticated` was still `true` if the manager was connected before.
+-   The watchdog could replace a connection that the application made while it was waiting for its next attempt.
+
 ## [2.2.1] - 2026-12-27
 
 ### Fixed

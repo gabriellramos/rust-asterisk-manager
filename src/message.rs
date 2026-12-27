@@ -89,6 +89,10 @@ pub enum Update {
     Disconnected { reason: String },
     /// The manager will not try to connect again, because the
     /// [`Backoff`](crate::resilient::Backoff) reached its limit of attempts.
+    ///
+    /// The stream does not end, but nothing else comes unless you connect again.
+    /// The manager does not reconnect by itself after that: create a new one, or
+    /// start its watchdog.
     #[non_exhaustive]
     GaveUp { reason: String },
     /// This many updates were lost, because the stream is read too slowly for its

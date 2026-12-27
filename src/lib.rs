@@ -811,6 +811,8 @@ impl Manager {
             inner.logged_in_connection = Some(connection_id);
         } else {
             inner.write_tx = None;
+            // It may still be set for a connection that this one replaced.
+            inner.authenticated = false;
         }
         result
     }
@@ -1182,6 +1184,11 @@ impl Manager {
                                 }
                             }
                             let Some(manager) = weak_manager.upgrade() else { break };
+                            if manager.is_authenticated().await {
+                                // The application connected in the meantime.
+                                failures = 0;
+                                continue;
+                            }
                             log::debug!(
                                 "[{}] Watchdog attempting reconnection to '{}'@{}:{}...",
                                 instance_id,
@@ -1204,17 +1211,22 @@ impl Manager {
                                     );
                                     failures = failures.saturating_add(1);
                                     if backoff.as_ref().is_some_and(|b| b.gives_up_after(failures)) {
+                                        let inner = manager.inner.lock().await;
+                                        if token.is_cancelled() || inner.authenticated {
+                                            // Not because of the limit, or connected meanwhile.
+                                            continue;
+                                        }
                                         log::error!(
                                             "[{instance_id}] Watchdog giving up after {failures} attempts: {e}"
                                         );
                                         let reason = e.to_string();
-                                        let inner = manager.inner.lock().await;
                                         inner.send_update(|| Update::GaveUp { reason });
                                         break;
                                     }
                                 }
                             }
                         } else {
+                            failures = 0;
                             log::trace!("[{instance_id}] Watchdog tick: already authenticated; no action taken");
                         }
                     }
@@ -3332,5 +3344,19 @@ mod tests {
             matches!(result, Err(AmiError::ConnectionClosed)),
             "{result:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_refused_login_replaces_the_connection() {
+        let (listener, options) = fake_server().await;
+        let mut manager = Manager::new();
+        for (answer, is_accepted) in [("Success", true), ("Error", false)] {
+            let (login, _server) = tokio::join!(
+                manager.connect_and_login(options.clone()),
+                serve_actions(&listener, 1, move |_| answer)
+            );
+            assert_eq!(login.is_ok(), is_accepted);
+            assert_eq!(manager.is_authenticated().await, is_accepted);
+        }
     }
 }
