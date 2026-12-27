@@ -2,7 +2,8 @@
 //!
 //! It must build and pass with every later 2.x, without changes: see
 //! "Compatibility" in `CONTRIBUTING.md`. Only add to this file. If a change
-//! breaks something here, it also breaks the applications of our users.
+//! breaks something here, it also breaks the applications of our users. When you
+//! change something that applications can see and this does not check, add it first.
 //!
 //! `cargo semver-checks` compares the API with the last release. This covers what
 //! it cannot see: the serialized format, and the default behavior. It passes with
@@ -20,7 +21,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio_stream::StreamExt;
+use tokio_stream::{Stream, StreamExt};
 
 fn manager_options(port: u16) -> ManagerOptions {
     ManagerOptions {
@@ -129,6 +130,61 @@ fn events_keep_their_json() {
 }
 
 #[test]
+fn events_without_optional_headers_keep_their_json() {
+    for (event, expected) in [
+        (
+            json!({"Event": "Newchannel", "Channel": "PJSIP/1", "Uniqueid": "1.1"}),
+            json!({"Event": "Newchannel", "Channel": "PJSIP/1", "Uniqueid": "1.1",
+                "ChannelState": null, "ChannelStateDesc": null, "CallerIDNum": null,
+                "CallerIDName": null}),
+        ),
+        (
+            json!({"Event": "Hangup", "Channel": "PJSIP/1", "Uniqueid": "1.1"}),
+            json!({"Event": "Hangup", "Channel": "PJSIP/1", "Uniqueid": "1.1",
+                "Cause": null, "Cause-txt": null}),
+        ),
+    ] {
+        let parsed: AmiEvent = serde_json::from_value(event).unwrap();
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), expected);
+    }
+    let unnamed: AmiEvent = serde_json::from_value(json!({"Channel": "PJSIP/1"})).unwrap();
+    assert_eq!(describe_event(unnamed), "UnknownOrMalformed");
+}
+
+#[test]
+fn command_responses_keep_their_json() {
+    let response = json!({"Response": "Success", "Output": ["line 1", "line 2"]});
+    let parsed: AmiResponse = serde_json::from_value(response).unwrap();
+    let lines = parsed.command_output.clone().unwrap();
+    assert_eq!(lines, ["line 1", "line 2"]);
+    assert_eq!(parsed.fields["Output"], "line 2");
+    let expected = json!({"Response": "Success", "Output": "line 2",
+        "command_output": ["line 1", "line 2"]});
+    assert_eq!(serde_json::to_value(&parsed).unwrap(), expected);
+}
+
+#[test]
+fn resilient_options_keep_their_json_and_defaults() {
+    let options = ResilientOptions::default();
+    assert!(options.metrics.is_none());
+    assert!(options.cumulative_attempts_counter.is_none());
+    let admin = "admin";
+    let expected = json!({
+        "manager_options": {"port": 5038, "host": "127.0.0.1", "username": admin,
+            "password": admin, "events": true},
+        "buffer_size": 2048,
+        "enable_heartbeat": true,
+        "enable_watchdog": true,
+        "heartbeat_interval": 30,
+        "watchdog_interval": 1,
+        "max_retries": 3,
+    });
+    assert_eq!(serde_json::to_value(&options).unwrap(), expected);
+    let parsed: ResilientOptions = serde_json::from_value(expected).unwrap();
+    assert_eq!(parsed.max_retries, 3);
+}
+
+#[test]
 fn responses_keep_their_json() {
     let response =
         json!({"Response": "Success", "ActionID": "1", "Message": "Done", "Ping": "Pong"});
@@ -224,6 +280,37 @@ async fn answer(server: &mut BufReader<TcpStream>, response: &str) -> HashMap<St
     action
 }
 
+async fn next_event<E: std::fmt::Debug>(
+    events: &mut (impl Stream<Item = Result<AmiEvent, E>> + Unpin),
+) -> AmiEvent {
+    let event = tokio::time::timeout(Duration::from_secs(5), events.next()).await;
+    event.expect("no event").expect("stream ended").unwrap()
+}
+
+#[tokio::test]
+async fn manager_holds_a_thousand_events_for_slow_readers() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut manager = Manager::new();
+    let accept = async {
+        let mut server = BufReader::new(listener.accept().await.unwrap().0);
+        answer(&mut server, "Response: Success").await;
+        server
+    };
+    let (login, mut server) =
+        tokio::join!(manager.connect_and_login(manager_options(port)), accept);
+    login.unwrap();
+    let mut events = manager.all_events_stream().await;
+    let mut seen = manager.all_events_stream().await;
+
+    let burst: String = (0..1000).map(|n| format!("Event: {n}\r\n\r\n")).collect();
+    server.write_all(burst.as_bytes()).await.unwrap();
+    while describe_event(next_event(&mut seen).await) != "999" {}
+    for n in 0..1000 {
+        assert_eq!(describe_event(next_event(&mut events).await), n.to_string());
+    }
+}
+
 #[tokio::test]
 async fn manager_keeps_its_behavior() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -235,6 +322,16 @@ async fn manager_keeps_its_behavior() {
         assert_eq!(login["Action"], "Login");
         assert_eq!(login["Username"], "admin");
         assert_eq!(login["Secret"], "test");
+
+        let list = read_action(&mut server).await;
+        let id = &list["ActionID"];
+        let response = format!(
+            "Response: Success\r\nActionID: {id}\r\nEventList: start\r\n\r\n\
+             Event: QueueParams\r\nActionID: {id}\r\nQueue: sales\r\n\r\n\
+             Event: QueueStatusComplete\r\nActionID: {id}\r\n\r\n"
+        );
+        server.write_all(response.as_bytes()).await.unwrap();
+
         answer(&mut server, "Response: Error\r\nMessage: No such channel").await;
         let event = "Event: Hangup\r\nChannel: PJSIP/1\r\nUniqueid: 1.1\r\nCause: 16\r\n\r\n";
         server.write_all(event.as_bytes()).await.unwrap();
@@ -250,6 +347,20 @@ async fn manager_keeps_its_behavior() {
     assert!(manager.is_authenticated().await);
     let mut events = manager.all_events_stream().await;
 
+    // The events of a list come in the response, and also in the stream.
+    let list = AmiAction::Custom {
+        action: "QueueStatus".to_string(),
+        params: HashMap::new(),
+        action_id: None,
+    };
+    let response = manager.send_action(list).await.unwrap();
+    let collected = response.fields["CollectedEvents"].as_array().unwrap();
+    assert_eq!(collected[0]["Event"], "QueueParams");
+    assert_eq!(collected[0]["Queue"], "sales");
+    for name in ["QueueParams", "QueueStatusComplete"] {
+        assert_eq!(describe_event(next_event(&mut events).await), name);
+    }
+
     // An action that the server refuses is `Ok`.
     let hangup = AmiAction::Custom {
         action: "Hangup".to_string(),
@@ -260,10 +371,10 @@ async fn manager_keeps_its_behavior() {
     assert_eq!(response.response, "Error");
     assert_eq!(response.message.as_deref(), Some("No such channel"));
 
-    let event = events.next().await.unwrap().unwrap();
+    let event = next_event(&mut events).await;
     assert!(matches!(event, AmiEvent::Hangup(data) if data.cause.as_deref() == Some("16")));
     on_received.send(()).unwrap();
-    let event = events.next().await.unwrap().unwrap();
+    let event = next_event(&mut events).await;
     assert!(matches!(event, AmiEvent::InternalConnectionLost { .. }));
     server.await.unwrap();
 
@@ -308,8 +419,7 @@ async fn resilient_functions_keep_their_behavior() {
     let mut events = Box::pin(infinite_events_stream(options).await.unwrap());
     let mut names = Vec::new();
     while names.last().map(String::as_str) != Some("Second") {
-        let event = tokio::time::timeout(Duration::from_secs(5), events.next()).await;
-        names.push(match event.unwrap().unwrap().unwrap() {
+        names.push(match next_event(&mut events).await {
             AmiEvent::InternalConnectionLost { .. } => "lost".to_string(),
             event => describe_event(event),
         });

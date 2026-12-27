@@ -85,13 +85,18 @@ behavior.
 - **Fixing a bug may change what an application sees.** Keep the format and the
   signatures, and describe the change under "Compatibility Notes" of the release.
 
+There are two exceptions. A minor version may need a newer Rust, because the
+dependencies do. A security fix may break compatibility when there is no other way,
+and the release notes must say so.
+
 A major version is the last resort, for something that cannot be done by adding. It
 only removes what an earlier release has already deprecated, when that is possible,
 and comes with a migration guide.
 
 CI checks this in two ways. `cargo semver-checks` compares the API with the last
 release. `tests/compatibility.rs` is an application written for the first versions of
-2.x: only add to it, never change it to make a new version pass.
+2.x: only add to it, never change it to make a new version pass. It does not cover
+everything, so review the behavior too, and add what is missing.
 
 ## Releasing
 

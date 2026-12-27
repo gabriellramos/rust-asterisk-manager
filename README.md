@@ -311,7 +311,7 @@ For complete examples of both approaches, see:
 
 ## 🔒 Compatibility
 
-Upgrading within 2.x should not need changes in your code. New behavior comes in new functions, and the old ones keep working, marked as deprecated when there is a better way. CI checks the public API, the JSON format and the default behavior of every change. See [Compatibility](CONTRIBUTING.md#compatibility) for the rules.
+Upgrading within 2.x should not need changes in your code. New behavior comes in new functions, and the old ones keep working, marked as deprecated when there is a better way. CI compares the public API with the last release, and runs an application written for the first versions of 2.x. A minor version may need a newer Rust. See [Compatibility](CONTRIBUTING.md#compatibility) for the rules.
 
 ## 🤝 Contributing
 
