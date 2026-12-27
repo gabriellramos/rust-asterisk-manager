@@ -540,14 +540,14 @@ async fn caller_events<E: std::fmt::Debug>(
     let mut found = HashMap::new();
     wait_for(events, |event| {
         if let AmiEvent::UnknownEvent { event_type, fields } = event {
-            // When the caller hangs up, its channel may no longer exist, and then
-            // `AgentComplete` only has the one of the agent.
-            let agent = found
-                .get("AgentConnect")
-                .and_then(|fields: &HashMap<_, _>| fields.get("DestUniqueid"));
-            let is_same_call = match fields.get("Uniqueid") {
-                Some(id) => id == caller,
-                None => agent.is_some() && fields.get("DestUniqueid") == agent,
+            // `AgentComplete` does not have the channels that no longer exist: the
+            // one of the caller, or both. Each queue here has only one call at a time.
+            let agent: Option<&HashMap<String, String>> = found.get("AgentConnect");
+            let same = |name| agent.is_some_and(|agent| agent.get(name) == fields.get(name));
+            let is_same_call = match (fields.get("Uniqueid"), fields.get("DestUniqueid")) {
+                (Some(id), _) => id == caller,
+                (None, Some(_)) => same("DestUniqueid"),
+                (None, None) => event_type == "AgentComplete" && same("Queue"),
             };
             if is_same_call && types.contains(&event_type.as_str()) {
                 found
