@@ -100,7 +100,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::task::{Context, Poll};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -116,14 +116,18 @@ use tokio_util::sync::CancellationToken;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+mod filter;
 #[cfg(fuzzing)]
 #[doc(hidden)]
 pub mod fuzzing;
+mod message;
 mod request;
 pub mod resilient;
 #[cfg(feature = "tls")]
 mod tls;
 
+pub use filter::EventFilter;
+pub use message::{AmiMessage, Update};
 pub use request::{ActionRequest, SendError};
 use resilient::Backoff;
 #[cfg(feature = "tls")]
@@ -146,6 +150,12 @@ pub struct AmiResponse {
     #[serde(flatten)]
     #[cfg_attr(feature = "docs", schema(additional_properties = true))]
     pub fields: HashMap<String, Value>,
+}
+
+impl AmiResponse {
+    fn is_success(&self) -> bool {
+        self.response.eq_ignore_ascii_case("Success")
+    }
 }
 
 impl<'de> Deserialize<'de> for AmiResponse {
@@ -205,7 +215,7 @@ impl<'de> Deserialize<'de> for AmiResponse {
 }
 
 #[cfg_attr(feature = "docs", derive(ToSchema))]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "Action", rename_all = "PascalCase")]
 pub enum AmiAction {
     Login {
@@ -236,6 +246,48 @@ pub enum AmiAction {
         #[serde(rename = "ActionID")]
         action_id: Option<String>,
     },
+}
+
+impl std::fmt::Debug for AmiAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AmiAction::Login {
+                username,
+                secret: _,
+                events,
+                action_id,
+            } => f
+                .debug_struct("Login")
+                .field("username", username)
+                .field("secret", &"[hidden]")
+                .field("events", events)
+                .field("action_id", action_id)
+                .finish(),
+            AmiAction::Logoff { action_id } => f
+                .debug_struct("Logoff")
+                .field("action_id", action_id)
+                .finish(),
+            AmiAction::Ping { action_id } => f
+                .debug_struct("Ping")
+                .field("action_id", action_id)
+                .finish(),
+            AmiAction::Command { command, action_id } => f
+                .debug_struct("Command")
+                .field("command", command)
+                .field("action_id", action_id)
+                .finish(),
+            AmiAction::Custom {
+                action,
+                params,
+                action_id,
+            } => f
+                .debug_struct("Custom")
+                .field("action", action)
+                .field("params", params)
+                .field("action_id", action_id)
+                .finish(),
+        }
+    }
 }
 
 #[cfg_attr(feature = "docs", derive(ToSchema))]
@@ -402,6 +454,8 @@ pub struct ManagerOptions {
     pub host: String,
     pub username: String,
     pub password: String,
+    /// Has no effect: the login always asks for events. To receive none, or only
+    /// some of them, use [`EventFilter`].
     pub events: bool,
 }
 
@@ -417,9 +471,22 @@ impl std::fmt::Debug for ManagerOptions {
     }
 }
 
+/// How to connect, besides `ManagerOptions`.
+#[derive(Default)]
+struct Settings {
+    filter: Option<EventFilter>,
+    #[cfg(feature = "tls")]
+    tls: Option<TlsOptions>,
+}
+
 /// Shared by all clones, like the connection.
-#[cfg(feature = "tls")]
-type SharedTls = Arc<std::sync::Mutex<Option<TlsOptions>>>;
+type SharedSettings = Arc<std::sync::Mutex<Settings>>;
+
+/// The `ActionID` of the login.
+const LOGIN_ID: &str = "rust-ami-login";
+
+/// The `ActionID` of the action that starts the events, if there is a filter.
+const EVENTS_ID: &str = "rust-ami-events";
 
 type Reader = Box<dyn AsyncRead + Send + Unpin>;
 type Writer = Box<dyn AsyncWrite + Send + Unpin>;
@@ -438,6 +505,12 @@ struct InnerManager {
     write_tx: Option<mpsc::Sender<Outgoing>>,
     /// Channel for receiving raw AMI messages
     event_broadcaster: broadcast::Sender<AmiEvent>,
+    /// Channel for the streams of messages, created for the first one
+    update_broadcaster: OnceLock<broadcast::Sender<Update>>,
+    buffer_size: usize,
+    /// The connection of the last `Update::Connected`, until its
+    /// `Update::Disconnected`.
+    announced_connection: Option<u64>,
     /// Responders mapped for each action ID
     pending_responses: HashMap<String, oneshot::Sender<Result<AmiResponse, AmiError>>>,
     /// Number of the latest connection. Tasks of older ones must not change the state.
@@ -456,6 +529,31 @@ struct InnerManager {
     instance_id: String,
 }
 
+impl InnerManager {
+    fn send_update(&self, update: impl FnOnce() -> Update) {
+        let channel = self.update_broadcaster.get();
+        if let Some(channel) = channel.filter(|channel| channel.receiver_count() > 0) {
+            let _ = channel.send(update());
+        }
+    }
+
+    /// Tells the streams of messages about a login, before the messages that follow.
+    fn announce_connection(&mut self, connection_id: u64) {
+        if connection_id > self.lost_connection {
+            self.announce_loss("Replaced by another login");
+            self.announced_connection = Some(connection_id);
+            self.send_update(|| Update::Connected);
+        }
+    }
+
+    fn announce_loss(&mut self, reason: &str) {
+        if self.announced_connection.take().is_some() {
+            let reason = reason.to_string();
+            self.send_update(|| Update::Disconnected { reason });
+        }
+    }
+}
+
 /// An AMI connection.
 ///
 /// Clones share the same connection. It closes after [`disconnect`](Self::disconnect),
@@ -465,8 +563,7 @@ struct InnerManager {
 pub struct Manager {
     pub(crate) inner: Arc<Mutex<InnerManager>>,
     in_use: Arc<InUse>,
-    #[cfg(feature = "tls")]
-    tls: SharedTls,
+    settings: SharedSettings,
 }
 
 /// Shared by the managers and event streams of the application. Dropping the
@@ -485,8 +582,7 @@ impl Drop for InUse {
 struct WeakManager {
     inner: Arc<Mutex<InnerManager>>,
     in_use: Weak<InUse>,
-    #[cfg(feature = "tls")]
-    tls: SharedTls,
+    settings: SharedSettings,
 }
 
 impl WeakManager {
@@ -494,8 +590,7 @@ impl WeakManager {
         Some(Manager {
             inner: self.inner.clone(),
             in_use: self.in_use.upgrade()?,
-            #[cfg(feature = "tls")]
-            tls: self.tls.clone(),
+            settings: self.settings.clone(),
         })
     }
 
@@ -506,16 +601,72 @@ impl WeakManager {
     }
 }
 
-struct EventStream {
-    events: BroadcastStream<AmiEvent>,
+/// What the streams of a manager return.
+trait Broadcast: Clone + Send + 'static {
+    fn channel(inner: &InnerManager) -> &broadcast::Sender<Self>;
+
+    /// Why the connection was lost, if this tells that.
+    fn loss(&self) -> Option<&str>;
+
+    /// Reports that a slow reader lost this many.
+    fn lagged(count: u64) -> Result<Self, AmiError>;
+}
+
+impl Broadcast for AmiEvent {
+    fn channel(inner: &InnerManager) -> &broadcast::Sender<Self> {
+        &inner.event_broadcaster
+    }
+
+    fn loss(&self) -> Option<&str> {
+        match self {
+            AmiEvent::InternalConnectionLost { error } => Some(error),
+            _ => None,
+        }
+    }
+
+    fn lagged(count: u64) -> Result<Self, AmiError> {
+        Err(broadcast::error::RecvError::Lagged(count).into())
+    }
+}
+
+impl Broadcast for Update {
+    fn channel(inner: &InnerManager) -> &broadcast::Sender<Self> {
+        inner
+            .update_broadcaster
+            .get_or_init(|| broadcast::channel(inner.buffer_size).0)
+    }
+
+    fn loss(&self) -> Option<&str> {
+        match self {
+            Update::Disconnected { reason } => Some(reason),
+            _ => None,
+        }
+    }
+
+    fn lagged(count: u64) -> Result<Self, AmiError> {
+        Ok(Update::Missed(count))
+    }
+}
+
+struct Subscription<T> {
+    items: BroadcastStream<T>,
     _in_use: Arc<InUse>,
 }
 
-impl Stream for EventStream {
-    type Item = Result<AmiEvent, BroadcastStreamRecvError>;
+impl Subscription<Update> {
+    fn into_updates(self) -> impl Stream<Item = Update> + Send + Unpin {
+        tokio_stream::StreamExt::map(self, |item| match item {
+            Ok(update) => update,
+            Err(BroadcastStreamRecvError::Lagged(count)) => Update::Missed(count),
+        })
+    }
+}
+
+impl<T: Broadcast> Stream for Subscription<T> {
+    type Item = Result<T, BroadcastStreamRecvError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Pin::new(&mut self.events).poll_next(cx)
+        Pin::new(&mut self.items).poll_next(cx)
     }
 }
 
@@ -538,6 +689,9 @@ impl Manager {
             authenticated: false,
             write_tx: None,
             event_broadcaster: event_tx,
+            update_broadcaster: OnceLock::new(),
+            buffer_size,
+            announced_connection: None,
             pending_responses: HashMap::new(),
             connection_id: 0,
             logged_in_connection: None,
@@ -551,9 +705,19 @@ impl Manager {
             in_use: Arc::new(InUse {
                 stop: CancellationToken::new(),
             }),
-            #[cfg(feature = "tls")]
-            tls: SharedTls::default(),
+            settings: SharedSettings::default(),
         }
+    }
+
+    /// Chooses which events the server sends, in every connection from now on,
+    /// including the ones that the watchdog makes.
+    ///
+    /// Like the connection, this is shared with every clone, also the ones made
+    /// before. Call it before connecting: it does not change a connection that
+    /// is already open or being made.
+    pub fn with_event_filter(self, filter: EventFilter) -> Self {
+        self.settings.lock().unwrap().filter = Some(filter);
+        self
     }
 
     /// Uses TLS in every connection from now on, including the ones that the
@@ -564,7 +728,7 @@ impl Manager {
     /// is already open or being made.
     #[cfg(feature = "tls")]
     pub fn with_tls(self, tls: TlsOptions) -> Self {
-        *self.tls.lock().unwrap() = Some(tls);
+        self.settings.lock().unwrap().tls = Some(tls);
         self
     }
 
@@ -572,8 +736,7 @@ impl Manager {
         WeakManager {
             inner: self.inner.clone(),
             in_use: Arc::downgrade(&self.in_use),
-            #[cfg(feature = "tls")]
-            tls: self.tls.clone(),
+            settings: self.settings.clone(),
         }
     }
 
@@ -618,28 +781,24 @@ impl Manager {
             dispatched.clone(),
             stop.clone(),
         );
-        let dispatcher =
-            spawn_dispatcher_task(self.inner.clone(), connection_id, dispatch_rx, dispatched);
-
-        let login_action = AmiAction::Login {
-            username: options.username.clone(),
-            secret: options.password.clone(),
-            events: Some("on".to_string()),
-            action_id: Some("rust-ami-login".to_string()),
+        let filter = self.settings.lock().unwrap().filter.clone();
+        let ready_id = match &filter {
+            Some(filter) if filter.has_events() => EVENTS_ID,
+            _ => LOGIN_ID,
         };
+        let dispatcher = spawn_dispatcher_task(
+            self.inner.clone(),
+            connection_id,
+            ready_id,
+            dispatch_rx,
+            dispatched,
+        );
 
         // The dispatcher ends when the connection does, after delivering every message.
-        let response = tokio::select! {
+        let result = tokio::select! {
             biased;
-            response = self.send_action(login_action) => response,
+            result = self.log_in(connection_id, options, filter) => result,
             _ = dispatcher => Err(AmiError::ConnectionClosed),
-        };
-        let result = match response {
-            Ok(resp) if resp.response.eq_ignore_ascii_case("Success") => Ok(()),
-            Ok(resp) => Err(AmiError::AuthenticationFailed(
-                resp.message.unwrap_or_default(),
-            )),
-            Err(e) => Err(e),
         };
 
         let mut inner = self.inner.lock().await;
@@ -652,14 +811,64 @@ impl Manager {
             inner.logged_in_connection = Some(connection_id);
         } else {
             inner.write_tx = None;
+            // It may still be set for a connection that this one replaced.
+            inner.authenticated = false;
         }
         result
+    }
+
+    /// Sends an action of the login, which must not go to another connection.
+    async fn send_login(
+        &self,
+        connection_id: u64,
+        request: ActionRequest,
+    ) -> Result<AmiResponse, AmiError> {
+        let (message, action_id) = request.serialize()?;
+        let response = self
+            .send_message(Some(connection_id), message, &action_id, request.timeout)
+            .await?;
+        Ok(response)
+    }
+
+    /// With a filter, only asks for events after setting it.
+    async fn log_in(
+        &self,
+        connection_id: u64,
+        options: ManagerOptions,
+        filter: Option<EventFilter>,
+    ) -> Result<(), AmiError> {
+        let events = if filter.is_some() { "off" } else { "on" };
+        let login = AmiAction::Login {
+            username: options.username,
+            secret: options.password,
+            events: Some(events.to_string()),
+            action_id: Some(LOGIN_ID.to_string()),
+        };
+        let response = self.send_login(connection_id, login.into()).await?;
+        if !response.is_success() {
+            let message = response.message.unwrap_or_default();
+            return Err(AmiError::AuthenticationFailed(message));
+        }
+
+        let Some(filter) = filter.filter(EventFilter::has_events) else {
+            return Ok(());
+        };
+        let start_events = ActionRequest::new("Events")
+            .header("EventMask", "on")
+            .header("ActionID", EVENTS_ID);
+        for request in filter.requests().into_iter().chain([start_events]) {
+            let response = self.send_login(connection_id, request).await?;
+            if !response.is_success() {
+                return Err(AmiError::ActionFailed { response });
+            }
+        }
+        Ok(())
     }
 
     async fn open(&self, host: &str, port: u16) -> Result<(Reader, Writer), AmiError> {
         let stream = TcpStream::connect((host, port)).await?;
         #[cfg(feature = "tls")]
-        let tls = self.tls.lock().unwrap().clone();
+        let tls = self.settings.lock().unwrap().tls.clone();
         #[cfg(feature = "tls")]
         if let Some(tls) = tls {
             let stream = tls.handshake(stream, host).await?;
@@ -677,6 +886,9 @@ impl Manager {
         if inner.connection_id == connection_id {
             inner.authenticated = false;
             inner.write_tx = None;
+        }
+        if inner.announced_connection == Some(connection_id) {
+            inner.announce_loss(&error);
         }
         if inner.logged_in_connection == Some(connection_id) {
             inner.logged_in_connection = None;
@@ -708,7 +920,7 @@ impl Manager {
         let mut stream = self.all_events_stream().await;
 
         let response = self
-            .send_message(message, &action_id, request.timeout)
+            .send_message(None, message, &action_id, request.timeout)
             .await?;
         if response.response.eq_ignore_ascii_case("Error") {
             return Err(SendError::Refused(response));
@@ -734,8 +946,10 @@ impl Manager {
     }
 
     /// Sends a serialized action and waits for its response.
+    /// Only sends to the connection with this number, if there is one.
     async fn send_message(
         &self,
+        connection_id: Option<u64>,
         message: String,
         action_id: &str,
         time_limit: Duration,
@@ -743,6 +957,10 @@ impl Manager {
         let (tx, rx) = oneshot::channel();
         let writer = {
             let mut inner = self.inner.lock().await;
+            let is_open = |id| id == inner.connection_id && inner.write_tx.is_some();
+            if connection_id.is_some_and(|id| !is_open(id)) {
+                return Err(SendError::NotSent(AmiError::ConnectionClosed));
+            }
             let Some(writer) = inner.write_tx.clone() else {
                 return Err(SendError::NotSent(AmiError::NotConnected));
             };
@@ -808,10 +1026,20 @@ impl Manager {
         self.subscribe().await
     }
 
-    async fn subscribe(&self) -> EventStream {
+    /// Like [`all_events_stream`](Self::all_events_stream), with the messages as
+    /// the server sent them, and with [updates](Update) about the connection.
+    ///
+    /// It also has the events that lack a header of their type, which
+    /// `all_events_stream` drops. If the manager is already connected, it starts
+    /// without an [`Update::Connected`].
+    pub async fn messages_stream(&self) -> impl Stream<Item = Update> + Send + Unpin {
+        self.subscribe::<Update>().await.into_updates()
+    }
+
+    async fn subscribe<T: Broadcast>(&self) -> Subscription<T> {
         let inner = self.inner.lock().await;
-        EventStream {
-            events: BroadcastStream::new(inner.event_broadcaster.subscribe()),
+        Subscription {
+            items: BroadcastStream::new(T::channel(&inner).subscribe()),
             _in_use: self.in_use.clone(),
         }
     }
@@ -956,6 +1184,11 @@ impl Manager {
                                 }
                             }
                             let Some(manager) = weak_manager.upgrade() else { break };
+                            if manager.is_authenticated().await {
+                                // The application connected in the meantime.
+                                failures = 0;
+                                continue;
+                            }
                             log::debug!(
                                 "[{}] Watchdog attempting reconnection to '{}'@{}:{}...",
                                 instance_id,
@@ -978,14 +1211,22 @@ impl Manager {
                                     );
                                     failures = failures.saturating_add(1);
                                     if backoff.as_ref().is_some_and(|b| b.gives_up_after(failures)) {
+                                        let inner = manager.inner.lock().await;
+                                        if token.is_cancelled() || inner.authenticated {
+                                            // Not because of the limit, or connected meanwhile.
+                                            continue;
+                                        }
                                         log::error!(
                                             "[{instance_id}] Watchdog giving up after {failures} attempts: {e}"
                                         );
+                                        let reason = e.to_string();
+                                        inner.send_update(|| Update::GaveUp { reason });
                                         break;
                                     }
                                 }
                             }
                         } else {
+                            failures = 0;
                             log::trace!("[{instance_id}] Watchdog tick: already authenticated; no action taken");
                         }
                     }
@@ -1075,6 +1316,8 @@ async fn read_messages(reader: Reader, dispatch_tx: mpsc::Sender<String>) -> Str
 fn spawn_dispatcher_task(
     inner_arc: Arc<Mutex<InnerManager>>,
     connection_id: u64,
+    // The action whose success makes the connection ready.
+    ready_id: &'static str,
     mut dispatch_rx: mpsc::Receiver<String>,
     dispatched: CancellationToken,
 ) -> JoinHandle<()> {
@@ -1082,8 +1325,8 @@ fn spawn_dispatcher_task(
     tokio::spawn(async move {
         let _dispatched = dispatched;
         while let Some(raw_message) = dispatch_rx.recv().await {
-            if let Ok(parsed_messages) = parse_ami_protocol_message(&raw_message) {
-                for value_msg in parsed_messages {
+            for block in raw_message.split_inclusive("\r\n\r\n") {
+                for value_msg in parse_ami_protocol_message(block).unwrap_or_default() {
                     let mut inner = inner_arc.lock().await;
 
                     if let Some(action_id) = value_msg.get("ActionID").and_then(|v| v.as_str()) {
@@ -1092,6 +1335,9 @@ fn spawn_dispatcher_task(
                         if let Some(responder) = responder.filter(|tx| !tx.is_closed()) {
                             match AmiResponse::deserialize(&value_msg) {
                                 Ok(resp) => {
+                                    if action_id == ready_id && resp.is_success() {
+                                        inner.announce_connection(connection_id);
+                                    }
                                     let _ = responder.send(Ok(resp));
                                 }
                                 Err(e) => {
@@ -1102,12 +1348,12 @@ fn spawn_dispatcher_task(
                             log::trace!(
                                 "Received delayed event with ActionID {action_id}, broadcasting to event stream"
                             );
-                            broadcast_event(&inner, connection_id, &value_msg);
+                            broadcast_event(&inner, connection_id, &value_msg, block);
                         } else {
                             log::warn!("Received unmatched message with ActionID {action_id}");
                         }
                     } else if value_msg.get("Event").is_some() {
-                        broadcast_event(&inner, connection_id, &value_msg);
+                        broadcast_event(&inner, connection_id, &value_msg, block);
                     } else {
                         log::warn!(
                             "{}",
@@ -1120,10 +1366,13 @@ fn spawn_dispatcher_task(
     })
 }
 
-fn broadcast_event(inner: &InnerManager, connection_id: u64, message: &Value) {
+fn broadcast_event(inner: &InnerManager, connection_id: u64, message: &Value, block: &str) {
     if connection_id <= inner.lost_connection {
         log::debug!("Dropped an event of a connection declared lost");
         return;
+    }
+    if inner.announced_connection == Some(connection_id) {
+        inner.send_update(|| Update::Message(AmiMessage::parse(block)));
     }
     match AmiEvent::deserialize(message) {
         Ok(event) => {
@@ -1667,7 +1916,7 @@ mod tests {
 
     fn spawn_test_dispatcher(inner: Arc<Mutex<InnerManager>>) -> mpsc::Sender<String> {
         let (dispatch_tx, dispatch_rx) = mpsc::channel::<String>(64);
-        spawn_dispatcher_task(inner, 1, dispatch_rx, CancellationToken::new());
+        spawn_dispatcher_task(inner, 1, LOGIN_ID, dispatch_rx, CancellationToken::new());
         dispatch_tx
     }
 
@@ -2769,5 +3018,345 @@ mod tests {
         send_numbered_events(&mut server, 100).await;
 
         assert_eq!(read_late(events).await, ["lost"]);
+    }
+
+    pub(crate) async fn read_updates(
+        updates: &mut (impl Stream<Item = Update> + Unpin),
+    ) -> Vec<Update> {
+        let mut seen = Vec::new();
+        while let Ok(Some(update)) = timeout(Duration::from_millis(300), updates.next()).await {
+            seen.push(update);
+        }
+        seen
+    }
+
+    fn message(block: &str) -> Update {
+        Update::Message(AmiMessage::parse(block))
+    }
+
+    #[tokio::test]
+    async fn test_messages_stream_has_the_messages_between_the_connection_updates() {
+        let (listener, options) = fake_server().await;
+        let mut manager = Manager::new();
+        let mut updates = manager.messages_stream().await;
+        let serve = async {
+            let mut server = BufReader::new(listener.accept().await.unwrap().0);
+            let mut line = String::new();
+            while line != "\r\n" {
+                line.clear();
+                server.read_line(&mut line).await.unwrap();
+            }
+            // All at once, so that the events arrive before the login ends.
+            let data = "Response: Success\r\nActionID: rust-ami-login\r\n\r\n\
+                Event: FullyBooted\r\nX: 1\r\nX: 2\r\n\r\nEvent: Hangup\r\n\r\n";
+            server.write_all(data.as_bytes()).await.unwrap();
+            server
+        };
+        let (login, server) = tokio::join!(manager.connect_and_login(options), serve);
+        login.unwrap();
+        let expected = [
+            Update::Connected,
+            message("Event: FullyBooted\r\nX: 1\r\nX: 2\r\n\r\n"),
+            message("Event: Hangup\r\n\r\n"),
+        ];
+        assert_eq!(read_updates(&mut updates).await, expected);
+
+        drop(server);
+        let updates = read_updates(&mut updates).await;
+        assert!(
+            matches!(updates[..], [Update::Disconnected { .. }]),
+            "{updates:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_messages_stream_tells_how_many_updates_a_slow_reader_missed() {
+        let (manager, mut server) = connect_to_fake_server().await;
+        let mut updates = manager.messages_stream().await;
+        send_numbered_events(&mut server, 100).await;
+        drop(server);
+        while manager.is_authenticated().await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let updates = read_updates(&mut updates).await;
+        // 100 messages and the loss, in a buffer of 64.
+        assert_eq!(updates[0], Update::Missed(37));
+        assert_eq!(updates[1], message("Event: 38\r\n\r\n"));
+        assert_eq!(updates.len(), 65);
+        assert!(matches!(updates[64], Update::Disconnected { .. }));
+    }
+
+    #[tokio::test]
+    async fn test_refused_login_is_not_an_update() {
+        let (listener, options) = fake_server().await;
+        let mut manager = Manager::new();
+        let mut updates = manager.messages_stream().await;
+        let serve = async {
+            let mut server = listener.accept().await.unwrap().0;
+            let response = "Response: Error\r\nActionID: rust-ami-login\r\n\r\n";
+            server.write_all(response.as_bytes()).await.unwrap();
+        };
+        let (login, ()) = tokio::join!(manager.connect_and_login(options), serve);
+        assert!(login.is_err());
+        assert_eq!(read_updates(&mut updates).await, []);
+    }
+
+    pub(crate) fn update_names(updates: &[Update]) -> Vec<&str> {
+        let name = |update| match update {
+            &Update::Connected => "connected",
+            Update::Message(message) => message.name(),
+            Update::Disconnected { .. } => "disconnected",
+            Update::Missed(_) => "missed",
+            Update::GaveUp { .. } => "gave up",
+        };
+        updates.iter().map(name).collect()
+    }
+
+    #[tokio::test]
+    async fn test_second_login_ends_the_updates_of_the_first_connection() {
+        let (listener, options) = fake_server().await;
+        let mut manager = Manager::new();
+        let mut updates = manager.messages_stream().await;
+        let mut servers = Vec::new();
+        for _ in 0..2 {
+            let login = manager.connect_and_login(options.clone());
+            let (login, server) = tokio::join!(login, accept_login(&listener));
+            login.unwrap();
+            servers.push(server);
+        }
+        for (server, name) in servers.iter_mut().zip(["Old", "New"]) {
+            let event = format!("Event: {name}\r\n\r\n");
+            let _ = server.write_all(event.as_bytes()).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(servers);
+
+        let updates = read_updates(&mut updates).await;
+        let first = ["connected", "disconnected"];
+        let second = ["connected", "New", "disconnected"];
+        assert_eq!(update_names(&updates), [&first[..], &second].concat());
+    }
+
+    #[tokio::test]
+    async fn test_loss_declared_by_the_heartbeat_ends_the_updates() {
+        let (manager, mut server) = connect_to_fake_server().await;
+        let mut updates = manager.messages_stream().await;
+        manager.connection_lost(1, "test".to_string()).await;
+        send_numbered_events(&mut server, 3).await;
+        drop(server);
+        let updates = read_updates(&mut updates).await;
+        assert_eq!(update_names(&updates), ["disconnected"]);
+    }
+
+    /// Reads `count` actions, or until the end, and answers each with `respond`,
+    /// which receives its text without the `ActionID`. Returns the actions.
+    pub(crate) async fn answer_actions(
+        server: &mut BufReader<TcpStream>,
+        count: usize,
+        respond: impl Fn(&str) -> &'static str,
+    ) -> Vec<String> {
+        let mut actions = Vec::new();
+        while actions.len() < count {
+            let mut action = String::new();
+            let mut id = String::new();
+            loop {
+                let mut line = String::new();
+                let read = timeout(Duration::from_secs(2), server.read_line(&mut line));
+                if read.await.expect("no action").unwrap() == 0 {
+                    return actions;
+                }
+                match line.strip_prefix("ActionID: ") {
+                    _ if line == "\r\n" => break,
+                    Some(value) => id = value.to_string(),
+                    None => action.push_str(&line.replace("\r\n", "|")),
+                }
+            }
+            let response = format!("Response: {}\r\nActionID: {id}\r\n", respond(&action));
+            server.write_all(response.as_bytes()).await.unwrap();
+            actions.push(action);
+        }
+        actions
+    }
+
+    pub(crate) async fn serve_actions(
+        listener: &tokio::net::TcpListener,
+        count: usize,
+        respond: impl Fn(&str) -> &'static str,
+    ) -> (Vec<String>, BufReader<TcpStream>) {
+        let mut server = BufReader::new(listener.accept().await.unwrap().0);
+        let actions = answer_actions(&mut server, count, respond).await;
+        (actions, server)
+    }
+
+    #[tokio::test]
+    async fn test_filter_is_set_before_the_events_of_each_connection() {
+        let (listener, options) = fake_server().await;
+        let mut other = Manager::new();
+        let _manager = other
+            .clone()
+            .with_event_filter(EventFilter::only(["Hangup"]));
+        let mut updates = other.messages_stream().await;
+        for _ in 0..2 {
+            let (login, (actions, _server)) = tokio::join!(
+                other.connect_and_login(options.clone()),
+                serve_actions(&listener, 3, |_| "Success")
+            );
+            login.unwrap();
+            assert!(actions[0].contains("|Events: off|"), "{actions:?}");
+            assert!(actions[1].starts_with("Action: Filter|"), "{actions:?}");
+            assert_eq!(actions[2], "Action: Events|EventMask: on|");
+        }
+        let updates = read_updates(&mut updates).await;
+        assert_eq!(update_names(&updates)[0], "connected");
+    }
+
+    #[tokio::test]
+    async fn test_connected_comes_when_the_events_start() {
+        let (listener, options) = fake_server().await;
+        let mut manager = Manager::new().with_event_filter(EventFilter::except(["VarSet"]));
+        let mut updates = manager.messages_stream().await;
+        let login = tokio::spawn(async move {
+            manager.connect_and_login(options).await.unwrap();
+            manager
+        });
+        // Leaves the last action without an answer.
+        let (_, mut server) = serve_actions(&listener, 2, |_| "Success").await;
+        assert_eq!(read_updates(&mut updates).await, []);
+
+        let mut action = String::new();
+        while !action.ends_with("\r\n\r\n") {
+            server.read_line(&mut action).await.unwrap();
+        }
+        let id = action.split_once("ActionID: ").unwrap().1;
+        let response = format!("Response: Success\r\nActionID: {id}Event: First\r\n\r\n");
+        server.write_all(response.as_bytes()).await.unwrap();
+        let updates = read_updates(&mut updates).await;
+        assert_eq!(update_names(&updates), ["connected", "First"]);
+        assert!(login.await.unwrap().is_authenticated().await);
+    }
+
+    #[tokio::test]
+    async fn test_loss_while_setting_the_filter_fails_the_login() {
+        let (listener, options) = fake_server().await;
+        let mut manager = Manager::new().with_event_filter(EventFilter::only(["Hangup"]));
+        let mut updates = manager.messages_stream().await;
+        let (login, _) = tokio::join!(manager.connect_and_login(options), async {
+            drop(serve_actions(&listener, 1, |_| "Success").await);
+        });
+        assert!(
+            matches!(login, Err(AmiError::ConnectionClosed)),
+            "{login:?}"
+        );
+        assert!(!manager.is_authenticated().await);
+        assert_eq!(read_updates(&mut updates).await, []);
+    }
+
+    #[tokio::test]
+    async fn test_connection_without_events_does_not_ask_for_them() {
+        let (listener, options) = fake_server().await;
+        let mut manager = Manager::new().with_event_filter(EventFilter::none());
+        let mut updates = manager.messages_stream().await;
+        let (login, (actions, _server)) = tokio::join!(
+            manager.connect_and_login(options),
+            serve_actions(&listener, 1, |_| "Success")
+        );
+        login.unwrap();
+        assert!(actions[0].contains("|Events: off|"), "{actions:?}");
+        assert_eq!(read_updates(&mut updates).await, [Update::Connected]);
+    }
+
+    #[tokio::test]
+    async fn test_refused_filter_fails_the_connection() {
+        let (listener, options) = fake_server().await;
+        let mut manager = Manager::new().with_event_filter(EventFilter::only(["Hangup"]));
+        let mut updates = manager.messages_stream().await;
+        let respond = |action: &str| match action.starts_with("Action: Filter") {
+            true => "Error\r\nMessage: Permission denied",
+            false => "Success",
+        };
+        let (login, (actions, _)) = tokio::join!(
+            manager.connect_and_login(options),
+            serve_actions(&listener, 3, respond)
+        );
+        match login {
+            Err(AmiError::ActionFailed { response }) => {
+                assert_eq!(response.message.as_deref(), Some("Permission denied"));
+            }
+            result => panic!("unexpected result: {result:?}"),
+        }
+        // The connection is closed, without asking for the events.
+        assert_eq!(actions.len(), 2, "{actions:?}");
+        assert!(!manager.is_authenticated().await);
+        assert_eq!(read_updates(&mut updates).await, []);
+    }
+
+    #[test]
+    fn test_debug_output_of_a_login_does_not_have_the_password() {
+        let login = AmiAction::Login {
+            username: "admin".to_string(),
+            secret: "test".to_string(),
+            events: None,
+            action_id: None,
+        };
+        let request = ActionRequest::from(login.clone());
+        for output in [format!("{login:?}"), format!("{request:?}")] {
+            assert!(output.contains("admin"), "{output}");
+            assert!(!output.contains("test"), "{output}");
+        }
+        let ping = AmiAction::Ping { action_id: None };
+        assert_eq!(format!("{ping:?}"), "Ping { action_id: None }");
+    }
+
+    #[tokio::test]
+    async fn test_login_does_not_continue_in_another_connection() {
+        let (listener, options) = fake_server().await;
+        let filter = EventFilter::except(["First", "Second"]);
+        let mut first = Manager::new().with_event_filter(filter);
+        let mut second = first.clone();
+        let login = tokio::spawn({
+            let options = options.clone();
+            async move { first.connect_and_login(options).await }
+        });
+        // The first connection waits for the answer to its first filter.
+        let (_, mut old_server) = serve_actions(&listener, 1, |_| "Success").await;
+        let mut filter = String::new();
+        while !filter.ends_with("\r\n\r\n") {
+            old_server.read_line(&mut filter).await.unwrap();
+        }
+
+        let (replaced, (actions, _server)) =
+            tokio::join!(second.connect_and_login(options), async {
+                let mut server = BufReader::new(listener.accept().await.unwrap().0);
+                let id = filter.split_once("ActionID: ").unwrap().1;
+                let response = format!("Response: Success\r\nActionID: {id}");
+                // Only now, when the second connection has replaced the first.
+                old_server.write_all(response.as_bytes()).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                (answer_actions(&mut server, 4, |_| "Success").await, server)
+            });
+        replaced.unwrap();
+        assert!(actions[0].starts_with("Action: Login|"), "{actions:?}");
+        assert!(actions[1].contains("First"), "{actions:?}");
+        assert!(actions[2].contains("Second"), "{actions:?}");
+        assert_eq!(actions[3], "Action: Events|EventMask: on|");
+        let result = login.await.unwrap();
+        assert!(
+            matches!(result, Err(AmiError::ConnectionClosed)),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_refused_login_replaces_the_connection() {
+        let (listener, options) = fake_server().await;
+        let mut manager = Manager::new();
+        for (answer, is_accepted) in [("Success", true), ("Error", false)] {
+            let (login, _server) = tokio::join!(
+                manager.connect_and_login(options.clone()),
+                serve_actions(&listener, 1, move |_| answer)
+            );
+            assert_eq!(login.is_ok(), is_accepted);
+            assert_eq!(manager.is_authenticated().await, is_accepted);
+        }
     }
 }

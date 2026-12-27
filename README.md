@@ -286,6 +286,60 @@ while let Some(event) = events.next().await {
 
 `infinite_events_stream` only logs a warning.
 
+### Complete Messages
+
+`AmiEvent` has one value for each header. `messages_stream` returns each event as the server sent it, with every header in order, also the repeated ones. It also tells about the connection, so that you know when to query again what you may have missed:
+
+```rust,no_run
+let mut updates = Box::pin(ResilientBuilder::new(options).messages_stream().await?);
+while let Some(update) = updates.next().await {
+    match update? {
+        Update::Connected => query_current_state().await,
+        Update::Message(message) => {
+            println!("{} on {:?}", message.name(), message.get("Channel"));
+            for variable in message.get_all("ChanVariable") {
+                println!("{variable}");
+            }
+            // [["Event","Hangup"],["Channel","PJSIP/100-00000001"], ...]
+            publish(serde_json::to_string(&message)?).await;
+        }
+        Update::Disconnected { reason, .. } => log::warn!("disconnected: {reason}"),
+        Update::Missed(count) => {
+            log::error!("{count} updates lost");
+            query_current_state().await;
+        }
+        _ => {} // Later versions may have more
+    }
+}
+```
+
+`message.event()` converts it to an `AmiEvent`.
+
+To also send actions in the same connection, use `connect_with_messages`:
+
+```rust,no_run
+let (manager, mut updates) = ResilientBuilder::new(options).connect_with_messages().await?;
+```
+
+The example [`event_collector`](examples/event_collector.rs) is a complete application: it queries the state after each connection, publishes the messages as JSON, and has a health check with counters.
+
+### Choosing the Events
+
+A busy server sends many events that your application may not need. `EventFilter` tells the server which ones to send, in every connection:
+
+```rust,no_run
+let builder = ResilientBuilder::new(options)
+    .event_filter(EventFilter::except(["VarSet", "RTCPSent", "RTCPReceived"]));
+
+// Only some events
+let calls = Manager::new().with_event_filter(EventFilter::only(["Newchannel", "Hangup"]));
+
+// No events, for a connection that only sends actions
+let actions = Manager::new().with_event_filter(EventFilter::none());
+```
+
+The user in `manager.conf` needs the `system` class in its `write` option for `only` and `except`. Otherwise the connection fails with the response of the server. See the documentation of `EventFilter` for other details, such as how it combines with the `eventfilter` option.
+
 ## 🔌 Reconnection Strategy
 
 ### Traditional Approach
@@ -308,6 +362,10 @@ let events = infinite_events_stream_with_backoff(options, backoff).await?;
 For complete examples of both approaches, see:
 - **Traditional**: [`examples/actix_web_example.rs`](examples/actix_web_example.rs) - Manual reconnection handling
 - **Resilient**: [`examples/actix_web_resilient_example.rs`](examples/actix_web_resilient_example.rs) - Automatic reconnection
+
+## 🔒 Compatibility
+
+Upgrading within 2.x should not need changes in your code. New behavior comes in new functions, and the old ones keep working, marked as deprecated when there is a better way. CI compares the public API with the last release, and runs an application written for the first versions of 2.x. A minor version may need a newer Rust. See [Compatibility](CONTRIBUTING.md#compatibility) for the rules.
 
 ## 🤝 Contributing
 

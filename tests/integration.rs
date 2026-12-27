@@ -14,7 +14,8 @@ use asterisk_manager::resilient::{
     ResilientOptions,
 };
 use asterisk_manager::{
-    ActionRequest, AmiAction, AmiError, AmiEvent, AmiResponse, Manager, ManagerOptions, SendError,
+    ActionRequest, AmiAction, AmiError, AmiEvent, AmiMessage, AmiResponse, EventFilter, Manager,
+    ManagerOptions, SendError, Update,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -539,9 +540,16 @@ async fn caller_events<E: std::fmt::Debug>(
     let mut found = HashMap::new();
     wait_for(events, |event| {
         if let AmiEvent::UnknownEvent { event_type, fields } = event {
-            if types.contains(&event_type.as_str())
-                && fields.get("Uniqueid").map(String::as_str) == Some(caller)
-            {
+            // When the caller hangs up, its channel may no longer exist, and then
+            // `AgentComplete` only has the one of the agent.
+            let agent = found
+                .get("AgentConnect")
+                .and_then(|fields: &HashMap<_, _>| fields.get("DestUniqueid"));
+            let is_same_call = match fields.get("Uniqueid") {
+                Some(id) => id == caller,
+                None => agent.is_some() && fields.get("DestUniqueid") == agent,
+            };
+            if is_same_call && types.contains(&event_type.as_str()) {
                 found
                     .entry(event_type.clone())
                     .or_insert_with(|| fields.clone());
@@ -1326,6 +1334,247 @@ async fn slow_reader_reconnects_when_the_connection_is_lost() {
     proxy.set(Network::Up);
     wait_until_events_flow(&mut events).await;
     wait_until_events_flow(&mut with_backoff).await;
+}
+
+/// Returns the first value that `select` extracts from the messages.
+async fn wait_for_message<T>(
+    updates: &mut (impl Stream<Item = Update> + Unpin),
+    mut select: impl FnMut(&AmiMessage) -> Option<T>,
+) -> T {
+    let search = async {
+        loop {
+            if let Update::Message(message) = updates.next().await.expect("stream ended") {
+                if let Some(value) = select(&message) {
+                    return value;
+                }
+            }
+        }
+    };
+    let result = timeout(EVENT_TIMEOUT, search).await;
+    result.expect("expected message did not arrive")
+}
+
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn messages_have_every_repeated_header_in_order() {
+    let manager = connect().await;
+    let mut updates = manager.messages_stream().await;
+    let mut events = manager.all_events_stream().await;
+    let id = &unique_id();
+    originate(&manager, "Local/answer@ami-test", id).await;
+
+    let hangup = wait_for_message(&mut updates, |message| {
+        let is_hangup = message.name() == "Hangup" && message.get("Uniqueid") == Some(id);
+        is_hangup.then(|| message.clone())
+    })
+    .await;
+    // One for each of the `channelvars` in manager.conf.
+    let variables: Vec<_> = hangup.get_all("ChanVariable").collect();
+    assert_eq!(variables, ["FOO=", "BAR="]);
+    assert_eq!(hangup.headers().next(), Some(("Event", "Hangup")));
+
+    let event = wait_for(&mut events, |event| match event {
+        AmiEvent::Hangup(data) if data.uniqueid == *id => Some(event.clone()),
+        _ => None,
+    })
+    .await;
+    let json = |event: &AmiEvent| serde_json::to_value(event).unwrap();
+    assert_eq!(json(&hangup.event().unwrap()), json(&event));
+}
+
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn messages_stream_reports_each_connection() {
+    let proxy = Proxy::start().await;
+    let builder = ResilientBuilder::new(proxy.resilient_options()).backoff(short_backoff());
+    let stream = builder.messages_stream().await.unwrap();
+    let mut updates = Box::pin(stream.map(|update| update.unwrap()));
+
+    for _ in 0..2 {
+        let first = timeout(RECOVERY_TIMEOUT, updates.next()).await.unwrap();
+        assert_eq!(first, Some(Update::Connected));
+        // Sent right after the login, on every connection.
+        wait_for_message(&mut updates, |message| {
+            (message.name() == "FullyBooted").then_some(())
+        })
+        .await;
+
+        proxy.set(Network::Down);
+        let rest = updates.as_mut().take_while(|update| match update {
+            Update::Message(_) => true,
+            Update::Disconnected { .. } => false,
+            update => panic!("unexpected update: {update:?}"),
+        });
+        let read = timeout(EVENT_TIMEOUT, rest.collect::<Vec<_>>()).await;
+        read.expect("the loss was not reported");
+        proxy.set(Network::Up);
+    }
+}
+
+/// Makes a call and sends an event, and returns the names of the events that the
+/// stream had until the last one. Ignores the ones of other tests.
+async fn events_of_a_call(updates: &mut (impl Stream<Item = Update> + Unpin)) -> Vec<String> {
+    let sender = connect().await;
+    let mut hangups = sender.all_events_stream().await;
+    let id = &unique_id();
+    originate(&sender, "Local/answer@ami-test/n", id).await;
+    wait_for(&mut hangups, |event| match event {
+        AmiEvent::Hangup(data) if data.uniqueid == *id => Some(()),
+        _ => None,
+    })
+    .await;
+    let last = ActionRequest::new("UserEvent").header("UserEvent", id);
+    sender.send(last).await.unwrap();
+
+    let mut names = Vec::new();
+    wait_for_message(updates, |message| {
+        let is_last = message.get("UserEvent") == Some(id);
+        if is_last || message.get("Uniqueid") == Some(id) {
+            names.push(message.name().to_string());
+        }
+        is_last.then_some(())
+    })
+    .await;
+    names
+}
+
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn filter_only_receives_the_events_with_its_names() {
+    let filter = EventFilter::only(["Newchannel", "Hangup", "UserEvent"]);
+    let mut manager = Manager::new().with_event_filter(filter);
+    let mut updates = manager.messages_stream().await;
+    manager.connect_and_login(options()).await.unwrap();
+
+    let names = events_of_a_call(&mut updates).await;
+    assert_eq!(names, ["Newchannel", "Hangup", "UserEvent"]);
+
+    // The events of a list do not depend on the filter.
+    let list = manager.send(ActionRequest::new("QueueStatus")).await;
+    let types = collected_event_types(&list.unwrap());
+    assert!(types.contains(&"QueueParams".to_string()), "{types:?}");
+}
+
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn filter_excludes_the_events_with_its_names() {
+    let filter = EventFilter::except(["Newchannel", "Newstate"]);
+    let mut manager = Manager::new().with_event_filter(filter);
+    let mut updates = manager.messages_stream().await;
+    manager.connect_and_login(options()).await.unwrap();
+
+    let names = events_of_a_call(&mut updates).await;
+    assert!(names.contains(&"Hangup".to_string()), "{names:?}");
+    // `HangupRequest` and others are not excluded by a part of their name.
+    assert!(names.len() > 3, "{names:?}");
+    assert!(!names.iter().any(|name| name == "Newchannel"), "{names:?}");
+    assert!(!names.iter().any(|name| name == "Newstate"), "{names:?}");
+}
+
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn filter_without_events_only_sends_actions() {
+    let mut manager = Manager::new().with_event_filter(EventFilter::none());
+    let mut updates = manager.messages_stream().await;
+    manager.connect_and_login(options()).await.unwrap();
+    let list = manager.send(ActionRequest::new("QueueStatus")).await;
+    assert!(!collected_event_types(&list.unwrap()).is_empty());
+
+    let user_event = ActionRequest::new("UserEvent").header("UserEvent", unique_id());
+    manager.send(user_event).await.unwrap();
+    sleep(Duration::from_secs(1)).await;
+    // Only the events of the list, which other streams also have.
+    assert_eq!(updates.next().await, Some(Update::Connected));
+    while let Ok(Some(update)) = timeout(Duration::from_millis(100), updates.next()).await {
+        assert!(
+            matches!(&update, Update::Message(message) if message.name().starts_with("Queue")),
+            "{update:?}"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn filter_is_set_again_after_a_reconnection() {
+    let proxy = Proxy::start().await;
+    let builder = ResilientBuilder::new(proxy.resilient_options())
+        .backoff(short_backoff())
+        .event_filter(EventFilter::only(["Hangup", "UserEvent"]));
+    let stream = builder.messages_stream().await.unwrap();
+    let mut updates = Box::pin(stream.map(|update| update.unwrap()));
+    assert_eq!(
+        events_of_a_call(&mut updates).await,
+        ["Hangup", "UserEvent"]
+    );
+
+    proxy.set(Network::Down);
+    sleep(Duration::from_millis(500)).await;
+    proxy.set(Network::Up);
+    let reconnected = updates
+        .as_mut()
+        .filter(|update| *update == Update::Connected);
+    timeout(RECOVERY_TIMEOUT, Box::pin(reconnected).next())
+        .await
+        .expect("did not reconnect");
+    assert_eq!(
+        events_of_a_call(&mut updates).await,
+        ["Hangup", "UserEvent"]
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn filter_that_the_server_refuses_fails_the_login() {
+    let options = ManagerOptions {
+        username: "no-filter".to_string(),
+        ..options()
+    };
+    Manager::new()
+        .connect_and_login(options.clone())
+        .await
+        .unwrap();
+    let mut manager = Manager::new().with_event_filter(EventFilter::only(["Hangup"]));
+    match manager.connect_and_login(options).await {
+        Err(AmiError::ActionFailed { response }) => {
+            assert_eq!(response.message.as_deref(), Some("Permission denied"));
+        }
+        result => panic!("unexpected result: {result:?}"),
+    }
+    assert!(!manager.is_authenticated().await);
+}
+
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn state_is_queried_in_the_connection_of_the_messages() {
+    let proxy = Proxy::start().await;
+    let builder = ResilientBuilder::new(proxy.resilient_options()).backoff(short_backoff());
+    let (manager, mut updates) = builder.connect_with_messages().await.unwrap();
+
+    for _ in 0..2 {
+        let connected = async { while updates.next().await != Some(Update::Connected) {} };
+        let result = timeout(RECOVERY_TIMEOUT, connected).await;
+        result.expect("did not connect");
+        assert_eq!(proxy.connections.load(Ordering::SeqCst), 1);
+        let queues = manager.send(ActionRequest::new("QueueStatus")).await;
+        assert!(!collected_event_types(&queues.unwrap()).is_empty());
+
+        // The events of its own actions also arrive.
+        let name = &unique_id();
+        let event = ActionRequest::new("UserEvent").header("UserEvent", name);
+        manager.send(event).await.unwrap();
+        wait_for_message(&mut updates, |message| {
+            (message.get("UserEvent") == Some(name)).then_some(())
+        })
+        .await;
+
+        proxy.set(Network::Down);
+        sleep(Duration::from_millis(300)).await;
+        proxy.set(Network::Up);
+    }
+
+    drop(updates);
+    drop(manager);
+    wait_until_closed(&proxy).await;
 }
 
 #[cfg(feature = "tls")]
