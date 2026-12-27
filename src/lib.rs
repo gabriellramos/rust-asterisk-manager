@@ -116,6 +116,7 @@ use tokio_util::sync::CancellationToken;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+mod filter;
 #[cfg(fuzzing)]
 #[doc(hidden)]
 pub mod fuzzing;
@@ -125,6 +126,7 @@ pub mod resilient;
 #[cfg(feature = "tls")]
 mod tls;
 
+pub use filter::EventFilter;
 pub use message::{AmiMessage, Update};
 pub use request::{ActionRequest, SendError};
 use resilient::Backoff;
@@ -213,7 +215,7 @@ impl<'de> Deserialize<'de> for AmiResponse {
 }
 
 #[cfg_attr(feature = "docs", derive(ToSchema))]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "Action", rename_all = "PascalCase")]
 pub enum AmiAction {
     Login {
@@ -244,6 +246,48 @@ pub enum AmiAction {
         #[serde(rename = "ActionID")]
         action_id: Option<String>,
     },
+}
+
+impl std::fmt::Debug for AmiAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AmiAction::Login {
+                username,
+                secret: _,
+                events,
+                action_id,
+            } => f
+                .debug_struct("Login")
+                .field("username", username)
+                .field("secret", &"[hidden]")
+                .field("events", events)
+                .field("action_id", action_id)
+                .finish(),
+            AmiAction::Logoff { action_id } => f
+                .debug_struct("Logoff")
+                .field("action_id", action_id)
+                .finish(),
+            AmiAction::Ping { action_id } => f
+                .debug_struct("Ping")
+                .field("action_id", action_id)
+                .finish(),
+            AmiAction::Command { command, action_id } => f
+                .debug_struct("Command")
+                .field("command", command)
+                .field("action_id", action_id)
+                .finish(),
+            AmiAction::Custom {
+                action,
+                params,
+                action_id,
+            } => f
+                .debug_struct("Custom")
+                .field("action", action)
+                .field("params", params)
+                .field("action_id", action_id)
+                .finish(),
+        }
+    }
 }
 
 #[cfg_attr(feature = "docs", derive(ToSchema))]
@@ -410,6 +454,8 @@ pub struct ManagerOptions {
     pub host: String,
     pub username: String,
     pub password: String,
+    /// Has no effect: the login always asks for events. To receive none, or only
+    /// some of them, use [`EventFilter`].
     pub events: bool,
 }
 
@@ -425,12 +471,22 @@ impl std::fmt::Debug for ManagerOptions {
     }
 }
 
+/// How to connect, besides `ManagerOptions`.
+#[derive(Default)]
+struct Settings {
+    filter: Option<EventFilter>,
+    #[cfg(feature = "tls")]
+    tls: Option<TlsOptions>,
+}
+
 /// Shared by all clones, like the connection.
-#[cfg(feature = "tls")]
-type SharedTls = Arc<std::sync::Mutex<Option<TlsOptions>>>;
+type SharedSettings = Arc<std::sync::Mutex<Settings>>;
 
 /// The `ActionID` of the login.
 const LOGIN_ID: &str = "rust-ami-login";
+
+/// The `ActionID` of the action that starts the events, if there is a filter.
+const EVENTS_ID: &str = "rust-ami-events";
 
 type Reader = Box<dyn AsyncRead + Send + Unpin>;
 type Writer = Box<dyn AsyncWrite + Send + Unpin>;
@@ -507,8 +563,7 @@ impl InnerManager {
 pub struct Manager {
     pub(crate) inner: Arc<Mutex<InnerManager>>,
     in_use: Arc<InUse>,
-    #[cfg(feature = "tls")]
-    tls: SharedTls,
+    settings: SharedSettings,
 }
 
 /// Shared by the managers and event streams of the application. Dropping the
@@ -527,8 +582,7 @@ impl Drop for InUse {
 struct WeakManager {
     inner: Arc<Mutex<InnerManager>>,
     in_use: Weak<InUse>,
-    #[cfg(feature = "tls")]
-    tls: SharedTls,
+    settings: SharedSettings,
 }
 
 impl WeakManager {
@@ -536,8 +590,7 @@ impl WeakManager {
         Some(Manager {
             inner: self.inner.clone(),
             in_use: self.in_use.upgrade()?,
-            #[cfg(feature = "tls")]
-            tls: self.tls.clone(),
+            settings: self.settings.clone(),
         })
     }
 
@@ -643,9 +696,19 @@ impl Manager {
             in_use: Arc::new(InUse {
                 stop: CancellationToken::new(),
             }),
-            #[cfg(feature = "tls")]
-            tls: SharedTls::default(),
+            settings: SharedSettings::default(),
         }
+    }
+
+    /// Chooses which events the server sends, in every connection from now on,
+    /// including the ones that the watchdog makes.
+    ///
+    /// Like the connection, this is shared with every clone, also the ones made
+    /// before. Call it before connecting: it does not change a connection that
+    /// is already open or being made.
+    pub fn with_event_filter(self, filter: EventFilter) -> Self {
+        self.settings.lock().unwrap().filter = Some(filter);
+        self
     }
 
     /// Uses TLS in every connection from now on, including the ones that the
@@ -656,7 +719,7 @@ impl Manager {
     /// is already open or being made.
     #[cfg(feature = "tls")]
     pub fn with_tls(self, tls: TlsOptions) -> Self {
-        *self.tls.lock().unwrap() = Some(tls);
+        self.settings.lock().unwrap().tls = Some(tls);
         self
     }
 
@@ -664,8 +727,7 @@ impl Manager {
         WeakManager {
             inner: self.inner.clone(),
             in_use: Arc::downgrade(&self.in_use),
-            #[cfg(feature = "tls")]
-            tls: self.tls.clone(),
+            settings: self.settings.clone(),
         }
     }
 
@@ -710,28 +772,24 @@ impl Manager {
             dispatched.clone(),
             stop.clone(),
         );
-        let dispatcher =
-            spawn_dispatcher_task(self.inner.clone(), connection_id, dispatch_rx, dispatched);
-
-        let login_action = AmiAction::Login {
-            username: options.username.clone(),
-            secret: options.password.clone(),
-            events: Some("on".to_string()),
-            action_id: Some(LOGIN_ID.to_string()),
+        let filter = self.settings.lock().unwrap().filter.clone();
+        let ready_id = match &filter {
+            Some(filter) if filter.has_events() => EVENTS_ID,
+            _ => LOGIN_ID,
         };
+        let dispatcher = spawn_dispatcher_task(
+            self.inner.clone(),
+            connection_id,
+            ready_id,
+            dispatch_rx,
+            dispatched,
+        );
 
         // The dispatcher ends when the connection does, after delivering every message.
-        let response = tokio::select! {
+        let result = tokio::select! {
             biased;
-            response = self.send_action(login_action) => response,
+            result = self.log_in(options, filter) => result,
             _ = dispatcher => Err(AmiError::ConnectionClosed),
-        };
-        let result = match response {
-            Ok(resp) if resp.is_success() => Ok(()),
-            Ok(resp) => Err(AmiError::AuthenticationFailed(
-                resp.message.unwrap_or_default(),
-            )),
-            Err(e) => Err(e),
         };
 
         let mut inner = self.inner.lock().await;
@@ -748,10 +806,44 @@ impl Manager {
         result
     }
 
+    /// With a filter, only asks for events after setting it.
+    async fn log_in(
+        &self,
+        options: ManagerOptions,
+        filter: Option<EventFilter>,
+    ) -> Result<(), AmiError> {
+        let events = if filter.is_some() { "off" } else { "on" };
+        let login = AmiAction::Login {
+            username: options.username,
+            secret: options.password,
+            events: Some(events.to_string()),
+            action_id: Some(LOGIN_ID.to_string()),
+        };
+        let response = self.send_action(login).await?;
+        if !response.is_success() {
+            let message = response.message.unwrap_or_default();
+            return Err(AmiError::AuthenticationFailed(message));
+        }
+
+        let Some(filter) = filter.filter(EventFilter::has_events) else {
+            return Ok(());
+        };
+        let start_events = ActionRequest::new("Events")
+            .header("EventMask", "on")
+            .header("ActionID", EVENTS_ID);
+        for request in filter.requests().into_iter().chain([start_events]) {
+            self.send(request).await.map_err(|error| match error {
+                SendError::Refused(response) => AmiError::ActionFailed { response },
+                error => error.into(),
+            })?;
+        }
+        Ok(())
+    }
+
     async fn open(&self, host: &str, port: u16) -> Result<(Reader, Writer), AmiError> {
         let stream = TcpStream::connect((host, port)).await?;
         #[cfg(feature = "tls")]
-        let tls = self.tls.lock().unwrap().clone();
+        let tls = self.settings.lock().unwrap().tls.clone();
         #[cfg(feature = "tls")]
         if let Some(tls) = tls {
             let stream = tls.handshake(stream, host).await?;
@@ -1184,6 +1276,8 @@ async fn read_messages(reader: Reader, dispatch_tx: mpsc::Sender<String>) -> Str
 fn spawn_dispatcher_task(
     inner_arc: Arc<Mutex<InnerManager>>,
     connection_id: u64,
+    // The action whose success makes the connection ready.
+    ready_id: &'static str,
     mut dispatch_rx: mpsc::Receiver<String>,
     dispatched: CancellationToken,
 ) -> JoinHandle<()> {
@@ -1201,7 +1295,7 @@ fn spawn_dispatcher_task(
                         if let Some(responder) = responder.filter(|tx| !tx.is_closed()) {
                             match AmiResponse::deserialize(&value_msg) {
                                 Ok(resp) => {
-                                    if action_id == LOGIN_ID && resp.is_success() {
+                                    if action_id == ready_id && resp.is_success() {
                                         inner.announce_connection(connection_id);
                                     }
                                     let _ = responder.send(Ok(resp));
@@ -1782,7 +1876,7 @@ mod tests {
 
     fn spawn_test_dispatcher(inner: Arc<Mutex<InnerManager>>) -> mpsc::Sender<String> {
         let (dispatch_tx, dispatch_rx) = mpsc::channel::<String>(64);
-        spawn_dispatcher_task(inner, 1, dispatch_rx, CancellationToken::new());
+        spawn_dispatcher_task(inner, 1, LOGIN_ID, dispatch_rx, CancellationToken::new());
         dispatch_tx
     }
 
@@ -3009,5 +3103,139 @@ mod tests {
         drop(server);
         let updates = read_updates(&mut updates).await;
         assert_eq!(update_names(&updates), ["disconnected"]);
+    }
+
+    /// Answers each action with `respond`, which receives its text without the
+    /// `ActionID`. Returns the actions after `count` of them.
+    async fn serve_actions(
+        listener: &tokio::net::TcpListener,
+        count: usize,
+        respond: impl Fn(&str) -> &'static str,
+    ) -> (Vec<String>, BufReader<TcpStream>) {
+        let mut server = BufReader::new(listener.accept().await.unwrap().0);
+        let mut actions = Vec::new();
+        while actions.len() < count {
+            let mut action = String::new();
+            let mut id = String::new();
+            loop {
+                let mut line = String::new();
+                let read = timeout(Duration::from_secs(2), server.read_line(&mut line));
+                if read.await.expect("no action").unwrap() == 0 {
+                    return (actions, server);
+                }
+                match line.strip_prefix("ActionID: ") {
+                    _ if line == "\r\n" => break,
+                    Some(value) => id = value.to_string(),
+                    None => action.push_str(&line.replace("\r\n", "|")),
+                }
+            }
+            let response = format!("Response: {}\r\nActionID: {id}\r\n", respond(&action));
+            server.write_all(response.as_bytes()).await.unwrap();
+            actions.push(action);
+        }
+        (actions, server)
+    }
+
+    #[tokio::test]
+    async fn test_filter_is_set_before_the_events_of_each_connection() {
+        let (listener, options) = fake_server().await;
+        let mut other = Manager::new();
+        let _manager = other
+            .clone()
+            .with_event_filter(EventFilter::only(["Hangup"]));
+        let mut updates = other.messages_stream().await;
+        for _ in 0..2 {
+            let (login, (actions, _server)) = tokio::join!(
+                other.connect_and_login(options.clone()),
+                serve_actions(&listener, 3, |_| "Success")
+            );
+            login.unwrap();
+            assert!(actions[0].contains("|Events: off|"), "{actions:?}");
+            assert!(actions[1].starts_with("Action: Filter|"), "{actions:?}");
+            assert_eq!(actions[2], "Action: Events|EventMask: on|");
+        }
+        let updates = read_updates(&mut updates).await;
+        assert_eq!(update_names(&updates)[0], "connected");
+    }
+
+    #[tokio::test]
+    async fn test_connected_comes_when_the_events_start() {
+        let (listener, options) = fake_server().await;
+        let mut manager = Manager::new().with_event_filter(EventFilter::except(["VarSet"]));
+        let mut updates = manager.messages_stream().await;
+        let login = tokio::spawn(async move {
+            manager.connect_and_login(options).await.unwrap();
+            manager
+        });
+        // Leaves the last action without an answer.
+        let (_, mut server) = serve_actions(&listener, 2, |_| "Success").await;
+        assert_eq!(read_updates(&mut updates).await, []);
+
+        let mut action = String::new();
+        while !action.ends_with("\r\n\r\n") {
+            server.read_line(&mut action).await.unwrap();
+        }
+        let id = action.split_once("ActionID: ").unwrap().1;
+        let response = format!("Response: Success\r\nActionID: {id}Event: First\r\n\r\n");
+        server.write_all(response.as_bytes()).await.unwrap();
+        let updates = read_updates(&mut updates).await;
+        assert_eq!(update_names(&updates), ["connected", "First"]);
+        assert!(login.await.unwrap().is_authenticated().await);
+    }
+
+    #[tokio::test]
+    async fn test_connection_without_events_does_not_ask_for_them() {
+        let (listener, options) = fake_server().await;
+        let mut manager = Manager::new().with_event_filter(EventFilter::none());
+        let mut updates = manager.messages_stream().await;
+        let (login, (actions, _server)) = tokio::join!(
+            manager.connect_and_login(options),
+            serve_actions(&listener, 1, |_| "Success")
+        );
+        login.unwrap();
+        assert!(actions[0].contains("|Events: off|"), "{actions:?}");
+        assert_eq!(read_updates(&mut updates).await, [Update::Connected]);
+    }
+
+    #[tokio::test]
+    async fn test_refused_filter_fails_the_connection() {
+        let (listener, options) = fake_server().await;
+        let mut manager = Manager::new().with_event_filter(EventFilter::only(["Hangup"]));
+        let mut updates = manager.messages_stream().await;
+        let respond = |action: &str| match action.starts_with("Action: Filter") {
+            true => "Error\r\nMessage: Permission denied",
+            false => "Success",
+        };
+        let (login, (actions, _)) = tokio::join!(
+            manager.connect_and_login(options),
+            serve_actions(&listener, 3, respond)
+        );
+        match login {
+            Err(AmiError::ActionFailed { response }) => {
+                assert_eq!(response.message.as_deref(), Some("Permission denied"));
+            }
+            result => panic!("unexpected result: {result:?}"),
+        }
+        // The connection is closed, without asking for the events.
+        assert_eq!(actions.len(), 2, "{actions:?}");
+        assert!(!manager.is_authenticated().await);
+        assert_eq!(read_updates(&mut updates).await, []);
+    }
+
+    #[test]
+    fn test_debug_output_of_a_login_does_not_have_the_password() {
+        let login = AmiAction::Login {
+            username: "admin".to_string(),
+            secret: "test".to_string(),
+            events: None,
+            action_id: None,
+        };
+        let request = ActionRequest::from(login.clone());
+        for output in [format!("{login:?}"), format!("{request:?}")] {
+            assert!(output.contains("admin"), "{output}");
+            assert!(!output.contains("test"), "{output}");
+        }
+        let ping = AmiAction::Ping { action_id: None };
+        assert_eq!(format!("{ping:?}"), "Ping { action_id: None }");
     }
 }

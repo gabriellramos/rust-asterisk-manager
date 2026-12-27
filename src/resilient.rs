@@ -54,7 +54,9 @@
 
 #[cfg(feature = "tls")]
 use crate::TlsOptions;
-use crate::{AmiError, AmiEvent, Broadcast, Manager, ManagerOptions, Subscription, Update};
+use crate::{
+    AmiError, AmiEvent, Broadcast, EventFilter, Manager, ManagerOptions, Subscription, Update,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -246,6 +248,7 @@ impl Default for Backoff {
 pub struct ResilientBuilder {
     options: ResilientOptions,
     backoff: Option<Backoff>,
+    filter: Option<EventFilter>,
     #[cfg(feature = "tls")]
     tls: Option<TlsOptions>,
 }
@@ -255,6 +258,7 @@ impl ResilientBuilder {
         Self {
             options,
             backoff: None,
+            filter: None,
             #[cfg(feature = "tls")]
             tls: None,
         }
@@ -263,6 +267,12 @@ impl ResilientBuilder {
     /// Waits longer after each failed reconnection.
     pub fn backoff(mut self, backoff: Backoff) -> Self {
         self.backoff = Some(backoff);
+        self
+    }
+
+    /// Chooses which events the server sends, also after each reconnection.
+    pub fn event_filter(mut self, filter: EventFilter) -> Self {
+        self.filter = Some(filter);
         self
     }
 
@@ -346,6 +356,9 @@ async fn connect<T: Broadcast>(
 ) -> Result<(Manager, Subscription<T>), AmiError> {
     let options = builder.options.clone();
     let mut manager = Manager::new_with_buffer(options.buffer_size);
+    if let Some(filter) = &builder.filter {
+        manager = manager.with_event_filter(filter.clone());
+    }
     #[cfg(feature = "tls")]
     if let Some(tls) = &builder.tls {
         manager = manager.with_tls(tls.clone());

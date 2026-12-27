@@ -47,12 +47,29 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 /// let request = ActionRequest::from(AmiAction::Ping { action_id: None })
 ///     .timeout(Duration::from_secs(2));
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[must_use = "a request does nothing until it is sent"]
 pub struct ActionRequest {
     action: String,
     headers: Vec<(String, String)>,
     pub(crate) timeout: Duration,
+}
+
+impl std::fmt::Debug for ActionRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let hide = |(name, value): &(String, String)| match name.to_ascii_lowercase().as_str() {
+            "secret" | "password" => (name.clone(), "[hidden]".to_string()),
+            _ => (name.clone(), value.clone()),
+        };
+        f.debug_struct("ActionRequest")
+            .field("action", &self.action)
+            .field(
+                "headers",
+                &self.headers.iter().map(hide).collect::<Vec<_>>(),
+            )
+            .field("timeout", &self.timeout)
+            .finish()
+    }
 }
 
 impl ActionRequest {
