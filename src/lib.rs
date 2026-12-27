@@ -653,6 +653,15 @@ struct Subscription<T> {
     _in_use: Arc<InUse>,
 }
 
+impl Subscription<Update> {
+    fn into_updates(self) -> impl Stream<Item = Update> + Send + Unpin {
+        tokio_stream::StreamExt::map(self, |item| match item {
+            Ok(update) => update,
+            Err(BroadcastStreamRecvError::Lagged(count)) => Update::Missed(count),
+        })
+    }
+}
+
 impl<T: Broadcast> Stream for Subscription<T> {
     type Item = Result<T, BroadcastStreamRecvError>;
 
@@ -802,6 +811,8 @@ impl Manager {
             inner.logged_in_connection = Some(connection_id);
         } else {
             inner.write_tx = None;
+            // It may still be set for a connection that this one replaced.
+            inner.authenticated = false;
         }
         result
     }
@@ -1022,11 +1033,7 @@ impl Manager {
     /// `all_events_stream` drops. If the manager is already connected, it starts
     /// without an [`Update::Connected`].
     pub async fn messages_stream(&self) -> impl Stream<Item = Update> + Send + Unpin {
-        let updates = self.subscribe::<Update>().await;
-        tokio_stream::StreamExt::map(updates, |item| match item {
-            Ok(update) => update,
-            Err(BroadcastStreamRecvError::Lagged(count)) => Update::Missed(count),
-        })
+        self.subscribe::<Update>().await.into_updates()
     }
 
     async fn subscribe<T: Broadcast>(&self) -> Subscription<T> {
@@ -1177,6 +1184,11 @@ impl Manager {
                                 }
                             }
                             let Some(manager) = weak_manager.upgrade() else { break };
+                            if manager.is_authenticated().await {
+                                // The application connected in the meantime.
+                                failures = 0;
+                                continue;
+                            }
                             log::debug!(
                                 "[{}] Watchdog attempting reconnection to '{}'@{}:{}...",
                                 instance_id,
@@ -1199,14 +1211,22 @@ impl Manager {
                                     );
                                     failures = failures.saturating_add(1);
                                     if backoff.as_ref().is_some_and(|b| b.gives_up_after(failures)) {
+                                        let inner = manager.inner.lock().await;
+                                        if token.is_cancelled() || inner.authenticated {
+                                            // Not because of the limit, or connected meanwhile.
+                                            continue;
+                                        }
                                         log::error!(
                                             "[{instance_id}] Watchdog giving up after {failures} attempts: {e}"
                                         );
+                                        let reason = e.to_string();
+                                        inner.send_update(|| Update::GaveUp { reason });
                                         break;
                                     }
                                 }
                             }
                         } else {
+                            failures = 0;
                             log::trace!("[{instance_id}] Watchdog tick: already authenticated; no action taken");
                         }
                     }
@@ -3000,7 +3020,9 @@ mod tests {
         assert_eq!(read_late(events).await, ["lost"]);
     }
 
-    async fn read_updates(updates: &mut (impl Stream<Item = Update> + Unpin)) -> Vec<Update> {
+    pub(crate) async fn read_updates(
+        updates: &mut (impl Stream<Item = Update> + Unpin),
+    ) -> Vec<Update> {
         let mut seen = Vec::new();
         while let Ok(Some(update)) = timeout(Duration::from_millis(300), updates.next()).await {
             seen.push(update);
@@ -3079,12 +3101,13 @@ mod tests {
         assert_eq!(read_updates(&mut updates).await, []);
     }
 
-    fn update_names(updates: &[Update]) -> Vec<&str> {
+    pub(crate) fn update_names(updates: &[Update]) -> Vec<&str> {
         let name = |update| match update {
             &Update::Connected => "connected",
             Update::Message(message) => message.name(),
             Update::Disconnected { .. } => "disconnected",
             Update::Missed(_) => "missed",
+            Update::GaveUp { .. } => "gave up",
         };
         updates.iter().map(name).collect()
     }
@@ -3127,7 +3150,7 @@ mod tests {
 
     /// Reads `count` actions, or until the end, and answers each with `respond`,
     /// which receives its text without the `ActionID`. Returns the actions.
-    async fn answer_actions(
+    pub(crate) async fn answer_actions(
         server: &mut BufReader<TcpStream>,
         count: usize,
         respond: impl Fn(&str) -> &'static str,
@@ -3321,5 +3344,19 @@ mod tests {
             matches!(result, Err(AmiError::ConnectionClosed)),
             "{result:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_refused_login_replaces_the_connection() {
+        let (listener, options) = fake_server().await;
+        let mut manager = Manager::new();
+        for (answer, is_accepted) in [("Success", true), ("Error", false)] {
+            let (login, _server) = tokio::join!(
+                manager.connect_and_login(options.clone()),
+                serve_actions(&listener, 1, move |_| answer)
+            );
+            assert_eq!(login.is_ok(), is_accepted);
+            assert_eq!(manager.is_authenticated().await, is_accepted);
+        }
     }
 }

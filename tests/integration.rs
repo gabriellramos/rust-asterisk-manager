@@ -540,9 +540,16 @@ async fn caller_events<E: std::fmt::Debug>(
     let mut found = HashMap::new();
     wait_for(events, |event| {
         if let AmiEvent::UnknownEvent { event_type, fields } = event {
-            if types.contains(&event_type.as_str())
-                && fields.get("Uniqueid").map(String::as_str) == Some(caller)
-            {
+            // When the caller hangs up, its channel may no longer exist, and then
+            // `AgentComplete` only has the one of the agent.
+            let agent = found
+                .get("AgentConnect")
+                .and_then(|fields: &HashMap<_, _>| fields.get("DestUniqueid"));
+            let is_same_call = match fields.get("Uniqueid") {
+                Some(id) => id == caller,
+                None => agent.is_some() && fields.get("DestUniqueid") == agent,
+            };
+            if is_same_call && types.contains(&event_type.as_str()) {
                 found
                     .entry(event_type.clone())
                     .or_insert_with(|| fields.clone());
@@ -1534,6 +1541,40 @@ async fn filter_that_the_server_refuses_fails_the_login() {
         result => panic!("unexpected result: {result:?}"),
     }
     assert!(!manager.is_authenticated().await);
+}
+
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn state_is_queried_in_the_connection_of_the_messages() {
+    let proxy = Proxy::start().await;
+    let builder = ResilientBuilder::new(proxy.resilient_options()).backoff(short_backoff());
+    let (manager, mut updates) = builder.connect_with_messages().await.unwrap();
+
+    for _ in 0..2 {
+        let connected = async { while updates.next().await != Some(Update::Connected) {} };
+        let result = timeout(RECOVERY_TIMEOUT, connected).await;
+        result.expect("did not connect");
+        assert_eq!(proxy.connections.load(Ordering::SeqCst), 1);
+        let queues = manager.send(ActionRequest::new("QueueStatus")).await;
+        assert!(!collected_event_types(&queues.unwrap()).is_empty());
+
+        // The events of its own actions also arrive.
+        let name = &unique_id();
+        let event = ActionRequest::new("UserEvent").header("UserEvent", name);
+        manager.send(event).await.unwrap();
+        wait_for_message(&mut updates, |message| {
+            (message.get("UserEvent") == Some(name)).then_some(())
+        })
+        .await;
+
+        proxy.set(Network::Down);
+        sleep(Duration::from_millis(300)).await;
+        proxy.set(Network::Up);
+    }
+
+    drop(updates);
+    drop(manager);
+    wait_until_closed(&proxy).await;
 }
 
 #[cfg(feature = "tls")]
