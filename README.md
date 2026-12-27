@@ -303,8 +303,11 @@ while let Some(update) = updates.next().await {
             // [["Event","Hangup"],["Channel","PJSIP/100-00000001"], ...]
             publish(serde_json::to_string(&message)?).await;
         }
-        Update::Disconnected { reason } => log::warn!("disconnected: {reason}"),
-        Update::Missed(count) => log::error!("{count} updates lost"),
+        Update::Disconnected { reason, .. } => log::warn!("disconnected: {reason}"),
+        Update::Missed(count) => {
+            log::error!("{count} updates lost");
+            query_current_state().await;
+        }
         _ => {} // Later versions may have more
     }
 }

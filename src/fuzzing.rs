@@ -33,12 +33,11 @@ pub fn incoming_message(data: &[u8]) {
     }
 }
 
-/// A message has every value of every header that the parser finds, and its JSON
-/// can be read back.
+/// A message has every value of every header that the parser finds, its JSON can be
+/// read back, and it converts to the same event.
 fn complete_message(text: &str) {
     for block in text.split_inclusive("\r\n\r\n") {
         let message = AmiMessage::parse(block);
-        let _ = message.event();
         let json = serde_json::to_string(&message).unwrap();
         assert_eq!(serde_json::from_str::<AmiMessage>(&json).unwrap(), message);
 
@@ -55,6 +54,13 @@ fn complete_message(text: &str) {
                 for value in expected {
                     assert!(found.any(|found| found == value), "lost {name:?}: {value}");
                 }
+            }
+            // The parser drops an empty header only when it is the last line.
+            let last = message.headers().last();
+            if last.is_some_and(|(_, value)| !value.trim().is_empty()) {
+                let json = |event| serde_json::to_value::<AmiEvent>(event).unwrap();
+                let expected = AmiEvent::deserialize(parsed).ok().map(json);
+                assert_eq!(message.event().ok().map(json), expected);
             }
         }
     }

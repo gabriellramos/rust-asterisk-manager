@@ -100,7 +100,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::task::{Context, Poll};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -449,9 +449,11 @@ struct InnerManager {
     write_tx: Option<mpsc::Sender<Outgoing>>,
     /// Channel for receiving raw AMI messages
     event_broadcaster: broadcast::Sender<AmiEvent>,
-    /// Channel for the streams of messages
-    update_broadcaster: broadcast::Sender<Update>,
-    /// The connection of the last `Update::Connected`, until its loss is reported.
+    /// Channel for the streams of messages, created for the first one
+    update_broadcaster: OnceLock<broadcast::Sender<Update>>,
+    buffer_size: usize,
+    /// The connection of the last `Update::Connected`, until its
+    /// `Update::Disconnected`.
     announced_connection: Option<u64>,
     /// Responders mapped for each action ID
     pending_responses: HashMap<String, oneshot::Sender<Result<AmiResponse, AmiError>>>,
@@ -469,6 +471,31 @@ struct InnerManager {
     watchdog_token: Option<CancellationToken>,
     /// Unique identifier for this manager instance (for logging)
     instance_id: String,
+}
+
+impl InnerManager {
+    fn send_update(&self, update: impl FnOnce() -> Update) {
+        let channel = self.update_broadcaster.get();
+        if let Some(channel) = channel.filter(|channel| channel.receiver_count() > 0) {
+            let _ = channel.send(update());
+        }
+    }
+
+    /// Tells the streams of messages about a login, before the messages that follow.
+    fn announce_connection(&mut self, connection_id: u64) {
+        if connection_id > self.lost_connection {
+            self.announce_loss("Replaced by another login");
+            self.announced_connection = Some(connection_id);
+            self.send_update(|| Update::Connected);
+        }
+    }
+
+    fn announce_loss(&mut self, reason: &str) {
+        if self.announced_connection.take().is_some() {
+            let reason = reason.to_string();
+            self.send_update(|| Update::Disconnected { reason });
+        }
+    }
 }
 
 /// An AMI connection.
@@ -551,7 +578,9 @@ impl Broadcast for AmiEvent {
 
 impl Broadcast for Update {
     fn channel(inner: &InnerManager) -> &broadcast::Sender<Self> {
-        &inner.update_broadcaster
+        inner
+            .update_broadcaster
+            .get_or_init(|| broadcast::channel(inner.buffer_size).0)
     }
 
     fn loss(&self) -> Option<&str> {
@@ -592,14 +621,14 @@ impl Manager {
 
     pub fn new_with_buffer(buffer_size: usize) -> Self {
         let (event_tx, _) = broadcast::channel(buffer_size);
-        let (update_tx, _) = broadcast::channel(buffer_size);
         let instance_id = Uuid::new_v4().to_string()[..8].to_string();
         log::debug!("Creating new Manager instance [{instance_id}]");
         let inner = InnerManager {
             authenticated: false,
             write_tx: None,
             event_broadcaster: event_tx,
-            update_broadcaster: update_tx,
+            update_broadcaster: OnceLock::new(),
+            buffer_size,
             announced_connection: None,
             pending_responses: HashMap::new(),
             connection_id: 0,
@@ -742,11 +771,7 @@ impl Manager {
             inner.write_tx = None;
         }
         if inner.announced_connection == Some(connection_id) {
-            inner.announced_connection = None;
-            let reason = error.clone();
-            let _ = inner
-                .update_broadcaster
-                .send(Update::Disconnected { reason });
+            inner.announce_loss(&error);
         }
         if inner.logged_in_connection == Some(connection_id) {
             inner.logged_in_connection = None;
@@ -882,7 +907,8 @@ impl Manager {
     /// the server sent them, and with [updates](Update) about the connection.
     ///
     /// It also has the events that lack a header of their type, which
-    /// `all_events_stream` drops.
+    /// `all_events_stream` drops. If the manager is already connected, it starts
+    /// without an [`Update::Connected`].
     pub async fn messages_stream(&self) -> impl Stream<Item = Update> + Send + Unpin {
         let updates = self.subscribe::<Update>().await;
         tokio_stream::StreamExt::map(updates, |item| match item {
@@ -1176,7 +1202,7 @@ fn spawn_dispatcher_task(
                             match AmiResponse::deserialize(&value_msg) {
                                 Ok(resp) => {
                                     if action_id == LOGIN_ID && resp.is_success() {
-                                        announce_connection(&mut inner, connection_id);
+                                        inner.announce_connection(connection_id);
                                     }
                                     let _ = responder.send(Ok(resp));
                                 }
@@ -1206,22 +1232,13 @@ fn spawn_dispatcher_task(
     })
 }
 
-/// Tells the streams of messages about a login, before the messages that follow.
-fn announce_connection(inner: &mut InnerManager, connection_id: u64) {
-    if connection_id > inner.lost_connection {
-        inner.announced_connection = Some(connection_id);
-        let _ = inner.update_broadcaster.send(Update::Connected);
-    }
-}
-
 fn broadcast_event(inner: &InnerManager, connection_id: u64, message: &Value, block: &str) {
     if connection_id <= inner.lost_connection {
         log::debug!("Dropped an event of a connection declared lost");
         return;
     }
-    if inner.update_broadcaster.receiver_count() > 0 {
-        let message = AmiMessage::parse(block);
-        let _ = inner.update_broadcaster.send(Update::Message(message));
+    if inner.announced_connection == Some(connection_id) {
+        inner.send_update(|| Update::Message(AmiMessage::parse(block)));
     }
     match AmiEvent::deserialize(message) {
         Ok(event) => {
@@ -2946,5 +2963,51 @@ mod tests {
         let (login, ()) = tokio::join!(manager.connect_and_login(options), serve);
         assert!(login.is_err());
         assert_eq!(read_updates(&mut updates).await, []);
+    }
+
+    fn update_names(updates: &[Update]) -> Vec<&str> {
+        let name = |update| match update {
+            &Update::Connected => "connected",
+            Update::Message(message) => message.name(),
+            Update::Disconnected { .. } => "disconnected",
+            Update::Missed(_) => "missed",
+        };
+        updates.iter().map(name).collect()
+    }
+
+    #[tokio::test]
+    async fn test_second_login_ends_the_updates_of_the_first_connection() {
+        let (listener, options) = fake_server().await;
+        let mut manager = Manager::new();
+        let mut updates = manager.messages_stream().await;
+        let mut servers = Vec::new();
+        for _ in 0..2 {
+            let login = manager.connect_and_login(options.clone());
+            let (login, server) = tokio::join!(login, accept_login(&listener));
+            login.unwrap();
+            servers.push(server);
+        }
+        for (server, name) in servers.iter_mut().zip(["Old", "New"]) {
+            let event = format!("Event: {name}\r\n\r\n");
+            let _ = server.write_all(event.as_bytes()).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(servers);
+
+        let updates = read_updates(&mut updates).await;
+        let first = ["connected", "disconnected"];
+        let second = ["connected", "New", "disconnected"];
+        assert_eq!(update_names(&updates), [&first[..], &second].concat());
+    }
+
+    #[tokio::test]
+    async fn test_loss_declared_by_the_heartbeat_ends_the_updates() {
+        let (manager, mut server) = connect_to_fake_server().await;
+        let mut updates = manager.messages_stream().await;
+        manager.connection_lost(1, "test".to_string()).await;
+        send_numbered_events(&mut server, 3).await;
+        drop(server);
+        let updates = read_updates(&mut updates).await;
+        assert_eq!(update_names(&updates), ["disconnected"]);
     }
 }

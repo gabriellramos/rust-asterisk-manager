@@ -300,13 +300,13 @@ impl ResilientBuilder {
     /// [`Backoff`] has a limit of attempts.
     pub async fn messages_stream(
         &self,
-    ) -> Result<impl Stream<Item = Result<Update, AmiError>>, AmiError> {
+    ) -> Result<impl Stream<Item = Result<Update, AmiError>> + Send, AmiError> {
         self.infinite_stream().await
     }
 
     async fn infinite_stream<T: Broadcast>(
         &self,
-    ) -> Result<impl Stream<Item = Result<T, AmiError>>, AmiError> {
+    ) -> Result<impl Stream<Item = Result<T, AmiError>> + Send, AmiError> {
         // The stream reconnects with a new manager, so a watchdog would only add
         // a second connection.
         let mut builder = self.clone();
@@ -426,7 +426,7 @@ fn create_infinite_stream<T: Broadcast>(
     manager: Manager,
     mut items: Subscription<T>,
     builder: ResilientBuilder,
-) -> impl Stream<Item = Result<T, AmiError>> {
+) -> impl Stream<Item = Result<T, AmiError>> + Send {
     async_stream::stream! {
         let options = &builder.options;
         // Generate a unique ID for this stream instance to track lifecycle
@@ -836,6 +836,8 @@ mod tests {
             enable_heartbeat: false,
             ..Default::default()
         });
+        let message_read = Arc::new(tokio::sync::Notify::new());
+        let close = message_read.clone();
         let serve = tokio::spawn(async move {
             for name in ["First", "Second"] {
                 let mut server = crate::tests::accept_login(&listener).await;
@@ -844,7 +846,7 @@ mod tests {
                     .await
                     .unwrap();
                 // Closing it during the login is an error of the login.
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                close.notified().await;
             }
         });
         let mut stream = Box::pin(builder.messages_stream().await.unwrap());
@@ -853,7 +855,10 @@ mod tests {
             let update = tokio::time::timeout(Duration::from_secs(1), stream.next()).await;
             seen.push(match update.expect("no update").unwrap().unwrap() {
                 Update::Connected => "connected".to_string(),
-                Update::Message(message) => message.name().to_string(),
+                Update::Message(message) => {
+                    message_read.notify_one();
+                    message.name().to_string()
+                }
                 Update::Disconnected { .. } => "disconnected".to_string(),
                 Update::Missed(_) => "missed".to_string(),
             });
@@ -862,5 +867,22 @@ mod tests {
         let second = ["connected", "Second", "disconnected"];
         assert_eq!(seen, [first, second].concat());
         serve.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_messages_stream_tells_how_many_updates_were_missed() {
+        let manager = Manager::new_with_buffer(4);
+        let items = manager.subscribe().await;
+        let builder = ResilientBuilder::new(ResilientOptions::default());
+        let mut stream = Box::pin(create_infinite_stream(manager.clone(), items, builder));
+        {
+            let mut inner = manager.inner.lock().await;
+            for connection_id in 1..=3 {
+                inner.announce_connection(connection_id);
+            }
+        }
+        // Three connections, and the end of the first two.
+        let first = tokio::time::timeout(Duration::from_secs(1), stream.next()).await;
+        assert!(matches!(first, Ok(Some(Ok(Update::Missed(1))))));
     }
 }
