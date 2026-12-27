@@ -1,0 +1,6 @@
+Event: PeerStatus
+Privilege: system,all
+ChannelType: PJSIP
+Peer: PJSIP/100
+PeerStatus: Reachable
+

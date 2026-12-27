@@ -1,0 +1,14 @@
+Response: Success
+ActionID: 3
+EventList: start
+Message: Queue status will follow
+
+Event: QueueParams
+ActionID: 3
+Queue: sales
+
+Event: QueueStatusComplete
+ActionID: 3
+EventList: Complete
+ListItems: 1
+

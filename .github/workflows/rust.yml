@@ -78,6 +78,32 @@ jobs:
         if: failure()
         run: docker compose logs --tail 300
 
+  fuzz:
+    # Feeds random input to the parser and to the serializer. The weekly run
+    # looks for longer.
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [incoming_message, outgoing_action]
+    env:
+      SECONDS_TO_RUN: ${{ github.event_name == 'schedule' && 1200 || 60 }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - run: rustup toolchain install nightly --profile minimal
+      # The installed cargo-fuzz builds for musl by default, which does not work
+      # with the sanitizers.
+      - run: |
+          mkdir -p "fuzz/corpus/$TARGET" "fuzz/seeds/$TARGET"
+          cargo +nightly fuzz run --target x86_64-unknown-linux-gnu \
+              "$TARGET" "fuzz/corpus/$TARGET" "fuzz/seeds/$TARGET" -- \
+              -dict=fuzz/ami.dict -max_len=2048 "-max_total_time=$SECONDS_TO_RUN"
+        env:
+          TARGET: ${{ matrix.target }}
+
   msrv:
     # Builds the library with the oldest Rust that it supports, and the newest
     # dependencies that support it.

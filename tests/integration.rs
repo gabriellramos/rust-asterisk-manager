@@ -85,16 +85,20 @@ async fn wait_for<T, E: std::fmt::Debug>(
     events: &mut (impl Stream<Item = Result<AmiEvent, E>> + Unpin),
     mut select: impl FnMut(&AmiEvent) -> Option<T>,
 ) -> T {
-    timeout(EVENT_TIMEOUT, async {
+    let mut seen = Vec::new();
+    let search = async {
         loop {
             let event = events.next().await.expect("stream ended").expect("lagged");
             if let Some(value) = select(&event) {
                 return value;
             }
+            seen.push(event);
         }
-    })
-    .await
-    .expect("expected event did not arrive")
+    };
+    match timeout(EVENT_TIMEOUT, search).await {
+        Ok(value) => value,
+        Err(_) => panic!("expected event did not arrive, only these: {seen:#?}"),
+    }
 }
 
 fn unknown<'a>(event: &'a AmiEvent, name: &str) -> Option<&'a HashMap<String, String>> {

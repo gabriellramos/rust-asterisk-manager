@@ -1,0 +1,28 @@
+[package]
+name = "asterisk-manager-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+asterisk-manager = { path = ".." }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "incoming_message"
+path = "fuzz_targets/incoming_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "outgoing_action"
+path = "fuzz_targets/outgoing_action.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

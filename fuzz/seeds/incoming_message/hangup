@@ -1,0 +1,6 @@
+Event: Hangup
+Channel: PJSIP/100-00000001
+Uniqueid: 1798148118.7
+Cause: 16
+Cause-txt: Normal Clearing
+
