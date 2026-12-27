@@ -780,6 +780,10 @@ impl Manager {
     pub async fn all_events_stream(
         &self,
     ) -> impl Stream<Item = Result<AmiEvent, BroadcastStreamRecvError>> + Send + Unpin {
+        self.subscribe().await
+    }
+
+    async fn subscribe(&self) -> EventStream {
         let inner = self.inner.lock().await;
         EventStream {
             events: BroadcastStream::new(inner.event_broadcaster.subscribe()),
@@ -1091,6 +1095,7 @@ fn spawn_dispatcher_task(
 
 fn broadcast_event(inner: &InnerManager, connection_id: u64, message: &Value) {
     if connection_id <= inner.lost_connection {
+        log::debug!("Dropped an event of a connection declared lost");
         return;
     }
     match AmiEvent::deserialize(message) {
@@ -2620,8 +2625,7 @@ mod tests {
         ));
     }
 
-    /// A manager with a buffer of 64, and the server side of its connection.
-    async fn connect_to_fake_server() -> (Manager, TcpStream) {
+    pub(crate) async fn fake_server() -> (tokio::net::TcpListener, ManagerOptions) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let options = ManagerOptions {
             host: "127.0.0.1".to_string(),
@@ -2630,19 +2634,27 @@ mod tests {
             password: "test".to_string(),
             events: true,
         };
+        (listener, options)
+    }
+
+    pub(crate) async fn accept_login(listener: &tokio::net::TcpListener) -> TcpStream {
+        let mut server = BufReader::new(listener.accept().await.unwrap().0);
+        let mut line = String::new();
+        while line != "\r\n" {
+            line.clear();
+            server.read_line(&mut line).await.unwrap();
+        }
+        let response = "Response: Success\r\nActionID: rust-ami-login\r\n\r\n";
+        server.write_all(response.as_bytes()).await.unwrap();
+        server.into_inner()
+    }
+
+    /// A manager with a buffer of 64, and the server side of its connection.
+    async fn connect_to_fake_server() -> (Manager, TcpStream) {
+        let (listener, options) = fake_server().await;
         let mut manager = Manager::new_with_buffer(64);
-        let accept_login = async {
-            let mut server = BufReader::new(listener.accept().await.unwrap().0);
-            let mut line = String::new();
-            while line != "\r\n" {
-                line.clear();
-                server.read_line(&mut line).await.unwrap();
-            }
-            let response = "Response: Success\r\nActionID: rust-ami-login\r\n\r\n";
-            server.write_all(response.as_bytes()).await.unwrap();
-            server.into_inner()
-        };
-        let (login, server) = tokio::join!(manager.connect_and_login(options), accept_login);
+        let (login, server) =
+            tokio::join!(manager.connect_and_login(options), accept_login(&listener));
         login.unwrap();
         (manager, server)
     }
@@ -2675,6 +2687,9 @@ mod tests {
         let events = manager.all_events_stream().await;
         send_numbered_events(&mut server, 900).await;
         drop(server);
+        while manager.is_authenticated().await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
 
         let mut expected: Vec<_> = (838..=900).map(|n| n.to_string()).collect();
         expected.push("lost".to_string());
