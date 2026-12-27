@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.1] - 2026-12-27
+
+### Fixed
+
+-   An infinite stream could miss the loss of the connection, and then never reconnected. It happened when it was read too slowly, or when the connection was lost before the first read. The stream now has every event since the login, and `InternalConnectionLost` is always the last event of a connection: the ones that arrive after the heartbeat has declared it lost are dropped. ([#50](https://github.com/gabriellramos/rust-asterisk-manager/issues/50))
+-   When the events of an infinite stream were read too slowly for its buffer, the stream also discarded the ones still in the buffer. Now only what does not fit is lost, with a warning in the log. ([#50](https://github.com/gabriellramos/rust-asterisk-manager/issues/50))
+
 ## [2.2.0] - 2026-12-26
 
 ### Added
