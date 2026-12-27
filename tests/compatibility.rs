@@ -121,7 +121,11 @@ async fn types_keep_their_auto_traits(options: ResilientOptions, mut manager: Ma
     shared(&manager.disconnect());
     shared(&manager.is_authenticated());
     shared(&manager.start_heartbeat());
+    shared(&manager.start_heartbeat_with_interval(1));
     shared(&manager.start_watchdog(options.manager_options.clone()));
+    let watchdog = manager.start_watchdog_with_interval(options.manager_options.clone(), 1);
+    shared(&watchdog);
+    drop(watchdog);
     let events = manager.all_events_stream();
     shared(&events);
     shared(&events.await);

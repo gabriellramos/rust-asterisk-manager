@@ -7,10 +7,11 @@
 //! curl -i http://127.0.0.1:8080
 //! ```
 //!
-//! Each line has an `id`, the same for the same event in every collector, so that the
-//! consumers can ignore duplicates. It needs `timestampevents = yes` in
-//! `manager.conf`. Without an `id`, the message is the answer to a query of the
-//! current state, made after each connection: it replaces what the consumers had.
+//! Each event has an `id`, the same in every collector of a server, so that the
+//! consumers can ignore duplicates. It needs `timestampevents = yes` in `manager.conf`,
+//! and the same `AMI_SERVER` in those collectors. The messages without an `id` belong
+//! to a connection: `FullyBooted`, after a login, and the answers to the queries of the
+//! current state, which have an `ActionID` and replace what the consumers had.
 //!
 //! Other variables: `AMI_SERVER`, a fixed name for the server (`AMI_HOST`),
 //! `AMI_PORT` (5038), `AMI_BUFFER_SIZE` (2048), `HEALTH_ADDRESS`
@@ -158,14 +159,17 @@ async fn query_state(manager: Manager, query: Arc<Notify>) {
 }
 
 /// The message with every header in order, `[["Event","Hangup"],["Cause","16"],...]`,
-/// its ID, and a key that keeps the events of a call together and in order.
+/// its ID, and a key for the call, so that a broker keeps its events in order. A call
+/// can get another key when it is transferred or joined with another one.
 fn record(server: &str, message: &AmiMessage) -> serde_json::Result<Value> {
     let body = serde_json::to_string(message)?;
     // The server writes the time once, so all the connections receive the same.
     let id = message
         .get("Timestamp")
         .map(|_| Uuid::new_v5(&Uuid::NAMESPACE_OID, format!("{server}{body}").as_bytes()));
-    let call = message.get("Linkedid").or(message.get("Uniqueid"));
+    let call = ["Linkedid", "DestLinkedid", "Uniqueid"]
+        .into_iter()
+        .find_map(|name| message.get(name));
     Ok(json!({
         "id": id.map(|id| id.to_string()),
         "key": format!("{server}/{}", call.unwrap_or_default()),

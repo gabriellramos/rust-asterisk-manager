@@ -336,7 +336,7 @@ let id = message
     .map(|_| Uuid::new_v5(&Uuid::NAMESPACE_OID, format!("{server}{json}").as_bytes()));
 ```
 
-The same event always has the same ID, and the consumer can ignore the ones that it already has. The answers of an action, such as `QueueStatus`, have no `Timestamp`: they are the current state, so replace the previous one instead.
+The same event always has the same ID, and the consumer can ignore the ones that it already has. Every collector of the same server must use the same `server`. The answers of an action, such as `QueueStatus`, have no `Timestamp`: they are the current state, so replace the previous one instead.
 
 This avoids duplicates, not losses: the server does not send again what happened without a connection. That is what `Update::Connected` and `Update::Missed` are for.
 
