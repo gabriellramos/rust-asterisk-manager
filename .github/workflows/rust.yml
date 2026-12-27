@@ -2,9 +2,9 @@ name: Rust
 
 on:
   push:
-    branches: ["master"]
+    branches: ["master", "2.2.x"]
   pull_request:
-    branches: ["master"]
+    branches: ["master", "2.2.x"]
   schedule:
     # Weekly, to catch breakage from new dependency, Rust or Asterisk releases.
     - cron: "17 5 * * 1"
