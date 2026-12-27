@@ -32,13 +32,16 @@ use std::time::{Duration, SystemTime};
 ///
 /// An optional field is `None` if the server did not send it, or sent something that is
 /// not valid for it.
+///
+/// The texts are the original ones. In the [`AmiMessage`], the names of the callers and
+/// the variables have a `\` before each quote, `?` and `\`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Event {
     Newchannel(ChannelEvent),
     Newstate(ChannelEvent),
     NewConnectedLine(ChannelEvent),
-    Hangup(Hangup),
+    Hangup(ChannelHangup),
     Hold(ChannelEvent),
     Unhold(ChannelEvent),
     /// A channel starts to call another one.
@@ -57,8 +60,9 @@ pub enum Event {
     BlindTransfer(Box<BlindTransfer>),
     AttendedTransfer(Box<AttendedTransfer>),
     QueueCallerJoin(QueueCaller),
-    /// The caller left the queue: an agent answered, or the caller gave up, which
-    /// `QueueCallerAbandon` says.
+    /// The caller left the queue, for any reason. An agent answered only if there is an
+    /// `AgentConnect` too, and the caller gave up if there is a `QueueCallerAbandon`. In
+    /// other cases, the queue ended the wait, for example by its timeout.
     QueueCallerLeave(QueueCaller),
     QueueCallerAbandon(QueueCallerAbandon),
     /// The queue calls an agent.
@@ -68,7 +72,7 @@ pub enum Event {
     /// The call with an agent ended.
     AgentComplete(AgentComplete),
     AgentRingNoAnswer(AgentRingNoAnswer),
-    /// The agent hung up while listening to the announcement, before the caller.
+    /// The agent hung up during the announcement, before talking to the caller.
     AgentDump(Agent),
     QueueMemberAdded(QueueMember),
     QueueMemberRemoved(QueueMember),
@@ -91,7 +95,8 @@ pub struct Channel {
     pub uniqueid: String,
     /// The `uniqueid` of the first channel of the call.
     pub linkedid: Option<String>,
-    /// The number of the state: 4 is ringing, 6 is up.
+    /// The number of the state: 5 is ringing, 6 is up. In 4, the other end rings, or
+    /// the channel is new.
     pub state: Option<u32>,
     /// Such as `Ringing` or `Up`.
     pub state_description: Option<String>,
@@ -104,7 +109,7 @@ pub struct Channel {
     pub context: Option<String>,
     pub extension: Option<String>,
     pub priority: Option<i32>,
-    /// The variables of `channelvars`, in `manager.conf`, with their names.
+    /// The names and the values of the variables of `channelvars`, in `manager.conf`.
     pub variables: Vec<(String, String)>,
 }
 
@@ -130,7 +135,7 @@ pub struct ChannelEvent {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct Hangup {
+pub struct ChannelHangup {
     pub channel: Channel,
     /// The Q.850 cause: 16 is a normal clearing, 17 is busy.
     pub cause: Option<u32>,
@@ -268,7 +273,8 @@ pub struct AgentConnect {
     pub agent: Option<Channel>,
     /// How long the caller waited.
     pub hold_time: Option<Duration>,
-    /// How long the agent took to answer, in whole seconds.
+    /// How long the agent took to answer, in whole seconds. The server says 0 if the
+    /// call of the queue to the agent has no timeout.
     pub ring_time: Option<Duration>,
 }
 
@@ -348,7 +354,7 @@ impl Event {
             "NewConnectedLine" => Self::NewConnectedLine(ChannelEvent::parse(message)?),
             "Hold" => Self::Hold(ChannelEvent::parse(message)?),
             "Unhold" => Self::Unhold(ChannelEvent::parse(message)?),
-            "Hangup" => Self::Hangup(Hangup {
+            "Hangup" => Self::Hangup(ChannelHangup {
                 channel: channel("")?,
                 cause: number(message, "Cause"),
                 cause_description: text("Cause-txt"),
@@ -450,8 +456,9 @@ impl Channel {
         let text = |name| text(message, &header(name));
         let variable = |variable: &str| {
             let (name, value) = variable.split_once('=')?;
-            Some((name.to_string(), value.to_string()))
+            Some((name.to_string(), unescape(value)))
         };
+        let name = |name| text(name).map(|value| unescape(&value));
         Some(Self {
             name: text("Channel")?,
             uniqueid: text("Uniqueid")?,
@@ -459,9 +466,9 @@ impl Channel {
             state: number(message, &header("ChannelState")),
             state_description: text("ChannelStateDesc"),
             caller_id_number: text("CallerIDNum"),
-            caller_id_name: text("CallerIDName"),
+            caller_id_name: name("CallerIDName"),
             connected_line_number: text("ConnectedLineNum"),
-            connected_line_name: text("ConnectedLineName"),
+            connected_line_name: name("ConnectedLineName"),
             language: text("Language"),
             account_code: text("AccountCode"),
             context: text("Context"),
@@ -502,7 +509,8 @@ impl Dial {
         Some(Self {
             caller: Channel::parse(message, ""),
             destination: Channel::parse(message, "Dest")?,
-            dial_string: text(message, "DialString"),
+            // The server says `unknown` if there is none.
+            dial_string: text(message, "DialString").filter(|value| value != "unknown"),
             status: text(message, "DialStatus"),
             forward: text(message, "Forward"),
         })
@@ -579,6 +587,33 @@ fn text(message: &AmiMessage, name: &str) -> Option<String> {
     let value = message.get(name)?;
     let known = !value.is_empty() && value != "<unknown>";
     known.then(|| value.to_string())
+}
+
+/// Undoes `ast_escape_c`, which the server uses only in some values.
+fn unescape(value: &str) -> String {
+    let mut text = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            text.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('a') => text.push('\x07'),
+            Some('b') => text.push('\x08'),
+            Some('f') => text.push('\x0c'),
+            Some('n') => text.push('\n'),
+            Some('r') => text.push('\r'),
+            Some('t') => text.push('\t'),
+            Some('v') => text.push('\x0b'),
+            Some(c @ ('\\' | '\'' | '"' | '?')) => text.push(c),
+            other => {
+                text.push('\\');
+                text.extend(other);
+            }
+        }
+    }
+    text
 }
 
 fn number<T: FromStr>(message: &AmiMessage, name: &str) -> Option<T> {
@@ -684,6 +719,165 @@ mod tests {
         assert_eq!(event.bridge.unwrap().uniqueid, "b1");
         assert_eq!(event.context.as_deref(), Some("sales"));
         assert_eq!(event.extension.as_deref(), Some("300"));
+    }
+
+    #[test]
+    fn test_names_and_variables_have_the_original_text() {
+        // As a real server sends them.
+        let text = r#"Event: Newchannel
+Channel: PJSIP/1
+Uniqueid: 1
+CallerIDName: O\'Brien\? \"x\"
+ConnectedLineName: a\\nb\tc\z\
+Exten: a\'b
+ChanVariable: FOO={\"a\":\"b\\c\"}
+
+"#;
+        let Event::Newchannel(event) = event(text) else {
+            panic!("no type");
+        };
+        let channel = event.channel;
+        assert_eq!(channel.caller_id_name.as_deref(), Some(r#"O'Brien? "x""#));
+        // What is not an escape stays.
+        let name = channel.connected_line_name;
+        assert_eq!(name.as_deref(), Some("a\\nb\tc\\z\\"));
+        assert_eq!(channel.extension.as_deref(), Some(r"a\'b"));
+        let variable = ("FOO".to_string(), r#"{"a":"b\c"}"#.to_string());
+        assert_eq!(channel.variables, [variable]);
+    }
+
+    #[test]
+    fn test_call_events_have_their_headers() {
+        let (caller, agent) = (channel("", "1"), channel("Dest", "2"));
+        let text = format!("Event: DialEnd\n{caller}{agent}Forward: Local/3\nDialStatus: BUSY\n\n");
+        let Event::DialEnd(dial) = event(&text) else {
+            panic!("no type");
+        };
+        assert_eq!(dial.caller.unwrap().uniqueid, "1");
+        assert_eq!(dial.destination.uniqueid, "2");
+        assert_eq!(dial.forward.as_deref(), Some("Local/3"));
+        assert_eq!(dial.status.as_deref(), Some("BUSY"));
+
+        for (header, expected) in [("100", Some("100")), ("unknown", None)] {
+            let text = format!("Event: DialBegin\n{agent}DialString: {header}\n\n");
+            let Event::DialBegin(dial) = event(&text) else {
+                panic!("no type");
+            };
+            assert_eq!((dial.dial_string.as_deref(), dial.caller), (expected, None));
+        }
+
+        let text = format!("Event: Hangup\n{caller}Cause: 17\nCause-txt: User busy\n\n");
+        let Event::Hangup(hangup) = event(&text) else {
+            panic!("no type");
+        };
+        assert_eq!(hangup.cause, Some(17));
+        assert_eq!(hangup.cause_description.as_deref(), Some("User busy"));
+
+        for (header, success) in [("Success", true), ("Failure", false)] {
+            let text = format!(
+                "Event: OriginateResponse\nActionID: 7\nResponse: {header}\n\
+                 Channel: PJSIP/1\nReason: 5\nUniqueid: <unknown>\n\n"
+            );
+            let Event::OriginateResponse(response) = event(&text) else {
+                panic!("no type");
+            };
+            assert_eq!(response.success, success);
+            assert_eq!(response.action_id.as_deref(), Some("7"));
+            assert_eq!((response.reason, response.uniqueid), (Some(5), None));
+        }
+
+        let bridge = "BridgeUniqueid: b\nBridgeType: basic\nBridgeTechnology: simple_bridge\n\
+                      BridgeCreator: c\nBridgeName: n\nBridgeNumChannels: 2\n";
+        let text = format!("Event: BridgeEnter\n{bridge}{caller}SwapUniqueid: 9\n\n");
+        let Event::BridgeEnter(entered) = event(&text) else {
+            panic!("no type");
+        };
+        assert_eq!(entered.swap_uniqueid.as_deref(), Some("9"));
+        let bridge = entered.bridge;
+        let texts = [
+            bridge.bridge_type,
+            bridge.technology,
+            bridge.creator,
+            bridge.name,
+        ];
+        let expected = ["basic", "simple_bridge", "c", "n"].map(|text| Some(text.to_string()));
+        assert_eq!(texts, expected);
+    }
+
+    #[test]
+    fn test_queue_events_have_their_headers() {
+        let (caller, agent) = (channel("", "1"), channel("Dest", "2"));
+        let queue = "Queue: sales\nPosition: 1\nOriginalPosition: 3\nCount: 4\nHoldTime: 5\n";
+        let Event::QueueCallerAbandon(event) =
+            super::tests::event(&format!("Event: QueueCallerAbandon\n{caller}{queue}\n"))
+        else {
+            panic!("no type");
+        };
+        assert_eq!(
+            (event.position, event.original_position),
+            (Some(1), Some(3))
+        );
+        assert_eq!(event.hold_time, Some(Duration::from_secs(5)));
+        let Event::QueueCallerJoin(event) =
+            super::tests::event(&format!("Event: QueueCallerJoin\n{caller}{queue}\n"))
+        else {
+            panic!("no type");
+        };
+        assert_eq!((event.position, event.count), (Some(1), Some(4)));
+
+        for name in ["AgentCalled", "AgentDump"] {
+            let member = "Queue: sales\nInterface: PJSIP/2\nMemberName: Ana\n";
+            let text = format!("Event: {name}\n{caller}{agent}{member}\n");
+            let (Event::AgentCalled(event) | Event::AgentDump(event)) = super::tests::event(&text)
+            else {
+                panic!("no type");
+            };
+            assert_eq!(event.caller.unwrap().uniqueid, "1");
+            assert_eq!(event.agent.unwrap().uniqueid, "2");
+            assert_eq!(event.member_name.as_deref(), Some("Ana"));
+        }
+
+        let member = "Queue: sales\nInterface: PJSIP/2\nMemberName: O'Brien \\b\n\
+                      StateInterface: PJSIP/3\nMembership: static\nCallsTaken: 6\n\
+                      LoginTime: 7\nLastPause: 8\nLastCall: 9\nPausedReason: don't\n\n";
+        let Event::QueueMemberAdded(event) =
+            super::tests::event(&format!("Event: QueueMemberAdded\n{member}"))
+        else {
+            panic!("no type");
+        };
+        let time = |seconds| Some(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds));
+        assert_eq!(event.login_time, time(7));
+        assert_eq!((event.last_pause, event.last_call), (time(8), time(9)));
+        assert_eq!(event.calls_taken, Some(6));
+        assert_eq!(event.state_interface.as_deref(), Some("PJSIP/3"));
+        assert_eq!(event.membership.as_deref(), Some("static"));
+        // The server does not escape these.
+        assert_eq!(event.member_name.as_deref(), Some("O'Brien \\b"));
+        assert_eq!(event.paused_reason.as_deref(), Some("don't"));
+    }
+
+    #[test]
+    fn test_each_event_has_the_variant_with_its_name() {
+        let text = format!(
+            "{}{}{}{}{}{}Queue: a\nInterface: b\nBridgeUniqueid: c\nToBridgeUniqueid: d\n\
+             FromBridgeUniqueid: e\nResponse: Success\n\n",
+            channel("", "1"),
+            channel("Dest", "2"),
+            channel("Transferer", "3"),
+            channel("OrigTransferer", "4"),
+            channel("SecondTransferer", "5"),
+            channel("Transferee", "6"),
+        );
+        let names = "Newchannel Newstate NewConnectedLine Hangup Hold Unhold DialBegin DialState \
+             DialEnd OriginateResponse BridgeCreate BridgeDestroy BridgeMerge BridgeEnter \
+             BridgeLeave BlindTransfer AttendedTransfer QueueCallerJoin QueueCallerLeave \
+             QueueCallerAbandon AgentCalled AgentConnect AgentComplete AgentRingNoAnswer AgentDump \
+             QueueMemberAdded QueueMemberRemoved QueueMemberPause QueueMemberPenalty \
+             QueueMemberRinginuse QueueMemberStatus";
+        for name in names.split_whitespace() {
+            let debug = format!("{:?}", event(&format!("Event: {name}\n{text}")));
+            assert_eq!(debug.split('(').next(), Some(name));
+        }
     }
 
     #[test]
