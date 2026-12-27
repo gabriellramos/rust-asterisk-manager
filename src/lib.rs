@@ -396,7 +396,7 @@ pub enum AmiError {
     Other(String),
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct ManagerOptions {
     pub port: u16,
     pub host: String,
@@ -404,6 +404,22 @@ pub struct ManagerOptions {
     pub password: String,
     pub events: bool,
 }
+
+impl std::fmt::Debug for ManagerOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ManagerOptions")
+            .field("port", &self.port)
+            .field("host", &self.host)
+            .field("username", &self.username)
+            .field("password", &"[hidden]")
+            .field("events", &self.events)
+            .finish()
+    }
+}
+
+/// Shared by all clones, like the connection.
+#[cfg(feature = "tls")]
+type SharedTls = Arc<std::sync::Mutex<Option<TlsOptions>>>;
 
 type Reader = Box<dyn AsyncRead + Send + Unpin>;
 type Writer = Box<dyn AsyncWrite + Send + Unpin>;
@@ -446,7 +462,7 @@ pub struct Manager {
     pub(crate) inner: Arc<Mutex<InnerManager>>,
     in_use: Arc<InUse>,
     #[cfg(feature = "tls")]
-    tls: Option<TlsOptions>,
+    tls: SharedTls,
 }
 
 /// Shared by the managers and event streams of the application. Dropping the
@@ -466,7 +482,7 @@ struct WeakManager {
     inner: Arc<Mutex<InnerManager>>,
     in_use: Weak<InUse>,
     #[cfg(feature = "tls")]
-    tls: Option<TlsOptions>,
+    tls: SharedTls,
 }
 
 impl WeakManager {
@@ -531,15 +547,16 @@ impl Manager {
                 stop: CancellationToken::new(),
             }),
             #[cfg(feature = "tls")]
-            tls: None,
+            tls: SharedTls::default(),
         }
     }
 
-    /// Uses TLS in every connection of this manager, including the ones that
-    /// the watchdog makes. Needs the `tls` feature.
+    /// Uses TLS in every connection from now on, including the ones that the
+    /// watchdog makes. Like the connection, this is shared with every clone,
+    /// also the ones made before. Needs the `tls` feature.
     #[cfg(feature = "tls")]
-    pub fn with_tls(mut self, tls: TlsOptions) -> Self {
-        self.tls = Some(tls);
+    pub fn with_tls(self, tls: TlsOptions) -> Self {
+        *self.tls.lock().unwrap() = Some(tls);
         self
     }
 
@@ -631,7 +648,9 @@ impl Manager {
     async fn open(&self, host: &str, port: u16) -> Result<(Reader, Writer), AmiError> {
         let stream = TcpStream::connect((host, port)).await?;
         #[cfg(feature = "tls")]
-        if let Some(tls) = &self.tls {
+        let tls = self.tls.lock().unwrap().clone();
+        #[cfg(feature = "tls")]
+        if let Some(tls) = tls {
             let stream = tls.handshake(stream, host).await?;
             let (reader, writer) = tokio::io::split(stream);
             return Ok((Box::new(reader), Box::new(writer)));
@@ -976,7 +995,9 @@ async fn write_messages(mut writer: Writer, mut write_rx: mpsc::Receiver<Outgoin
         if outgoing.taken.swap(true, Ordering::SeqCst) {
             continue;
         }
-        if writer.write_all(outgoing.message.as_bytes()).await.is_err() {
+        // Without a flush, TLS may keep a part of the message.
+        let message = outgoing.message.as_bytes();
+        if writer.write_all(message).await.is_err() || writer.flush().await.is_err() {
             break;
         }
     }
@@ -2580,6 +2601,43 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(received, "current");
+    }
+
+    #[tokio::test]
+    async fn test_writer_does_not_leave_messages_in_a_buffer() {
+        let (client, mut server) = tokio::io::duplex(1024);
+        let (write_tx, write_rx) = mpsc::channel(1);
+        // As TLS does, this writer may keep the data until it is flushed.
+        let writer = tokio::io::BufWriter::new(client);
+        let writing = tokio::spawn(write_messages(Box::new(writer), write_rx));
+        let outgoing = Outgoing {
+            message: "message".to_string(),
+            taken: Arc::new(AtomicBool::new(false)),
+        };
+        write_tx.send(outgoing).await.ok().unwrap();
+
+        let mut received = [0; 7];
+        let read = tokio::io::AsyncReadExt::read_exact(&mut server, &mut received);
+        timeout(Duration::from_secs(1), read)
+            .await
+            .expect("the message was not sent")
+            .unwrap();
+        assert_eq!(&received, b"message");
+        assert!(!writing.is_finished());
+    }
+
+    #[test]
+    fn test_debug_output_does_not_have_the_password() {
+        let options = ManagerOptions {
+            port: 5038,
+            host: "pbx".to_string(),
+            username: "admin".to_string(),
+            password: "test".to_string(),
+            events: true,
+        };
+        let output = format!("{options:?}");
+        assert!(output.contains("admin"), "{output}");
+        assert!(!output.contains("test"), "{output}");
     }
 
     #[tokio::test]

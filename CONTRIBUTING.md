@@ -51,6 +51,7 @@ time: callers of another run would be ahead in the same queues.
 needs a nightly Rust and [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz):
 
 ```sh
+mkdir -p fuzz/corpus/incoming_message
 cargo +nightly fuzz run incoming_message fuzz/corpus/incoming_message \
     fuzz/seeds/incoming_message -- -dict=fuzz/ami.dict -max_total_time=60
 ```
