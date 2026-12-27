@@ -50,6 +50,9 @@ time: callers of another run would be ahead in the same queues.
 - One release groups several issues, tracked by a milestone. Merged changes wait
   under `Unreleased` in `CHANGELOG.md`.
 - A patch release goes out on its own only for security fixes, data loss or regressions.
+- `rust-version` in `Cargo.toml` is the oldest Rust that the library supports, with
+  every feature. Raising it needs a minor version. The tests and examples can use
+  newer versions.
 - Changes that break the public API or the serialized format wait for the next
   major version. CI checks the API with `cargo semver-checks`, which does not
   detect changes in behavior, so describe those in the pull request.

@@ -78,6 +78,20 @@ jobs:
         if: failure()
         run: docker compose logs --tail 300
 
+  msrv:
+    # Builds the library with the oldest Rust that it supports, and the newest
+    # dependencies that support it.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].rust_version')
+          rustup toolchain install "$version" --profile minimal
+          cargo generate-lockfile
+          cargo "+$version" check --lib --all-features
+        env:
+          CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
+
   semver:
     # Fails when a change breaks the public API without a major version bump.
     runs-on: ubuntu-latest
