@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.3.1] - 2026-12-27
+
 ### Fixed
 
 -   An action that took more than 10 seconds, such as an `Originate` without `Async`, made the heartbeat close a working connection. The server handles one action at a time in each connection, so the heartbeat now gives its ping more time while others are pending, up to five minutes. A dead connection may take that much longer to be detected. ([#63](https://github.com/gabriellramos/rust-asterisk-manager/issues/63))
