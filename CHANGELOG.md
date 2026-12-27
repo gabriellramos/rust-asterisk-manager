@@ -12,6 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 -   TLS connections, with the new `tls` feature: `TlsOptions` and `Manager::with_tls`. The certificate of the server is always verified, against the authorities of the system or your own, and reconnections also use TLS. ([#22](https://github.com/gabriellramos/rust-asterisk-manager/issues/22))
 -   `resilient::ResilientBuilder`, which combines TLS and `Backoff` for resilient connections.
 
+### Changed
+
+-   The oldest supported Rust version is 1.75, declared in the package and checked in CI. The documentation said 1.70, which did not work with the current dependencies. ([#27](https://github.com/gabriellramos/rust-asterisk-manager/issues/27))
+
 ## [2.2.0] - 2026-12-26
 
 ### Added
