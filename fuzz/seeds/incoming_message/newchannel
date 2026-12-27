@@ -1,0 +1,10 @@
+Event: Newchannel
+Privilege: call,all
+Channel: PJSIP/100-00000001
+ChannelState: 0
+ChannelStateDesc: Down
+CallerIDNum: 100
+CallerIDName: Alice
+Uniqueid: 1798148118.7
+ChanVariable: FOO=1
+

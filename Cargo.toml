@@ -39,3 +39,7 @@ tls = ["dep:tokio-rustls", "dep:rustls-native-certs"]
 
 [package.metadata.docs.rs]
 all-features = true
+
+[lints.rust]
+# Set by `cargo fuzz`.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }

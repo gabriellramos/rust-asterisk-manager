@@ -1,0 +1,7 @@
+Event: OriginateResponse
+ActionID: 1
+Response: Failure
+Channel: PJSIP/100
+Reason: 0
+Uniqueid: <null>
+
