@@ -692,6 +692,126 @@ async fn queue_reports_a_caller_that_gives_up() {
     );
 }
 
+// The queues of the tests below have two agents.
+const RINGING_AGENT: &str = "Local/ringing@ami-test/n";
+const ANSWERING_AGENT: &str = "PJSIP/sipp-answer";
+
+/// Puts a caller in the queue, and returns what happens with the agents until
+/// the first `last` event.
+async fn agent_events(manager: &Manager, queue: &str, last: &str) -> Vec<(String, String)> {
+    let mut events = manager.all_events_stream().await;
+    let id = unique_id();
+    let request = ActionRequest::new("Originate")
+        .header("Channel", format!("Local/queue-{queue}@ami-test/n"))
+        .header("Application", "Wait")
+        .header("Data", "6")
+        .header("Async", "true")
+        .header("ChannelId", &id);
+    manager.send(request).await.unwrap();
+
+    let caller = format!("{id};2");
+    let mut found = Vec::new();
+    wait_for(&mut events, |event| {
+        let AmiEvent::UnknownEvent { event_type, fields } = event else {
+            return None;
+        };
+        if !event_type.starts_with("Agent") || fields.get("Uniqueid") != Some(&caller) {
+            return None;
+        }
+        found.push((event_type.clone(), fields["Interface"].clone()));
+        (event_type == last).then_some(())
+    })
+    .await;
+    found
+}
+
+fn agent_event(event_type: &str, agent: &str) -> (String, String) {
+    (event_type.to_string(), agent.to_string())
+}
+
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn ringall_queue_calls_every_agent_and_connects_the_one_that_answers() {
+    let manager = connect().await;
+    let mut events = agent_events(&manager, "ringall", "AgentConnect").await;
+    assert_eq!(
+        events.pop(),
+        Some(agent_event("AgentConnect", ANSWERING_AGENT))
+    );
+    // Called at the same time, in any order.
+    events.sort();
+    assert_eq!(
+        events,
+        [
+            agent_event("AgentCalled", RINGING_AGENT),
+            agent_event("AgentCalled", ANSWERING_AGENT),
+        ]
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn linear_queue_calls_the_next_agent_when_one_does_not_answer() {
+    let manager = connect().await;
+    assert_eq!(
+        agent_events(&manager, "linear", "AgentConnect").await,
+        [
+            agent_event("AgentCalled", RINGING_AGENT),
+            agent_event("AgentRingNoAnswer", RINGING_AGENT),
+            agent_event("AgentCalled", ANSWERING_AGENT),
+            agent_event("AgentConnect", ANSWERING_AGENT),
+        ]
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn paused_agent_is_not_called() {
+    let manager = connect().await;
+    let request = ActionRequest::new("QueuePause")
+        .header("Queue", "paused")
+        .header("Interface", RINGING_AGENT)
+        .header("Paused", "true");
+    manager.send(request).await.unwrap();
+
+    assert_eq!(
+        agent_events(&manager, "paused", "AgentConnect").await,
+        [
+            agent_event("AgentCalled", ANSWERING_AGENT),
+            agent_event("AgentConnect", ANSWERING_AGENT),
+        ]
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a running Asterisk server"]
+async fn agents_with_the_lowest_penalty_are_called_first() {
+    let manager = connect().await;
+    let mut events = manager.all_events_stream().await;
+    for (ringing, answering, first, last) in [
+        ("1", "2", RINGING_AGENT, "AgentRingNoAnswer"),
+        ("4", "3", ANSWERING_AGENT, "AgentConnect"),
+    ] {
+        for (agent, penalty) in [(RINGING_AGENT, ringing), (ANSWERING_AGENT, answering)] {
+            let request = ActionRequest::new("QueuePenalty")
+                .header("Queue", "penalty")
+                .header("Interface", agent)
+                .header("Penalty", penalty);
+            manager.send(request).await.unwrap();
+            wait_for(&mut events, |event| {
+                unknown(event, "QueueMemberPenalty")
+                    .filter(|fields| fields["Interface"] == agent && fields["Penalty"] == penalty)
+                    .map(|_| ())
+            })
+            .await;
+        }
+        assert_eq!(
+            agent_events(&manager, "penalty", last).await,
+            [agent_event("AgentCalled", first), agent_event(last, first)]
+        );
+    }
+}
+
 // The tests below break the connection with a proxy between the crate and the
 // server, because restarting the server would disturb the other tests.
 
