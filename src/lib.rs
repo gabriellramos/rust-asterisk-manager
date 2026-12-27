@@ -3463,7 +3463,7 @@ mod tests {
             let options = options.clone();
             tokio::spawn(async move { manager.connect_and_login(options).await })
         };
-        let read_login = async || {
+        let read_login = || async {
             let mut server = BufReader::new(listener.accept().await.unwrap().0);
             let mut line = String::new();
             while line != "\r\n" {
