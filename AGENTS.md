@@ -14,7 +14,8 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) before you change anything. "Designing a
    simplification, wasted work, and the cause instead of the symptom.
 5. Run the checks of CONTRIBUTING.md, also without features, and the integration tests
    when the change depends on the server.
-6. Start a review with the `blind-review` skill, in an agent that did not see the work.
+6. Start a review with REVIEW.md and the `blind-review` skill, in an agent that did not
+   see the work.
    Check each finding, and fix it with a failing test first.
 7. Open a draft pull request. Merge or publish only when a maintainer asks.
 

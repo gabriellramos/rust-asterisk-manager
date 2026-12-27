@@ -54,8 +54,8 @@ Each rule here comes from a defect that a review or a real server found.
 After the tests pass, someone who did not write the change reviews it, without an
 explanation from the author: only the issue, the diff and the source of Asterisk. Small
 fixes to the documentation do not need it.
-[`.claude/skills/blind-review`](.claude/skills/blind-review/SKILL.md) has the questions, for
-a person or for an agent.
+[REVIEW.md](REVIEW.md) has the questions. For agents, the
+[`blind-review`](.claude/skills/blind-review/SKILL.md) skill says how to start one.
 
 - The author checks each finding before acting on it, and writes a failing test for each
   defect.
