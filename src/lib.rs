@@ -85,7 +85,7 @@
 //!
 //! ## Requirements
 //!
-//! - Rust 1.70+
+//! - Rust 1.75+
 //! - Tokio (asynchronous runtime)
 //!
 //! ## License
