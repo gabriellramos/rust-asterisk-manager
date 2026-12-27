@@ -10,6 +10,59 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-features
 ```
 
+## Designing a change
+
+Each rule here comes from a defect that a review or a real server found.
+
+**Start from the server**
+
+- Read what Asterisk does in its source, in the versions that CI covers, and confirm it
+  in a test with a real server. Its documentation can be wrong: `RingTime` is in seconds
+  in one event and in milliseconds in another.
+- Ask of each value: what is its unit, can it be missing or repeated, does the server
+  escape or split it, and what does it do with an empty one? An empty channel in `Setvar`
+  sets a global variable.
+- Do not suppose an order between events, or that an event always has every channel.
+
+**Write the test first**
+
+- The issue is the specification. Each item of it needs a test that fails before the
+  change, for the expected reason.
+- A test that fails sometimes has a cause. Find it before you change the test.
+
+**Keep the code simple**
+
+- **Reuse:** look for a helper before you write one, in the module and next to it.
+- **Simplify:** no state that can be derived, no copies with small variations, no dead
+  code. Prefer an early return to more nesting.
+- **Do not waste work:** each message of a busy server goes through the parser and the
+  dispatcher, so avoid copies and allocations there. A task that lives long holds only
+  what it needs: a strong reference to the manager keeps its connection open.
+- **Fix the cause, not the symptom:** if a change adds a special case to shared code,
+  look for the more general change under it.
+
+**Think of who uses it**
+
+- What is published cannot change, so review names, types and defaults before. A wrong
+  or empty value should fail before it is sent, not act on something else.
+- Every public item has documentation, which says what the code does, also when the
+  server omits something. Run the examples that you change.
+- Never show a password, in `Debug` or in the log.
+
+## Review
+
+After the tests pass, someone who did not write the change reviews it, without an
+explanation from the author: only the issue, the diff and the source of Asterisk. Small
+fixes to the documentation do not need it.
+[`.claude/skills/blind-review`](.claude/skills/blind-review/SKILL.md) has the questions, for
+a person or for an agent.
+
+- The author checks each finding before acting on it, and writes a failing test for each
+  defect.
+- Review again after a fix that changes the public API or shared code.
+- A finding that can happen again becomes a check in CI. If that is not possible, it
+  becomes a rule above.
+
 ## Integration tests
 
 `tests/integration.rs` runs against a real Asterisk server, and SIP
