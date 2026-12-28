@@ -426,3 +426,239 @@ fn test_new_caller_id_says_whether_it_can_be_shown() {
         ("1.1", some(allowed))
     );
 }
+
+#[test]
+fn test_record_of_a_call_has_its_times_and_the_headers_of_the_configuration() {
+    let cdr = parse!(
+        Cdr,
+        "Privilege: cdr,all\nTimestamp: 1700000000.5\nAccountCode: \nSource: 100\nDestination: 200\n\
+         DestinationContext: internal\nCallerID: \"Ana\" <100>\nChannel: PJSIP/100-01\n\
+         DestinationChannel: PJSIP/200-02\nLastApplication: Dial\nLastData: PJSIP/200,,r\n\
+         StartTime: 2024-02-29 23:59:58\nAnswerTime: \nEndTime: 2024-03-01 00:00:03\n\
+         Duration: 5\nBillableSeconds: 0\nDisposition: NO ANSWER\nAMAFlags: DOCUMENTATION\n\
+         UniqueID: 1.1\nUserField: x\nLinkedID: 1.0\nMine: \n"
+    );
+    assert_eq!((cdr.source, cdr.destination), (some("100"), some("200")));
+    assert_eq!(cdr.destination_context, some("internal"));
+    assert_eq!(cdr.caller_id, some("\"Ana\" <100>"));
+    assert_eq!(
+        (cdr.channel.as_str(), cdr.uniqueid),
+        ("PJSIP/100-01", some("1.1"))
+    );
+    assert_eq!(cdr.destination_channel, some("PJSIP/200-02"));
+    let last = (cdr.last_application, cdr.last_data);
+    assert_eq!(last, (some("Dial"), some("PJSIP/200,,r")));
+    assert_eq!((cdr.account_code, cdr.answer), (None, None));
+    let (start, end) = (cdr.start.unwrap(), cdr.end.unwrap());
+    assert!(start < end);
+    assert_eq!(start.to_string(), "2024-02-29 23:59:58");
+    assert_eq!((start.year, start.month, start.day), (2024, 2, 29));
+    let took = end
+        .to_system_time(0)
+        .unwrap()
+        .duration_since(start.to_system_time(0).unwrap());
+    assert_eq!(took.unwrap(), Duration::from_secs(5));
+    assert_eq!(cdr.duration, Some(Duration::from_secs(5)));
+    assert_eq!(cdr.billable, Some(Duration::ZERO));
+    assert_eq!(cdr.disposition, some("NO ANSWER"));
+    assert_eq!(
+        (cdr.ama_flags, cdr.user_field),
+        (some("DOCUMENTATION"), some("x"))
+    );
+    // The ones of `mappings`, in `cdr_manager.conf`.
+    let custom = [("LinkedID", "1.0"), ("Mine", "")];
+    assert_eq!(
+        cdr.custom,
+        custom.map(|(name, value)| (name.to_string(), value.to_string()))
+    );
+}
+
+#[test]
+fn test_local_time_needs_the_offset_of_the_server() {
+    let time = |text: &str| {
+        parse!(
+            CEL,
+            format!("EventName: ANSWER\nChannel: a\nEventTime: {text}\n")
+        )
+        .time
+    };
+    let sao_paulo = time("2023-11-14 19:13:20").unwrap();
+    let expected = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    assert_eq!(sao_paulo.to_system_time(-3 * 3600), Some(expected));
+    assert_eq!(
+        time("1970-01-01 00:00:00").unwrap().to_system_time(3600),
+        None
+    );
+    // The leap second.
+    assert!(time("2016-12-31 23:59:60").is_some());
+    for invalid in [
+        "",
+        "x",
+        "2024-02-30 00:00:00",
+        "2023-02-29 00:00:00",
+        "2024-13-01 00:00:00",
+        "2024-00-01 00:00:00",
+        "2024-01-00 00:00:00",
+        "2024-01-01 24:00:00",
+        "2024-01-01 00:60:00",
+        "2024-01-01 00:00:61",
+        "2024-01-01",
+        "2024-01-01 00:00",
+        "2024-01-01 00:00:00:00",
+        "2024-01-01-01 00:00:00",
+        "+2024-01-01 00:00:00",
+    ] {
+        assert_eq!(time(invalid), None, "{invalid}");
+    }
+}
+
+#[test]
+fn test_cel_has_its_names_which_are_not_the_ones_of_the_other_events() {
+    let cel = parse!(
+        CEL,
+        "EventName: USER_DEFINED\nAccountCode: a\nCallerIDnum: 1\nCallerIDname: Ana\nCallerIDani: 2\n\
+         CallerIDrdnis: 3\nCallerIDdnid: 4\nExten: 200\nContext: internal\nChannel: PJSIP/1-01\n\
+         Application: Dial\nAppData: PJSIP/2\nEventTime: 2024-01-02 03:04:05\nAMAFlags: BILLING\n\
+         UniqueID: 1.2\nLinkedID: 1.1\nTenantID: acme\nUserfield: b\nPeer: PJSIP/2-02\n\
+         PeerAccount: c\nUserDefType: mine\nExtra: {\"extra\":\"d\"}\n"
+    );
+    assert_eq!(
+        (cel.event_name.as_str(), cel.user_event),
+        ("USER_DEFINED", some("mine"))
+    );
+    assert_eq!(
+        (cel.caller_id_number, cel.caller_id_name),
+        (some("1"), some("Ana"))
+    );
+    let numbers = (cel.caller_id_ani, cel.caller_id_rdnis, cel.caller_id_dnid);
+    assert_eq!(numbers, (some("2"), some("3"), some("4")));
+    assert_eq!(
+        (cel.extension, cel.context),
+        (some("200"), some("internal"))
+    );
+    assert_eq!(
+        (cel.channel.as_str(), cel.uniqueid),
+        ("PJSIP/1-01", some("1.2"))
+    );
+    assert_eq!((cel.linkedid, cel.tenant_id), (some("1.1"), some("acme")));
+    assert_eq!(
+        (cel.application, cel.application_data),
+        (some("Dial"), some("PJSIP/2"))
+    );
+    assert_eq!((cel.account_code, cel.user_field), (some("a"), some("b")));
+    assert_eq!(
+        (cel.peer, cel.peer_account),
+        (some("PJSIP/2-02"), some("c"))
+    );
+    assert_eq!(
+        (cel.ama_flags, cel.extra),
+        (some("BILLING"), some("{\"extra\":\"d\"}"))
+    );
+    assert_eq!(cel.time.unwrap().to_string(), "2024-01-02 03:04:05");
+}
+
+#[test]
+fn test_conference_has_its_bridge_and_its_users() {
+    let bridge = "Conference: sales\nBridgeUniqueid: b\nBridgeNumChannels: 2\n";
+    let start = parse!(ConfbridgeStart, bridge);
+    assert_eq!(
+        (
+            start.conference.as_str(),
+            start.bridge.unwrap().channel_count
+        ),
+        ("sales", Some(2))
+    );
+    let text = format!("{bridge}{}Admin: Yes\nMuted: No\n", channel("", "1.1"));
+    let join = parse!(ConfbridgeJoin, text);
+    assert_eq!(
+        (join.conference.as_str(), join.channel.uniqueid.as_str()),
+        ("sales", "1.1")
+    );
+    assert_eq!(
+        (join.admin, join.muted, join.talking),
+        (Some(true), Some(false), None)
+    );
+    for (status, expected) in [("on", Some(true)), ("off", Some(false)), ("x", None)] {
+        let text = format!(
+            "{bridge}{}TalkingStatus: {status}\nAdmin: No\n",
+            channel("", "1.1")
+        );
+        assert_eq!(parse!(ConfbridgeTalking, text).talking, expected);
+    }
+}
+
+#[test]
+fn test_lists_of_the_conferences_have_their_state() {
+    let user = parse!(
+        ConfbridgeList,
+        format!(
+            "Conference: sales\nAdmin: No\nMarkedUser: Yes\nWaitMarked: No\nEndMarked: Yes\n\
+             EndMarkedAny: No\nWaiting: Yes\nMuted: No\nTalking: Yes\nAnsweredTime: 7\n{}",
+            channel("", "1.1")
+        )
+    );
+    assert_eq!(
+        (user.conference.as_str(), user.channel.uniqueid.as_str()),
+        ("sales", "1.1")
+    );
+    assert_eq!(
+        (user.admin, user.marked, user.waiting),
+        (Some(false), Some(true), Some(true))
+    );
+    let marked = (user.wait_marked, user.end_marked, user.end_marked_any);
+    assert_eq!(marked, (Some(false), Some(true), Some(false)));
+    assert_eq!((user.muted, user.talking), (Some(false), Some(true)));
+    assert_eq!(user.answered_for, Some(Duration::from_secs(7)));
+
+    let rooms = "Conference: sales\nParties: 3\nMarked: 1\nLocked: Yes\nMuted: No\n";
+    let room = parse!(ConfbridgeListRooms, rooms);
+    assert_eq!(
+        (room.conference.as_str(), room.users, room.marked_users),
+        ("sales", Some(3), Some(1))
+    );
+    assert_eq!((room.locked, room.muted), (Some(true), Some(false)));
+}
+
+#[test]
+fn test_parked_call_has_its_place_and_its_time_limit() {
+    let lot = "ParkerDialString: PJSIP/2\nParkinglot: default\nParkingSpace: 701\n";
+    // The server sends the time that is left, and a negative one as a huge number.
+    for (left, duration, limit) in [
+        ("45", 0, Some(45)),
+        ("40", 5, Some(45)),
+        ("0", 45, Some(45)),
+        ("18446744073709551615", 46, Some(45)),
+        ("0", 0, None),
+        ("18446744073709551611", 5, None),
+    ] {
+        let text = format!(
+            "{}{lot}ParkingTimeout: {left}\nParkingDuration: {duration}\n",
+            channel("Parkee", "1.1")
+        );
+        let call = parse!(ParkedCall, text);
+        assert_eq!(call.parkee.uniqueid, "1.1");
+        assert_eq!((call.retriever, call.space), (None, Some(701)));
+        assert_eq!(call.parking_lot, some("default"));
+        assert_eq!(call.parker_dial_string, some("PJSIP/2"));
+        assert_eq!(call.duration, Some(Duration::from_secs(duration)));
+        assert_eq!(call.time_limit, limit.map(Duration::from_secs), "{left}");
+    }
+    let text = format!(
+        "{}{}{lot}",
+        channel("Parkee", "1.1"),
+        channel("Retriever", "1.3")
+    );
+    let call = parse!(UnParkedCall, text);
+    assert_eq!(call.retriever.unwrap().uniqueid, "1.3");
+    assert_eq!(call.time_limit, None);
+
+    let lot = parse!(
+        Parkinglot,
+        "Name: default\nStartSpace: 701\nStopSpace: 720\nTimeout: 45\n"
+    );
+    assert_eq!(lot.name, "default");
+    assert_eq!((lot.start_space, lot.stop_space), (Some(701), Some(720)));
+    assert_eq!(lot.time_limit, Some(Duration::from_secs(45)));
+    let lot = parse!(Parkinglot, "Name: default\nTimeout: 0\n");
+    assert_eq!(lot.time_limit, None);
+}

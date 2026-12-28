@@ -458,6 +458,22 @@ for module in ModuleShow::modules(&response) {
 }
 ```
 
+Conferences and parked calls:
+
+```rust,ignore
+// The name of the channel has to be the whole one
+manager.send(ConfbridgeMute::new("sales", "PJSIP/100-00000001")).await?;
+manager.send(ConfbridgeLock::new("sales")).await?;
+
+let park = Park::new(&channel).lot("default").time_limit(Duration::from_secs(60));
+manager.send(park).await?;
+for message in manager.list(ParkedCalls::new()).await? {
+    if let Event::ParkedCall(call) = Event::from(&message) {
+        println!("{:?}: {}", call.space, call.parkee.name);
+    }
+}
+```
+
 ### Avoiding Duplicates
 
 An application may receive the same event twice, for example when two of them collect from the same server during a deploy. AMI has no ID for events, but you can make one. With `timestampevents = yes` in `manager.conf`, the server adds a `Timestamp` with microseconds, once for each event, so every connection receives the same message:

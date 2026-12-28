@@ -114,6 +114,7 @@ mod dialplan;
 mod modules;
 mod phones;
 mod queues;
+mod rooms;
 
 pub(crate) use calls::RECORDING_ID;
 pub use calls::{CoreShowChannels, MixMonitor, SpyMode, StopMixMonitor};
@@ -130,6 +131,11 @@ pub use phones::{
 pub use queues::{
     QueueChangePriorityCaller, QueueMemberRingInUse, QueuePenalty, QueueReset, QueueStatus,
     QueueSummary, QueueWithdrawCaller,
+};
+pub use rooms::{
+    ConfbridgeKick, ConfbridgeList, ConfbridgeListRooms, ConfbridgeLock, ConfbridgeMute,
+    ConfbridgeStartRecord, ConfbridgeStopRecord, ConfbridgeUnlock, ConfbridgeUnmute, Park,
+    ParkedCalls, Parkinglots,
 };
 
 into_request!(
@@ -624,7 +630,7 @@ mod tests {
     fn test_every_required_value_is_checked() {
         type Build = fn([&str; 4]) -> ActionRequest;
         // How many values each one requires.
-        let actions: [(usize, Build); 39] = [
+        let actions: [(usize, Build); 49] = [
             (3, |v| Originate::to_extension(v[0], v[1], v[2]).into()),
             (2, |v| Originate::to_application(v[0], v[1], "").into()),
             (1, |v| {
@@ -679,6 +685,19 @@ mod tests {
                     .into()
             }),
             (2, |v| ExtensionState::new(v[0], v[1]).into()),
+            (1, |v| ConfbridgeList::new(v[0]).into()),
+            (2, |v| ConfbridgeMute::new(v[0], v[1]).into()),
+            (2, |v| ConfbridgeUnmute::new(v[0], v[1]).into()),
+            (2, |v| ConfbridgeKick::new(v[0], v[1]).into()),
+            (1, |v| ConfbridgeKick::everyone(v[0]).into()),
+            (1, |v| ConfbridgeLock::new(v[0]).into()),
+            (1, |v| ConfbridgeUnlock::new(v[0]).into()),
+            (2, |v| ConfbridgeStartRecord::new(v[0]).file(v[1]).into()),
+            (1, |v| ConfbridgeStopRecord::new(v[0]).into()),
+            (4, |v| {
+                let park = Park::new(v[0]).lot(v[1]);
+                park.return_to(v[2]).announce_to(v[3]).into()
+            }),
         ];
         for (index, (required, build)) in actions.into_iter().enumerate() {
             let valid = ["1", "2", "3", "4"];
@@ -1011,5 +1030,95 @@ x.so                                                                    1       
             let action: ActionRequest = action;
             assert!(action.serialize().is_err(), "{action:?}");
         }
+    }
+
+    #[test]
+    fn test_conference_actions_have_the_headers_of_the_server() {
+        let lines = |action: ActionRequest| headers(action).join("|");
+        for (action, expected) in [
+            (ConfbridgeListRooms::new().into(), "ConfbridgeListRooms"),
+            (
+                ConfbridgeList::new("a").into(),
+                "ConfbridgeList|Conference: a",
+            ),
+            (
+                ConfbridgeMute::new("a", "b").into(),
+                "ConfbridgeMute|Conference: a|Channel: b",
+            ),
+            (
+                ConfbridgeMute::participants("a").into(),
+                "ConfbridgeMute|Conference: a|Channel: participants",
+            ),
+            (
+                ConfbridgeUnmute::everyone("a").into(),
+                "ConfbridgeUnmute|Conference: a|Channel: all",
+            ),
+            (
+                ConfbridgeKick::new("a", "b").into(),
+                "ConfbridgeKick|Conference: a|Channel: b",
+            ),
+            (
+                ConfbridgeLock::new("a").into(),
+                "ConfbridgeLock|Conference: a",
+            ),
+            (
+                ConfbridgeUnlock::new("a").into(),
+                "ConfbridgeUnlock|Conference: a",
+            ),
+            (
+                ConfbridgeStartRecord::new("a").into(),
+                "ConfbridgeStartRecord|Conference: a",
+            ),
+            // The server would run what comes after the second comma.
+            (
+                ConfbridgeStartRecord::new("a")
+                    .file("b.wav,,touch x")
+                    .into(),
+                r"ConfbridgeStartRecord|Conference: a|RecordFile: b.wav\,\,touch x",
+            ),
+            (
+                ConfbridgeStopRecord::new("a").into(),
+                "ConfbridgeStopRecord|Conference: a",
+            ),
+        ] {
+            assert_eq!(lines(action), format!("Action: {expected}"));
+        }
+        // The name of a channel cannot be the one of everybody.
+        for action in [
+            ConfbridgeKick::new("a", "all").into(),
+            ConfbridgeKick::new("a", "ALL").into(),
+            ConfbridgeMute::new("a", "Participants").into(),
+        ] {
+            let action: ActionRequest = action;
+            assert!(action.serialize().is_err(), "{action:?}");
+        }
+    }
+
+    #[test]
+    fn test_parking_actions_have_the_headers_of_the_server() {
+        let lines = |action: ActionRequest| headers(action).join("|");
+        let ms = |ms| Park::new("a").time_limit(Duration::from_millis(ms)).into();
+        for (action, expected) in [
+            (Parkinglots::new().into(), "Parkinglots"),
+            (ParkedCalls::new().into(), "ParkedCalls"),
+            (ParkedCalls::new().lot("a").into(), "ParkedCalls|ParkingLot: a"),
+            (
+                Park::new("a").lot("b").space(701).return_to("c").announce_to("d").into(),
+                "Park|Channel: a|Parkinglot: b|ParkingSpace: 701|TimeoutChannel: c|AnnounceChannel: d",
+            ),
+            (ms(45_000), "Park|Channel: a|Timeout: 45000"),
+            // Zero would be without a limit.
+            (ms(0), "Park|Channel: a|Timeout: 1000"),
+            (
+                Park::new("a").time_limit(Duration::MAX).into(),
+                "Park|Channel: a|Timeout: 2147483647",
+            ),
+            (Park::new("a").without_time_limit().into(), "Park|Channel: a|Timeout: 0"),
+        ] {
+            assert_eq!(lines(action), format!("Action: {expected}"));
+        }
+        // After the comma there would be options.
+        let park: ActionRequest = Park::new("a").lot("b,t(0)").into();
+        assert!(park.serialize().is_err());
     }
 }

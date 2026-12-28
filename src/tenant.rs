@@ -47,7 +47,7 @@ pub struct Tenant {
 const ENDINGS: [&str; 2] = ["Channel", "Context"];
 
 /// The other headers of the events with a name.
-const NAMES: [&str; 10] = [
+const NAMES: [&str; 12] = [
     "Queue",
     "Interface",
     "EndpointName",
@@ -58,10 +58,12 @@ const NAMES: [&str; 10] = [
     "Peer",
     "Device",
     "AccountID",
+    "Conference",
+    "Parkinglot",
 ];
 
 /// The ones of `NAMES` that are never of a line that the customers share.
-const NOT_SHARED: [&str; 2] = ["Queue", "Interface"];
+const NOT_SHARED: [&str; 3] = ["Queue", "Interface", "Conference"];
 
 /// Parts of the names of the variables that the server uses by itself, to go to a context,
 /// to run something, or to let the caller do it. For example, `TRANSFER_CONTEXT`.
@@ -72,8 +74,10 @@ const SERVER_VARIABLES: [&str; 6] = [
 /// What a header of an action can have.
 #[derive(Clone, Copy)]
 enum Allowed {
-    /// The name of a queue or of a context of the customer.
+    /// The name of a queue, of a context or of a conference of the customer.
     Name,
+    /// The same, for a parking lot, which can be one argument of an application.
+    Lot,
     /// The name of a channel or of a phone of the customer.
     Channel,
     /// The same, for a member of a queue.
@@ -109,7 +113,7 @@ type Rule = (
 /// The actions that [`Tenant::restrict`] accepts. Everything that is not here is refused,
 /// also what a later version of the server adds.
 #[rustfmt::skip]
-const RULES: [Rule; 24] = [
+const RULES: [Rule; 34] = [
     ("QueueStatus", &[("Queue", Name)], &[("Member", Anything)]),
     ("QueueSummary", &[("Queue", Name)], &[]),
     ("QueueAdd", &[("Queue", Name), ("Interface", Member)], &[
@@ -161,6 +165,21 @@ const RULES: [Rule; 24] = [
     ("StopMixMonitor", &[("Channel", Channel)], &[("MixMonitorID", Anything)]),
     ("ExtensionState", &[("Context", Name)], &[("Exten", Anything)]),
     ("ShowDialPlan", &[("Context", Name)], &[("Extension", Anything)]),
+    ("ConfbridgeList", &[("Conference", Name)], &[]),
+    // The channel has to be in the conference.
+    ("ConfbridgeMute", &[("Conference", Name), ("Channel", Anything)], &[]),
+    ("ConfbridgeUnmute", &[("Conference", Name), ("Channel", Anything)], &[]),
+    ("ConfbridgeKick", &[("Conference", Name), ("Channel", Anything)], &[]),
+    ("ConfbridgeLock", &[("Conference", Name)], &[]),
+    ("ConfbridgeUnlock", &[("Conference", Name)], &[]),
+    ("ConfbridgeStartRecord", &[("Conference", Name)], &[("RecordFile", Argument)]),
+    ("ConfbridgeStopRecord", &[("Conference", Name)], &[]),
+    ("ParkedCalls", &[("ParkingLot", Lot)], &[]),
+    // Without a parking lot, the server would choose one.
+    ("Park", &[("Channel", Channel), ("Parkinglot", Lot)], &[
+        ("Timeout", Anything), ("ParkingSpace", Digits), ("TimeoutChannel", Channel),
+        ("AnnounceChannel", Channel),
+    ]),
 ];
 
 impl Tenant {
@@ -264,12 +283,13 @@ impl Tenant {
     /// [`QueueReset::every_queue`](crate::actions::QueueReset::every_queue), and what
     /// it does not know:
     ///
-    /// - It accepts the actions on queues, members and channels of [`actions`](crate::actions),
-    ///   and the ones that read a context, with the headers that those types have.
+    /// - It accepts the actions on queues, members, channels, conferences and parking lots of
+    ///   [`actions`](crate::actions), and the ones that read a context, with the headers that
+    ///   those types have.
     /// - The channels and the members have to be `PJSIP` or `Local`, with less than 80 bytes.
     /// - The name of a member and the reason of a pause cannot have a comma, `|` or `;`,
     ///   which the server uses to keep the members of a queue.
-    /// - A transfer needs its context.
+    /// - A transfer needs its context, and `Park` its parking lot.
     /// - An `Originate` has to go to a context, or be
     ///   [`to_spy`](crate::actions::Originate::to_spy). Another application could call
     ///   anyone.
@@ -325,6 +345,7 @@ impl Tenant {
     fn allows(&self, allowed: Allowed, value: &str) -> bool {
         match allowed {
             Name => self.has_prefix(value),
+            Lot => self.has_prefix(value) && !value.contains(','),
             Channel => self.has_channel(value),
             Member => self.has_channel(value) && is_member_text(value),
             Extension => value.len() < 80 && !value.contains(['@', '/']),
@@ -485,6 +506,20 @@ mod tests {
         // It could be of a line that they share.
         ("Peer: PJSIP/beta-1", None),
         ("EndpointName: line|AOR: line", None),
+        ("Conference: acme-a|Channel: PJSIP/line-1", Some(true)),
+        ("Conference: beta-a|Channel: PJSIP/line-1", Some(false)),
+        ("ParkeeChannel: PJSIP/line-1|Parkinglot: acme-a", Some(true)),
+        (
+            "ParkeeChannel: PJSIP/acme-1-01|Parkinglot: default",
+            Some(true),
+        ),
+        ("ParkeeChannel: PJSIP/line-1|Parkinglot: default", None),
+        // The records.
+        (
+            "Channel: PJSIP/line-1|DestinationChannel: PJSIP/acme-1-01",
+            Some(true),
+        ),
+        ("Channel: PJSIP/line-1|TenantID: acme", Some(true)),
         ("CallerIDName: acme-1|Uniqueid: acme-1", None),
         ("Tenantid: |Status: Fully Booted", None),
     ];
@@ -676,6 +711,24 @@ mod tests {
             PlayDTMF::new("PJSIP/beta-1-01", '1').into(),
             PJSIPShowEndpoints::new().into(),
             CoreShowChannels::new().into(),
+            ConfbridgeListRooms::new().into(),
+            ConfbridgeKick::everyone("beta-a").into(),
+            ActionRequest::new("ConfbridgeStartRecord")
+                .header("Conference", "acme-a")
+                .header("RecordFile", "a.wav,,touch /tmp/x"),
+            Parkinglots::new().into(),
+            ParkedCalls::new().into(),
+            ParkedCalls::new().lot("beta-a").into(),
+            Park::new("PJSIP/acme-1-01").into(),
+            Park::new("PJSIP/acme-1-01").lot("beta-a").into(),
+            Park::new("PJSIP/beta-1-01").lot("acme-a").into(),
+            Park::new("PJSIP/acme-1-01")
+                .lot("acme-a")
+                .return_to("PJSIP/beta-1-01")
+                .into(),
+            ActionRequest::new("Park")
+                .header("Channel", "PJSIP/acme-1-01")
+                .header("Parkinglot", "acme-a,c(beta-a^1^1)"),
             Reload::dialplan().into(),
             Reload::every_module().into(),
             ActionRequest::new("Hangup")
@@ -785,6 +838,22 @@ mod tests {
             StopMixMonitor::new(channel).recording("0x1").into(),
             ExtensionState::new("acme-a", "9").into(),
             ShowDialPlan::new().context("acme-a").extension("9").into(),
+            ConfbridgeList::new("acme-a").into(),
+            ConfbridgeMute::new("acme-a", "SIP/line-1").into(),
+            ConfbridgeUnmute::everyone("acme-a").into(),
+            ConfbridgeKick::participants("acme-a").into(),
+            ConfbridgeLock::new("acme-a").into(),
+            ConfbridgeUnlock::new("acme-a").into(),
+            ConfbridgeStartRecord::new("acme-a").file("a, b.wav").into(),
+            ConfbridgeStopRecord::new("acme-a").into(),
+            ParkedCalls::new().lot("acme-a").into(),
+            Park::new(channel)
+                .lot("acme-a")
+                .space(701)
+                .time_limit(second)
+                .return_to(channel)
+                .announce_to(channel)
+                .into(),
         ];
         for (action, ..) in RULES {
             assert!(
