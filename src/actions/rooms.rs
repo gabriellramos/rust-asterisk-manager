@@ -225,6 +225,7 @@ impl Parkinglots {
     }
 }
 
+// `AnnounceChannel` is left out on purpose: the server does not handle every value of it.
 action! {
     /// Parks a channel, which waits until somebody dials its place. The user needs the `call`
     /// class in the `write` option of `manager.conf`.
@@ -252,7 +253,8 @@ impl Park {
     /// Like `with_required`, for a value that cannot have these.
     fn with_one(mut self, header: &str, value: String, separators: &[char]) -> Self {
         if value.contains(separators) {
-            self.0.refuse(format!("header '{header}' has a separator"));
+            self.0
+                .refuse(format!("header '{header}' has ',', '&' or '$'"));
         }
         self.with_required(header, value)
     }
@@ -280,13 +282,8 @@ impl Park {
     /// `PJSIP/100-00000001`: the server dials it without what comes after the last hyphen,
     /// here `PJSIP/100`. If it is the other side of the call, it hears the place.
     pub fn return_to(self, channel: impl Into<String>) -> Self {
-        // These would dial more devices, or give options to `Dial`.
-        self.with_one("TimeoutChannel", channel.into(), &[',', '&'])
-    }
-
-    /// Another channel that hears the place.
-    pub fn announce_to(self, channel: impl Into<String>) -> Self {
-        self.with_required("AnnounceChannel", channel)
+        // These would dial more devices, give options to `Dial`, or run a function.
+        self.with_one("TimeoutChannel", channel.into(), &[',', '&', '$'])
     }
 }
 

@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+-   `Tenant::restrict` refuses to change a variable with `TRANSFER` in its name, such as `BLINDTRANSFER`: the server calls back the device in it, which could be of another customer. ([#94](https://github.com/gabriellramos/rust-asterisk-manager/issues/94))
 -   The documentation of `Event::QueueCallerAbandon` said that the caller hung up. The server also sends it when the queue ends the wait, for example by its timeout. ([#96](https://github.com/gabriellramos/rust-asterisk-manager/issues/96))
 
 ## [2.5.0] - 2026-12-28

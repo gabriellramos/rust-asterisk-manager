@@ -694,9 +694,9 @@ mod tests {
             (1, |v| ConfbridgeUnlock::new(v[0]).into()),
             (2, |v| ConfbridgeStartRecord::new(v[0]).file(v[1]).into()),
             (1, |v| ConfbridgeStopRecord::new(v[0]).into()),
-            (4, |v| {
+            (3, |v| {
                 let park = Park::new(v[0]).parking_lot(v[1]);
-                park.return_to(v[2]).announce_to(v[3]).into()
+                park.return_to(v[2]).into()
             }),
         ];
         for (index, (required, build)) in actions.into_iter().enumerate() {
@@ -1101,10 +1101,17 @@ x.so                                                                    1       
         for (action, expected) in [
             (Parkinglots::new().into(), "Parkinglots"),
             (ParkedCalls::new().into(), "ParkedCalls"),
-            (ParkedCalls::new().parking_lot("a").into(), "ParkedCalls|ParkingLot: a"),
             (
-                Park::new("a").parking_lot("b").space(701).return_to("c").announce_to("d").into(),
-                "Park|Channel: a|Parkinglot: b|ParkingSpace: 701|TimeoutChannel: c|AnnounceChannel: d",
+                ParkedCalls::new().parking_lot("a").into(),
+                "ParkedCalls|ParkingLot: a",
+            ),
+            (
+                Park::new("a")
+                    .parking_lot("b")
+                    .space(701)
+                    .return_to("c")
+                    .into(),
+                "Park|Channel: a|Parkinglot: b|ParkingSpace: 701|TimeoutChannel: c",
             ),
             (ms(45_000), "Park|Channel: a|Timeout: 45000"),
             // Zero would be without a limit.
@@ -1113,7 +1120,10 @@ x.so                                                                    1       
                 Park::new("a").time_limit(Duration::MAX).into(),
                 "Park|Channel: a|Timeout: 2147483647",
             ),
-            (Park::new("a").without_time_limit().into(), "Park|Channel: a|Timeout: 0"),
+            (
+                Park::new("a").without_time_limit().into(),
+                "Park|Channel: a|Timeout: 0",
+            ),
         ] {
             assert_eq!(lines(action), format!("Action: {expected}"));
         }
@@ -1122,6 +1132,7 @@ x.so                                                                    1       
             Park::new("a").parking_lot("b,t(0)"),
             Park::new("a").return_to("PJSIP/1-01,30,U(x)-1"),
             Park::new("a").return_to("PJSIP/1&PJSIP/2-01"),
+            Park::new("a").return_to("PJSIP/1${SHELL(touch x)}-01"),
         ] {
             assert!(
                 ActionRequest::from(park.clone()).serialize().is_err(),

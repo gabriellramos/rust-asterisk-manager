@@ -66,9 +66,9 @@ const NAMES: [&str; 12] = [
 const NOT_SHARED: [&str; 3] = ["Queue", "Interface", "Conference"];
 
 /// Parts of the names of the variables that the server uses by itself, to go to a context,
-/// to run something, or to let the caller do it. For example, `TRANSFER_CONTEXT`.
-const SERVER_VARIABLES: [&str; 6] = [
-    "CONTEXT", "SEND_SUB", "EXEC", "GOTO_ON", "FEATURES", "PARKING",
+/// to run something, to call back who transferred, or to let the caller do it. For example, `TRANSFER_CONTEXT`.
+const SERVER_VARIABLES: [&str; 7] = [
+    "CONTEXT", "SEND_SUB", "EXEC", "GOTO_ON", "FEATURES", "PARKING", "TRANSFER",
 ];
 
 /// What a header of an action can have.
@@ -181,7 +181,6 @@ const RULES: [Rule; 34] = [
     // Without a parking lot, the server would choose one.
     ("Park", &[("Channel", Channel), ("Parkinglot", Lot)], &[
         ("Timeout", Anything), ("ParkingSpace", Digits), ("TimeoutChannel", WholeChannel),
-        ("AnnounceChannel", Channel),
     ]),
 ];
 
@@ -301,7 +300,7 @@ impl Tenant {
     ///   [`Originate::tenant`](crate::actions::Originate::tenant). The name of one to change
     ///   can only have letters, digits and `_`, and cannot be of one that the server uses by
     ///   itself, such as `TRANSFER_CONTEXT` or `MONITOR_EXEC`. Any name with `CONTEXT`,
-    ///   `SEND_SUB`, `EXEC`, `GOTO_ON`, `FEATURES` or `PARKING` is refused.
+    ///   `SEND_SUB`, `EXEC`, `GOTO_ON`, `FEATURES`, `PARKING` or `TRANSFER` is refused.
     ///
     /// It does not look at the names of the files of the recordings, nor at what the
     /// dialplan does with a variable or an extension. A `Getvar` reads a global variable if
@@ -430,7 +429,9 @@ impl Tenant {
         };
         let id = id.trim_end_matches([';', '1', '2']);
         let is_id = id.chars().all(|c| c.is_ascii_hexdigit());
-        let is_one = !device.contains([',', '&']) && device.matches('/').count() == 1;
+        // The server dials it from the dialplan, where others have a meaning.
+        let is_plain = |c: char| c.is_alphanumeric() || "-_./@+*#".contains(c);
+        let is_one = device.chars().all(is_plain) && device.matches('/').count() == 1;
         is_id && is_one && self.has_channel(device)
     }
 
@@ -765,6 +766,19 @@ mod tests {
             return_to("PJSIP/acme-1&PJSIP-0"),
             return_to("PJSIP/acme-1,30,U(x)-1"),
             return_to("PJSIP/acme-1-x"),
+            // And it runs the functions of the dialplan that they have.
+            return_to("PJSIP/acme-1${SHELL(touch x)}-0"),
+            return_to("PJSIP/acme-1${X}-0"),
+            ActionRequest::new("Park")
+                .header("Channel", "PJSIP/acme-1-01")
+                .header("Parkinglot", "acme-a")
+                .header("AnnounceChannel", "PJSIP/acme-1-02"),
+            // A parked call goes back to these.
+            Setvar::of_channel("PJSIP/acme-1-01", "BLINDTRANSFER", "PJSIP/beta-1-0").into(),
+            Setvar::of_channel("PJSIP/acme-1-01", "attendedtransfer", "PJSIP/beta-1-0").into(),
+            Originate::to_extension(ours, "acme-internal", "9")
+                .variable("_BLINDTRANSFER", "PJSIP/beta-1-0")
+                .into(),
             Reload::dialplan().into(),
             Reload::every_module().into(),
             ActionRequest::new("Hangup")
@@ -888,7 +902,6 @@ mod tests {
                 .space(701)
                 .time_limit(second)
                 .return_to(channel)
-                .announce_to(channel)
                 .into(),
         ];
         for (action, ..) in RULES {
