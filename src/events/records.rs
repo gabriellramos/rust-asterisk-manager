@@ -1,6 +1,6 @@
 //! The records of the calls: CDR and CEL.
 
-use super::{seconds, text};
+use super::{seconds, text, three_numbers};
 use crate::AmiMessage;
 use std::fmt;
 use std::time::{Duration, SystemTime};
@@ -8,7 +8,8 @@ use std::time::{Duration, SystemTime};
 /// A date and a time in the time zone of the server, which does not say what zone it is.
 ///
 /// To compare it with the time of another place, use
-/// [`to_system_time`](Self::to_system_time).
+/// [`to_system_time`](Self::to_system_time). Two of them are not always in order: when the
+/// summer time ends, an hour comes twice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub struct LocalTime {
@@ -27,19 +28,11 @@ pub struct LocalTime {
 }
 
 impl LocalTime {
-    /// Reads a time such as `2024-01-31 23:59:59`.
-    fn parse(text: &str) -> Option<Self> {
-        fn three<T: std::str::FromStr>(text: &str, separator: char) -> Option<[T; 3]> {
-            let is_number = |part: &str| part.bytes().all(|byte| byte.is_ascii_digit());
-            let mut parts = text.split(separator).filter(|part| is_number(part));
-            let numbers = [parts.next()?, parts.next()?, parts.next()?];
-            let is_whole = text.split(separator).count() == 3;
-            let [one, two, three] = numbers.map(|number| number.parse().ok());
-            is_whole.then_some([one?, two?, three?])
-        }
+    /// Reads a time such as `2024-01-31 23:59:59`, as [`Display`](fmt::Display) writes it.
+    pub fn parse(text: &str) -> Option<Self> {
         let (date, time) = text.split_once(' ')?;
-        let [year, month, day] = three::<u16>(date, '-')?;
-        let [hour, minute, second] = three(time, ':')?;
+        let [year, month, day] = three_numbers::<u16>(date, '-')?;
+        let [hour, minute, second] = three_numbers(time, ':')?;
         let (month, day) = (u8::try_from(month).ok()?, u8::try_from(day).ok()?);
         let is_leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
         let days = match month {
@@ -82,13 +75,12 @@ impl LocalTime {
 impl fmt::Display for LocalTime {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {
-            year, month, day, ..
-        } = self;
-        let Self {
+            year,
+            month,
+            day,
             hour,
             minute,
             second,
-            ..
         } = self;
         write!(
             f,
@@ -141,13 +133,21 @@ pub struct Cdr {
     pub uniqueid: Option<String>,
     /// What the dialplan wrote in `CDR(userfield)`.
     pub user_field: Option<String>,
-    /// The names and the values of the `[mappings]` of `cdr_manager.conf`. The `linkedid` and
-    /// the tenant are only here: `linkedid => LinkedID` and `tenantid => TenantID`.
+    /// The ID of the first channel of the call, as [`Call::id`](crate::live::Call::id). The
+    /// server only sends it with `linkedid => LinkedID` in the `[mappings]` of
+    /// `cdr_manager.conf`.
+    pub linkedid: Option<String>,
+    /// The tenant of the channel, for a server that several customers share. The server only
+    /// sends it with `tenantid => TenantID` in the `[mappings]` of `cdr_manager.conf`.
+    pub tenant_id: Option<String>,
+    /// The names and the values of all the `[mappings]` of `cdr_manager.conf`, also the two
+    /// above. The server cuts them after about 1,000 bytes.
     pub custom: Vec<(String, String)>,
 }
 
 /// The headers of a `Cdr` without the ones of the configuration, and the ones that the server
-/// can add to every event.
+/// can add to every event. Do not add others, also if they get a field: applications may read
+/// them in [`Cdr::custom`].
 const CDR_HEADERS: [&str; 26] = [
     "Event",
     "Privilege",
@@ -204,6 +204,8 @@ impl Cdr {
             ama_flags: text("AMAFlags"),
             uniqueid: text("UniqueID"),
             user_field: text("UserField"),
+            linkedid: text("LinkedID"),
+            tenant_id: text("TenantID"),
             custom: custom
                 .map(|(name, value)| (name.to_string(), value.to_string()))
                 .collect(),
@@ -231,7 +233,8 @@ pub struct Cel {
     pub uniqueid: Option<String>,
     /// The ID of the first channel of the call.
     pub linkedid: Option<String>,
-    /// The tenant of the channel, for a server that several customers share.
+    /// The tenant of the channel, for a server that several customers share. The header is
+    /// `TenantID`, and not `Tenantid` as in the other events.
     pub tenant_id: Option<String>,
     /// The number of the channel.
     pub caller_id_number: Option<String>,

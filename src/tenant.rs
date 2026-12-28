@@ -80,6 +80,9 @@ enum Allowed {
     Lot,
     /// The name of a channel or of a phone of the customer.
     Channel,
+    /// The whole name of a channel of the customer. The server dials what comes before the
+    /// last hyphen.
+    WholeChannel,
     /// The same, for a member of a queue.
     Member,
     /// An extension to transfer to. The server can call it as a `Local` channel.
@@ -177,7 +180,7 @@ const RULES: [Rule; 34] = [
     ("ParkedCalls", &[("ParkingLot", Lot)], &[]),
     // Without a parking lot, the server would choose one.
     ("Park", &[("Channel", Channel), ("Parkinglot", Lot)], &[
-        ("Timeout", Anything), ("ParkingSpace", Digits), ("TimeoutChannel", Channel),
+        ("Timeout", Anything), ("ParkingSpace", Digits), ("TimeoutChannel", WholeChannel),
         ("AnnounceChannel", Channel),
     ]),
 ];
@@ -241,7 +244,8 @@ impl Tenant {
         let mut of_others = false;
         for (header, value) in message.headers() {
             let is_tenant = ends_with_ignore_case(header, "Tenantid");
-            let is_name = NAMES.contains(&header);
+            let is_lot = header == "Name" && message.name() == "Parkinglot";
+            let is_name = is_lot || NAMES.contains(&header);
             let is_channel = ENDINGS.iter().any(|name| header.ends_with(name));
             if value.is_empty() || !(is_tenant || is_name || is_channel) {
                 continue;
@@ -347,6 +351,7 @@ impl Tenant {
             Name => self.has_prefix(value),
             Lot => self.has_prefix(value) && !value.contains(','),
             Channel => self.has_channel(value),
+            WholeChannel => self.has_whole_channel(value),
             Member => self.has_channel(value) && is_member_text(value),
             Extension => value.len() < 80 && !value.contains(['@', '/']),
             Digits => value.chars().all(is_digit),
@@ -415,6 +420,18 @@ impl Tenant {
             _ => return false,
         };
         (!needs_context || name.contains('@')) && self.has_place(name)
+    }
+
+    /// Such as `PJSIP/acme-100-00000001` or `Local/100@acme-internal-00000001;1`. What is
+    /// before the last hyphen has to be of the customer too, and only one device.
+    fn has_whole_channel(&self, name: &str) -> bool {
+        let Some((device, id)) = name.rsplit_once('-') else {
+            return false;
+        };
+        let id = id.trim_end_matches([';', '1', '2']);
+        let is_id = id.chars().all(|c| c.is_ascii_hexdigit());
+        let is_one = !device.contains([',', '&']) && device.matches('/').count() == 1;
+        is_id && is_one && self.has_channel(device)
     }
 
     /// Whether a name is of this customer, such as the one of a queue, `acme-sales`, of a
@@ -514,6 +531,7 @@ mod tests {
             Some(true),
         ),
         ("ParkeeChannel: PJSIP/line-1|Parkinglot: default", None),
+        ("Name: acme-a|StartSpace: 701", None),
         // The records.
         (
             "Channel: PJSIP/line-1|DestinationChannel: PJSIP/acme-1-01",
@@ -592,11 +610,21 @@ mod tests {
             MixMonitor::new("PJSIP/acme-1-01", "a, (b.wav")
                 .append()
                 .into(),
+            Park::new("PJSIP/acme-1-01")
+                .parking_lot("acme-a")
+                .return_to("Local/9@acme-internal-0000000a;2")
+                .into(),
         ] {
             let text = format!("{action:?}");
             assert!(is_sent(action), "{text}");
         }
         let mut accepted = Vec::new();
+        let return_to = |channel: &str| {
+            ActionRequest::new("Park")
+                .header("Channel", "PJSIP/acme-1-01")
+                .header("Parkinglot", "acme-a")
+                .header("TimeoutChannel", channel)
+        };
         for action in [
             QueueStatus::new().into(),
             QueueStatus::new().queue("beta-a").into(),
@@ -718,17 +746,25 @@ mod tests {
                 .header("RecordFile", "a.wav,,touch /tmp/x"),
             Parkinglots::new().into(),
             ParkedCalls::new().into(),
-            ParkedCalls::new().lot("beta-a").into(),
+            ParkedCalls::new().parking_lot("beta-a").into(),
             Park::new("PJSIP/acme-1-01").into(),
-            Park::new("PJSIP/acme-1-01").lot("beta-a").into(),
-            Park::new("PJSIP/beta-1-01").lot("acme-a").into(),
+            Park::new("PJSIP/acme-1-01").parking_lot("beta-a").into(),
+            Park::new("PJSIP/beta-1-01").parking_lot("acme-a").into(),
             Park::new("PJSIP/acme-1-01")
-                .lot("acme-a")
+                .parking_lot("acme-a")
                 .return_to("PJSIP/beta-1-01")
                 .into(),
             ActionRequest::new("Park")
                 .header("Channel", "PJSIP/acme-1-01")
                 .header("Parkinglot", "acme-a,c(beta-a^1^1)"),
+            // The server dials these, without what comes after the last hyphen.
+            return_to("Local/1@acme-a/n&PJSIP/beta-1-0"),
+            return_to("Local/1@acme-a/n-0"),
+            return_to("Local/100@acme-internal"),
+            return_to("PJSIP/acme-100"),
+            return_to("PJSIP/acme-1&PJSIP-0"),
+            return_to("PJSIP/acme-1,30,U(x)-1"),
+            return_to("PJSIP/acme-1-x"),
             Reload::dialplan().into(),
             Reload::every_module().into(),
             ActionRequest::new("Hangup")
@@ -841,14 +877,14 @@ mod tests {
             ConfbridgeList::new("acme-a").into(),
             ConfbridgeMute::new("acme-a", "SIP/line-1").into(),
             ConfbridgeUnmute::everyone("acme-a").into(),
-            ConfbridgeKick::participants("acme-a").into(),
+            ConfbridgeKick::non_admins("acme-a").into(),
             ConfbridgeLock::new("acme-a").into(),
             ConfbridgeUnlock::new("acme-a").into(),
             ConfbridgeStartRecord::new("acme-a").file("a, b.wav").into(),
             ConfbridgeStopRecord::new("acme-a").into(),
-            ParkedCalls::new().lot("acme-a").into(),
+            ParkedCalls::new().parking_lot("acme-a").into(),
             Park::new(channel)
-                .lot("acme-a")
+                .parking_lot("acme-a")
                 .space(701)
                 .time_limit(second)
                 .return_to(channel)
@@ -904,5 +940,10 @@ mod tests {
             assert_eq!(acme.owns_channel(&event.channel), expected, "{headers}");
         }
         assert!(acme.owns_name("acme-sales") && !acme.owns_name("beta-sales"));
+        // Only here, the name is the one of a parking lot, which may be shared.
+        for (name, expected) in [("acme-a", Some(true)), ("beta-a", None)] {
+            let lot = AmiMessage::parse(&format!("Event: Parkinglot\r\nName: {name}\r\n\r\n"));
+            assert_eq!(acme.owns(&lot), expected, "{name}");
+        }
     }
 }

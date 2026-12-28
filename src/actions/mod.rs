@@ -695,7 +695,7 @@ mod tests {
             (2, |v| ConfbridgeStartRecord::new(v[0]).file(v[1]).into()),
             (1, |v| ConfbridgeStopRecord::new(v[0]).into()),
             (4, |v| {
-                let park = Park::new(v[0]).lot(v[1]);
+                let park = Park::new(v[0]).parking_lot(v[1]);
                 park.return_to(v[2]).announce_to(v[3]).into()
             }),
         ];
@@ -1046,7 +1046,7 @@ x.so                                                                    1       
                 "ConfbridgeMute|Conference: a|Channel: b",
             ),
             (
-                ConfbridgeMute::participants("a").into(),
+                ConfbridgeMute::non_admins("a").into(),
                 "ConfbridgeMute|Conference: a|Channel: participants",
             ),
             (
@@ -1101,9 +1101,9 @@ x.so                                                                    1       
         for (action, expected) in [
             (Parkinglots::new().into(), "Parkinglots"),
             (ParkedCalls::new().into(), "ParkedCalls"),
-            (ParkedCalls::new().lot("a").into(), "ParkedCalls|ParkingLot: a"),
+            (ParkedCalls::new().parking_lot("a").into(), "ParkedCalls|ParkingLot: a"),
             (
-                Park::new("a").lot("b").space(701).return_to("c").announce_to("d").into(),
+                Park::new("a").parking_lot("b").space(701).return_to("c").announce_to("d").into(),
                 "Park|Channel: a|Parkinglot: b|ParkingSpace: 701|TimeoutChannel: c|AnnounceChannel: d",
             ),
             (ms(45_000), "Park|Channel: a|Timeout: 45000"),
@@ -1117,8 +1117,16 @@ x.so                                                                    1       
         ] {
             assert_eq!(lines(action), format!("Action: {expected}"));
         }
-        // After the comma there would be options.
-        let park: ActionRequest = Park::new("a").lot("b,t(0)").into();
-        assert!(park.serialize().is_err());
+        // After the comma there would be options, and the server dials the channel.
+        for park in [
+            Park::new("a").parking_lot("b,t(0)"),
+            Park::new("a").return_to("PJSIP/1-01,30,U(x)-1"),
+            Park::new("a").return_to("PJSIP/1&PJSIP/2-01"),
+        ] {
+            assert!(
+                ActionRequest::from(park.clone()).serialize().is_err(),
+                "{park:?}"
+            );
+        }
     }
 }

@@ -6,6 +6,7 @@ use std::time::Duration;
 
 /// The server takes these for more than one user, instead of the name of a channel.
 const EVERYONE: &str = "all";
+/// Everybody but the administrators.
 const PARTICIPANTS: &str = "participants";
 
 action! {
@@ -44,7 +45,7 @@ impl ConfbridgeListRooms {
 
 /// The actions on the users of a conference.
 macro_rules! on_users {
-    ($name:ident, $one:literal, $everyone:literal, $participants:literal) => {
+    ($name:ident, $one:literal, $everyone:literal, $non_admins:literal) => {
         impl $name {
             #[doc = $one]
             pub fn new(conference: impl Into<String>, channel: impl Into<String>) -> Self {
@@ -66,8 +67,8 @@ macro_rules! on_users {
                 Self::on(conference, EVERYONE.to_string())
             }
 
-            #[doc = $participants]
-            pub fn participants(conference: impl Into<String>) -> Self {
+            #[doc = $non_admins]
+            pub fn non_admins(conference: impl Into<String>) -> Self {
                 Self::on(conference, PARTICIPANTS.to_string())
             }
 
@@ -198,14 +199,15 @@ action! {
 }
 
 impl ParkedCalls {
-    /// The ones of every parking lot. See [`lot`](Self::lot).
+    /// The ones of every parking lot. See
+    /// [`parking_lot`](Self::parking_lot).
     pub fn new() -> Self {
         Self::action()
     }
 
     /// Only the ones of the parking lot with this name.
-    pub fn lot(self, lot: impl Into<String>) -> Self {
-        self.with_required("ParkingLot", lot)
+    pub fn parking_lot(self, name: impl Into<String>) -> Self {
+        self.with_required("ParkingLot", name)
     }
 }
 
@@ -227,7 +229,9 @@ action! {
     /// Parks a channel, which waits until somebody dials its place. The user needs the `call`
     /// class in the `write` option of `manager.conf`.
     ///
-    /// The place comes in the [`ParkedCall`](crate::events::Event::ParkedCall) event.
+    /// The place comes in the [`ParkedCall`](crate::events::Event::ParkedCall) event. Wait for
+    /// it: the server can accept the action and not park the channel, for example if the
+    /// parking lot is full.
     Park
 }
 
@@ -240,15 +244,17 @@ impl Park {
     }
 
     /// The name of the parking lot.
-    pub fn lot(self, lot: impl Into<String>) -> Self {
-        let lot = lot.into();
+    pub fn parking_lot(self, name: impl Into<String>) -> Self {
         // After a comma there would be options.
-        let is_valid = !lot.contains(',');
-        let mut park = self.with_required("Parkinglot", lot);
-        if !is_valid {
-            park.0.refuse("parking lot has ','".to_string());
+        self.with_one("Parkinglot", name.into(), &[','])
+    }
+
+    /// Like `with_required`, for a value that cannot have these.
+    fn with_one(mut self, header: &str, value: String, separators: &[char]) -> Self {
+        if value.contains(separators) {
+            self.0.refuse(format!("header '{header}' has a separator"));
         }
-        park
+        self.with_required(header, value)
     }
 
     /// The place. If it is taken, or the parking lot does not have it, the server chooses
@@ -271,9 +277,11 @@ impl Park {
     }
 
     /// The channel that gets the call back if nobody takes it, by its whole name, such as
-    /// `PJSIP/100-00000001`. If it is the other side of the call, it hears the place.
+    /// `PJSIP/100-00000001`: the server dials it without what comes after the last hyphen,
+    /// here `PJSIP/100`. If it is the other side of the call, it hears the place.
     pub fn return_to(self, channel: impl Into<String>) -> Self {
-        self.with_required("TimeoutChannel", channel)
+        // These would dial more devices, or give options to `Dial`.
+        self.with_one("TimeoutChannel", channel.into(), &[',', '&'])
     }
 
     /// Another channel that hears the place.

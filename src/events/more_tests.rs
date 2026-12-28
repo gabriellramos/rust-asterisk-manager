@@ -465,6 +465,7 @@ fn test_record_of_a_call_has_its_times_and_the_headers_of_the_configuration() {
         (cdr.ama_flags, cdr.user_field),
         (some("DOCUMENTATION"), some("x"))
     );
+    assert_eq!((cdr.linkedid, cdr.tenant_id), (some("1.0"), None));
     // The ones of `mappings`, in `cdr_manager.conf`.
     let custom = [("LinkedID", "1.0"), ("Mine", "")];
     assert_eq!(
@@ -489,6 +490,7 @@ fn test_local_time_needs_the_offset_of_the_server() {
         time("1970-01-01 00:00:00").unwrap().to_system_time(3600),
         None
     );
+    assert_eq!(LocalTime::parse(&sao_paulo.to_string()), Some(sao_paulo));
     // The leap second.
     assert!(time("2016-12-31 23:59:60").is_some());
     for invalid in [
@@ -630,6 +632,9 @@ fn test_parked_call_has_its_place_and_its_time_limit() {
         ("18446744073709551615", 46, Some(45)),
         ("0", 0, None),
         ("18446744073709551611", 5, None),
+        // From a server of 32 bits.
+        ("4294967295", 46, Some(45)),
+        ("4294967266", 30, None),
     ] {
         let text = format!(
             "{}{lot}ParkingTimeout: {left}\nParkingDuration: {duration}\n",

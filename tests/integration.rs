@@ -2040,7 +2040,7 @@ mod actions {
     }
 
     /// The events of a list that `choose` accepts.
-    async fn listed<T>(
+    pub(super) async fn listed<T>(
         manager: &Manager,
         action: impl Into<ActionRequest>,
         choose: impl Fn(Event) -> Option<T>,
@@ -2681,30 +2681,12 @@ mod live {
 
 /// The records of the calls, the conferences and the parked calls.
 mod records {
+    use super::actions::listed;
+    use super::typed_events::wait_for_event as find;
     use super::*;
     use asterisk_manager::actions::*;
     use asterisk_manager::events::{Cel, ConfbridgeUser, Event, ParkedCall};
     use std::time::SystemTime;
-
-    async fn find<T>(
-        updates: &mut (impl Stream<Item = Update> + Unpin),
-        mut select: impl FnMut(Event) -> Option<T>,
-    ) -> T {
-        wait_for_message(updates, |message| {
-            let event = Event::from(message);
-            let typed = ["Confbridge", "Parked", "UnParked", "Cdr", "CEL"];
-            let is_typed = typed.iter().any(|name| message.name().starts_with(name));
-            let is_end = message.name().ends_with("Complete");
-            assert!(!is_typed || is_end || event != Event::Other, "{message:?}");
-            select(event)
-        })
-        .await
-    }
-
-    async fn listed(manager: &Manager, action: impl Into<ActionRequest>) -> Vec<Event> {
-        let messages = manager.list(action).await.unwrap();
-        messages.iter().map(Event::from).collect()
-    }
 
     async fn output(manager: &Manager, command: &str) -> Vec<String> {
         let command = ActionRequest::new("Command").header("Command", command);
@@ -2818,7 +2800,7 @@ mod records {
             _ => None,
         });
         assert_eq!(muted.await.channel.name, names[1]);
-        let list = listed(&manager, ConfbridgeList::new(conference)).await;
+        let list = listed(&manager, ConfbridgeList::new(conference), Some).await;
         assert_eq!(list.len(), 2, "{list:?}");
         for (user, is_muted) in users.iter().zip([false, true]) {
             let id = &user.channel.uniqueid;
@@ -2840,7 +2822,7 @@ mod records {
 
         // Nobody else can enter.
         manager.send(ConfbridgeLock::new(conference)).await.unwrap();
-        let rooms = listed(&manager, ConfbridgeListRooms::new()).await;
+        let rooms = listed(&manager, ConfbridgeListRooms::new(), Some).await;
         let room = rooms.into_iter().find_map(|event| match event {
             Event::ConfbridgeListRooms(room) if is_ours(&room.conference) => Some(room),
             _ => None,
@@ -2922,7 +2904,7 @@ mod records {
         let manager = connect().await;
         let mut updates = manager.messages_stream().await;
         let seconds = |seconds| Some(Duration::from_secs(seconds));
-        let lots = listed(&manager, Parkinglots::new()).await;
+        let lots = listed(&manager, Parkinglots::new(), Some).await;
         let lot = lots.into_iter().find_map(|event| match event {
             Event::Parkinglot(lot) if lot.name == "lot-taken" => Some(lot),
             _ => None,
@@ -2930,29 +2912,31 @@ mod records {
         let lot = lot.unwrap();
         assert_eq!((lot.start_space, lot.stop_space), (Some(701), Some(702)));
         assert_eq!(lot.time_limit, seconds(45));
-        assert!(listed(&manager, ParkedCalls::new().lot("lot-taken"))
-            .await
-            .is_empty());
+        assert!(
+            listed(&manager, ParkedCalls::new().parking_lot("lot-taken"), Some)
+                .await
+                .is_empty()
+        );
 
         // One in the place that it asks for and without a limit, and one with the defaults.
         let ids = [
             call(&manager, "Wait", "20").await,
             call(&manager, "Wait", "20").await,
         ];
-        let park = Park::new(&ids[0]).lot("lot-taken").space(702);
+        let park = Park::new(&ids[0]).parking_lot("lot-taken").space(702);
         manager.send(park.without_time_limit()).await.unwrap();
         let first = parked(&mut updates, &ids[0]).await;
         assert_eq!((first.space, first.time_limit), (Some(702), None));
         assert_eq!(first.parking_lot.as_deref(), Some("lot-taken"));
         manager
-            .send(Park::new(&ids[1]).lot("lot-taken"))
+            .send(Park::new(&ids[1]).parking_lot("lot-taken"))
             .await
             .unwrap();
         let second = parked(&mut updates, &ids[1]).await;
         assert_eq!((second.space, second.time_limit), (Some(701), seconds(45)));
         // A moment later, the limits are the same.
         sleep(Duration::from_millis(1100)).await;
-        let list = listed(&manager, ParkedCalls::new().lot("lot-taken")).await;
+        let list = listed(&manager, ParkedCalls::new().parking_lot("lot-taken"), Some).await;
         let mut limits: Vec<_> = list
             .into_iter()
             .map(|event| match event {
@@ -2980,6 +2964,48 @@ mod records {
 
     #[tokio::test]
     #[ignore = "requires a running Asterisk server"]
+    async fn parked_call_goes_back_to_the_device_of_a_channel() {
+        let manager = connect().await;
+        let mut updates = manager.messages_stream().await;
+        let ids = [
+            call(&manager, "Wait", "20").await,
+            call(&manager, "Wait", "20").await,
+        ];
+        let name = |event| match event {
+            Event::CoreShowChannel(show) if show.channel.uniqueid == ids[1] => {
+                Some(show.channel.name)
+            }
+            _ => None,
+        };
+        let name = listed(&manager, CoreShowChannels::new(), name)
+            .await
+            .remove(0);
+        let park = Park::new(&ids[0]).parking_lot("lot-returned");
+        let park = park.time_limit(Duration::from_secs(1)).return_to(&name);
+        manager.send(park).await.unwrap();
+        let mut parker = None;
+        // The server dials the name without its end.
+        let dialed = find(&mut updates, |event| match event {
+            Event::ParkedCall(call) if call.parkee.uniqueid == ids[0] => {
+                parker = call.parker_dial_string;
+                None
+            }
+            Event::DialBegin(dial)
+                if dial.caller.as_ref().is_some_and(|c| c.uniqueid == ids[0]) =>
+            {
+                Some(dial.dial_string)
+            }
+            _ => None,
+        });
+        assert_eq!(dialed.await.as_deref(), Some("sipp-answer"));
+        assert_eq!(parker.as_deref(), Some("PJSIP/sipp-answer"));
+        for id in ids {
+            manager.send(Hangup::new(id)).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
     async fn parked_call_ends_by_its_limit_or_by_itself() {
         let manager = connect().await;
         let mut updates = manager.messages_stream().await;
@@ -2989,11 +3015,15 @@ mod records {
         ];
         let limit = Duration::from_secs(1);
         manager
-            .send(Park::new(&ids[0]).lot("lot-ended").time_limit(limit))
+            .send(
+                Park::new(&ids[0])
+                    .parking_lot("lot-ended")
+                    .time_limit(limit),
+            )
             .await
             .unwrap();
         manager
-            .send(Park::new(&ids[1]).lot("lot-ended"))
+            .send(Park::new(&ids[1]).parking_lot("lot-ended"))
             .await
             .unwrap();
         parked(&mut updates, &ids[1]).await;
@@ -3832,7 +3862,7 @@ mod typed_events {
     use std::time::SystemTime;
 
     /// Returns the first value that `select` extracts from the typed events.
-    async fn wait_for_event<T>(
+    pub(super) async fn wait_for_event<T>(
         updates: &mut (impl Stream<Item = Update> + Unpin),
         mut select: impl FnMut(Event) -> Option<T>,
     ) -> T {
@@ -3852,9 +3882,22 @@ mod typed_events {
                 "Hold",
                 "Unhold",
                 "OriginateResponse",
+                "Confbridge",
+                "Parked",
+                "UnParked",
+                "Cdr",
+                "CEL",
             ];
+            // The ends of the lists.
+            let is_end = [
+                "ConfbridgeListComplete",
+                "ConfbridgeListRoomsComplete",
+                "ParkedCallsComplete",
+            ]
+            .contains(&message.name());
             let is_typed = typed.iter().any(|name| message.name().starts_with(name))
-                && message.name() != "HangupRequest";
+                && message.name() != "HangupRequest"
+                && !is_end;
             assert!(!is_typed || event != Event::Other, "{message:?}");
             select(event)
         })

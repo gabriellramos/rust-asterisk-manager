@@ -209,7 +209,8 @@ pub enum Event {
     /// The server only sends it with the module `cdr_manager` and `enabled = yes` in
     /// `cdr_manager.conf`, to a user with the `cdr` class in the `read` option.
     Cdr(Box<Cdr>),
-    /// A step of a call, for its record. The server only sends it with the module
+    /// A step of a call, for its record. The server writes the tenant as `TenantID` here, and
+    /// not as in the other events: [`Cel::tenant_id`] has it. It only sends it with the module
     /// `cel_manager`, and with `enable = yes`, the `events` and `enabled = yes` in `[manager]`
     /// in `cel.conf`.
     CEL(Box<Cel>),
@@ -950,6 +951,16 @@ fn unescape(value: &str) -> String {
 
 fn number<T: FromStr>(message: &AmiMessage, name: &str) -> Option<T> {
     message.get(name)?.parse().ok()
+}
+
+/// Reads three numbers, such as `01:02:03`.
+fn three_numbers<T: FromStr>(text: &str, separator: char) -> Option<[T; 3]> {
+    let mut parts = text.split(separator).map(|part| {
+        let is_number = part.bytes().all(|byte| byte.is_ascii_digit());
+        part.parse().ok().filter(|_| is_number)
+    });
+    let numbers = [parts.next()??, parts.next()??, parts.next()??];
+    parts.next().is_none().then_some(numbers)
 }
 
 fn seconds(message: &AmiMessage, name: &str) -> Option<Duration> {

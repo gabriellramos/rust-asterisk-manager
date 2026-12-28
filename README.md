@@ -465,7 +465,7 @@ Conferences and parked calls:
 manager.send(ConfbridgeMute::new("sales", "PJSIP/100-00000001")).await?;
 manager.send(ConfbridgeLock::new("sales")).await?;
 
-let park = Park::new(&channel).lot("default").time_limit(Duration::from_secs(60));
+let park = Park::new(&channel).parking_lot("default").time_limit(Duration::from_secs(60));
 manager.send(park).await?;
 for message in manager.list(ParkedCalls::new()).await? {
     if let Event::ParkedCall(call) = Event::from(&message) {

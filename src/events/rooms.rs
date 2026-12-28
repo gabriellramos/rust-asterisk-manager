@@ -175,22 +175,23 @@ pub struct Parkinglot {
 
 impl ParkedCall {
     pub(super) fn parse(message: &AmiMessage) -> Option<Self> {
-        let duration = number::<i64>(message, "ParkingDuration");
+        let duration = seconds(message, "ParkingDuration");
         // It is the time that is left. Without a limit, or if the limit is over, it is negative,
-        // and the server writes it as an unsigned number.
-        let left = number::<u64>(message, "ParkingTimeout").map(|left| left as i64);
-        let limit = left
-            .zip(duration)
-            .and_then(|(left, duration)| left.checked_add(duration));
-        let to_duration = |seconds: i64| seconds.try_into().ok().map(Duration::from_secs);
+        // and the server writes it as an unsigned number, of 32 bits in some servers.
+        let left = number::<u64>(message, "ParkingTimeout")
+            .map(|left| u32::try_from(left).map_or(left as i64, |left| i64::from(left as i32)));
+        let limit = left.zip(duration);
+        let limit =
+            limit.and_then(|(left, duration)| left.checked_add_unsigned(duration.as_secs()));
+        let limit = limit.and_then(|limit| u64::try_from(limit).ok());
         Some(Self {
             parkee: Channel::parse(message, "Parkee")?,
             retriever: Channel::parse(message, "Retriever"),
             parker_dial_string: text(message, "ParkerDialString"),
             parking_lot: text(message, "Parkinglot"),
             space: number(message, "ParkingSpace"),
-            time_limit: limit.and_then(to_duration).filter(|limit| !limit.is_zero()),
-            duration: duration.and_then(to_duration),
+            time_limit: limit.filter(|limit| *limit > 0).map(Duration::from_secs),
+            duration,
         })
     }
 }
