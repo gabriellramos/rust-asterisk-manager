@@ -128,7 +128,7 @@ pub enum Update {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parse_ami_protocol_message;
+    use crate::connection::parse_ami_protocol_message;
     use serde_json::json;
 
     const BLOCK: &str = "Event: Newchannel\r\nChannel: PJSIP/1\r\nChanVariable: A=1: x\r\n\

@@ -1,10 +1,9 @@
 //! Entry points for the fuzz targets in `fuzz/`. They panic when a property does
 //! not hold. Only compiled by `cargo fuzz`.
 
+use crate::connection::{describe_dropped, parse_ami_protocol_message};
 use crate::events::Event;
-use crate::{
-    describe_dropped, parse_ami_protocol_message, ActionRequest, AmiEvent, AmiMessage, AmiResponse,
-};
+use crate::{ActionRequest, AmiEvent, AmiMessage, AmiResponse};
 use serde::Deserialize;
 
 /// Whatever the server sends must not cause a panic, and an event with a name
