@@ -1,0 +1,46 @@
+# The events and the actions of Asterisk that have no type on purpose, for scripts/coverage.py.
+# An ActionRequest sends any action, and an AmiMessage has any event.
+
+event *Complete: the end of a list, which Manager::list reads
+
+# Deprecated since Asterisk 19.
+event Meetme*: ConfBridge has types, and replaces it
+action Meetme*: ConfBridge has types, and replaces it
+
+# Cards for telephone lines.
+event DAHDIChannel: only for the cards of DAHDI
+event Alarm*: only for the cards of DAHDI
+event SpanAlarm*: only for the cards of DAHDI
+event DNDState: only for the cards of DAHDI
+event MCID: only for the cards of DAHDI
+event Wink: only for the cards of DAHDI
+event AOC-?: the cost of the calls in ISDN lines
+action DAHDI*: only for the cards of DAHDI
+action PRI*: only for the cards of DAHDI
+action AOCMessage: the cost of the calls in ISDN lines
+
+# Old protocols.
+event FAX*: fax
+event ReceiveFAX: fax
+event SendFAX: fax
+action FAX*: fax
+action IAX*: only for IAX2
+action PlayMF: tones of old telephone exchanges
+action JabberSend: XMPP
+
+# What the manager already does.
+action Challenge: Manager::connect_and_login does it
+action Login: Manager::connect_and_login does it
+action Logoff: Manager::disconnect does it
+action Events: EventFilter chooses the events
+action Filter: EventFilter does it
+action Ping: the heartbeat of the manager does it
+action WaitEvent: only for AMI over HTTP
+
+# For who develops Asterisk or administers the machine.
+event DeadlockStart: only for who develops Asterisk
+event LogChannel: about the files of the log
+action LoggerRotate: about the files of the log
+action BridgeTechnology*: only for who develops Asterisk
+action LocalOptimizeAway: only for who develops Asterisk
+action SorceryMemoryCache*: the caches of the configuration
