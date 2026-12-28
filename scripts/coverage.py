@@ -24,11 +24,22 @@ from pathlib import Path
 CRATE = Path(__file__).resolve().parent.parent
 INCLUDE = "{http://www.w3.org/2001/XInclude}include"
 BLOCK = re.compile(r"/\*\*\* DOCUMENTATION\b(.*?)\*\*\*/", re.DOTALL)
+# The parameters of another event, action or application: every one, one, or the ones with a text in the name.
+POINTER = re.compile(
+    r"""xpointer\(/?docs/(?P<kind>managerEvent|manager|application)\[@name=['"](?P<name>[\w-]+)['"]\](?:/managerEventInstance)?/syntax
+    /parameter(?:\[@name=['"](?P<exact>[^'"]+)['"]\]|\[contains\(@name,\s*['"](?P<part>[^'"]+)['"]\)\])?\)""",
+    re.VERBOSE,
+)
+# The words of Rust that a field cannot be.
+KEYWORDS = set(
+    "as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut "
+    "pub ref return self static struct super trait true type unsafe use where while yield".split()
+)
 
 
 @dataclass
 class Documented:
-    """What the documentation says that an event has. The snapshots are their prefixes."""
+    """What the documentation says that an event or an action has. The snapshots are their prefixes."""
 
     headers: list = field(default_factory=list)
     channels: list = field(default_factory=list)
@@ -59,37 +70,37 @@ def roots(folder):
 
 
 def documented(folder):
-    """The events, by name, and the names of the actions."""
-    syntaxes, actions = {}, set()
+    """The events and the actions, by name."""
+    # By kind and name, because an event and an action can have the same one.
+    syntaxes = {"managerEvent": {}, "manager": {}, "application": {}}
     for root in roots(folder):
-        actions.update(action.get("name") for action in root.iter("manager"))
-        for event in root.iter("managerEvent"):
-            syntaxes.setdefault(event.get("name"), []).extend(event.iter("syntax"))
-    if not syntaxes:
+        for kind, names in syntaxes.items():
+            for item in root.iter(kind):
+                names.setdefault(item.get("name"), []).extend(child for syntax in item.iter("syntax") for child in syntax)
+    if not syntaxes["managerEvent"]:
         sys.exit(f"{folder}: no documentation of Asterisk")
 
-    def headers(name, wanted=None, seen=()):
-        for item in items(name):
-            if item.tag == "parameter" and wanted in (None, item.get("name")):
+    def headers(kind, name, seen=()):
+        for item in syntaxes[kind].get(name, []):
+            if item.tag == "parameter":
                 yield item.get("name")
-            elif item.tag == INCLUDE:
-                found = re.search(r"managerEvent\[@name='(\w+)'\].*/parameter(?:\[@name='([\w-]+)'\])?\)", item.get("xpointer"))
-                if found and found[1] not in seen:
-                    for header in headers(found[1], found[2], (*seen, name)):
-                        if wanted in (None, header):
-                            yield header
+            elif item.tag == INCLUDE and (kind, name) not in seen:
+                pointer = item.get("xpointer")
+                found = POINTER.fullmatch(pointer)
+                if not found or found["name"] not in syntaxes[found["kind"]]:
+                    print(f"{name}: cannot read {pointer}", file=sys.stderr)
+                    continue
+                for header in headers(found["kind"], found["name"], (*seen, (kind, name))):
+                    if found["exact"] in (None, header) and (found["part"] or "") in header:
+                        yield header
 
-    def items(name):
-        return [item for syntax in syntaxes.get(name, []) for item in syntax]
+    def described(kind, name):
+        def prefixes(tag):
+            return unique(item.get("prefix", "") for item in syntaxes[kind][name] if item.tag == tag)
 
-    def prefixes(name, tag):
-        return unique(item.get("prefix", "") for item in items(name) if item.tag == tag)
+        return Documented(unique(headers(kind, name)), prefixes("channel_snapshot"), prefixes("bridge_snapshot"))
 
-    events = {
-        name: Documented(unique(headers(name)), prefixes(name, "channel_snapshot"), prefixes(name, "bridge_snapshot"))
-        for name in syntaxes
-    }
-    return events, actions
+    return tuple({name: described(kind, name) for name in syntaxes[kind]} for kind in ("managerEvent", "manager"))
 
 
 def unique(items):
@@ -97,21 +108,26 @@ def unique(items):
 
 
 def typed(crate):
-    """The code that reads each event with a type, and the names of the actions with one."""
+    """The code that reads each event with a type, and the names of the actions with one.
+
+    It is found by the layout that rustfmt gives: the arms of the `match` in `Event::parse`, the
+    `impl` of the types that they name, and the functions `fn name(message: &AmiMessage, ...)`
+    that these call, but not the ones that those call. A header is read if its name is there.
+    """
+    flags = re.DOTALL | re.MULTILINE
     source = "\n".join(path.read_text(encoding="utf-8") for path in sorted((crate / "src/events").glob("*.rs")))
-    arms = re.findall(r'^            "([A-Z]\w+)" => (.*?)(?=^            ["_]|^        \};)', source, re.DOTALL | re.MULTILINE)
-    blocks = re.findall(r"^impl (\w+) \{\n(.*?)^\}", source, re.DOTALL | re.MULTILINE)
-    helpers = re.findall(r"^fn (\w+)\(message: &AmiMessage.*?^\}", source, re.DOTALL | re.MULTILINE)
-    helpers = {name: re.search(rf"^fn {name}\(.*?^\}}", source, re.DOTALL | re.MULTILINE)[0] for name in helpers}
+    arms = re.findall(r'^            "([A-Z]\w+)" => (.*?)(?=^            ["_]|^        \};)', source, flags)
+    blocks = re.findall(r"^impl (\w+) \{\n(.*?)^\}", source, flags)
+    functions = {found[1]: found[0] for found in re.finditer(r"^fn (\w+)\(message: &AmiMessage.*?^\}", source, flags)}
     events = {}
     for name, code in arms:
         types = set(re.findall(r"(\w+)::parse", code)) - {"Channel", "Bridge"}
         code += "".join(block for type_name, block in blocks if type_name in types)
-        called = re.findall(r"\b(\w+)\(message", code)
-        events[name] = code + "".join(helpers[helper] for helper in unique(called) if helper in helpers)
+        called = unique(re.findall(r"\b(\w+)\(message", code))
+        events[name] = code + "".join(functions.get(function, "") for function in called)
     actions = set()
     for path in (crate / "src/actions").glob("*.rs"):
-        for block in re.findall(r"^action! \{\n(.*?)^\}", path.read_text(encoding="utf-8"), re.DOTALL | re.MULTILINE):
+        for block in re.findall(r"^action! \{\n(.*?)^\}", path.read_text(encoding="utf-8"), flags):
             found = re.search(r'^    (\w+)(?: = "(\w+)")?$', block, re.MULTILINE)
             actions.add(found[2] or found[1])
     return events, actions
@@ -159,65 +175,74 @@ def list_missing(crate, folder):
 
 
 def list_headers(crate, folder):
-    events, _ = documented(folder)
-    for name, code in sorted(typed(crate)[0].items()):
-        if name not in events:
+    # The documentation does not always write a name as the server does.
+    types = {name.lower(): code for name, code in typed(crate)[0].items()}
+    for name, event in sorted(documented(folder)[0].items()):
+        code = types.get(name.lower())
+        if code is None:
             continue
-        event = events[name]
-        texts = {text.lower() for text in re.findall(r'"([\w-]*)"', code)}
-        channels = {prefix.lower() for prefix in re.findall(r'[Cc]hannel(?:::parse)?\((?:message, )?"(\w*)"\)', code)}
-        bridges = {prefix.lower() for prefix in re.findall(r'[Bb]ridge(?:::parse)?\((?:message, )?"(\w*)"\)', code)}
-        rest = Documented(
-            [header for header in event.headers if header.lower() not in texts],
-            [prefix for prefix in event.channels if prefix.lower() not in channels],
-            [prefix for prefix in event.bridges if prefix.lower() not in bridges],
-        )
-        if rest.names():
-            print(f"{name}: {', '.join(rest.names())}")
+
+        def prefixes(kind):
+            return re.findall(rf'{kind}(?:::parse)?\((?:message, )?"(\w*)"\)', code, re.IGNORECASE)
+
+        read = Documented(re.findall(r'"([\w-]*)"', code), prefixes("channel"), prefixes("bridge"))
+        read = {item.lower() for item in read.names()}
+        rest = [item for item in event.names() if item.lower() not in read]
+        if rest:
+            print(f"{name}: {', '.join(rest)}")
     return 0
 
 
 def compare(old, new):
-    (old_events, old_actions), (new_events, new_actions) = documented(old), documented(new)
-    for kind, before, after in (("event", old_events, new_events), ("action", old_actions, new_actions)):
+    for kind, before, after in zip(("event", "action"), documented(old), documented(new)):
         for name in sorted(set(after) - set(before)):
             print(f"+ {kind} {name}")
         for name in sorted(set(before) - set(after)):
             print(f"- {kind} {name}")
-    for name in sorted(set(old_events) & set(new_events)):
-        before, after = old_events[name].names(), new_events[name].names()
-        changes = [f"+ {item}" for item in after if item not in before]
-        changes += [f"- {item}" for item in before if item not in after]
-        if changes:
-            print(f"event {name}: {', '.join(changes)}")
+        for name in sorted(set(before) & set(after)):
+            old_names, new_names = before[name].names(), after[name].names()
+            changes = [f"+ {item}" for item in new_names if item not in old_names]
+            changes += [f"- {item}" for item in old_names if item not in new_names]
+            if changes:
+                print(f"{kind} {name}: {', '.join(changes)}")
     return 0
 
 
-def snake(name):
-    words = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|-", "_", name)
-    return words.lower()
+def field_of(name):
+    """A name that a field can have."""
+    name = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|-", "_", name).lower()
+    if name[0].isdigit():
+        return f"_{name}"
+    return f"{name}_" if name in KEYWORDS else name
 
 
-def skeleton(folder, name):
-    events, _ = documented(folder)
-    if name not in events:
-        sys.exit(f"the event '{name}' is not documented")
-    event = events[name]
+def skeleton(folder, wanted):
+    events = documented(folder)[0]
+    name = next((name for name in events if name.lower() == wanted.lower()), None)
+    if name is None:
+        sys.exit(f"the event '{wanted}' is not documented")
+    event, type_name = events[name], name.replace("-", "")
     fields = []
     for kind, prefixes in (("Channel", event.channels), ("Bridge", event.bridges)):
         for prefix in prefixes:
-            needed = not prefix and kind == "Channel"
-            field_name = snake(prefix + kind)
-            type_name = kind if needed else f"Option<{kind}>"
-            fields.append((field_name, type_name, f'{kind}::parse(message, "{prefix}"){"?" if needed else ""}'))
+            value = f'{kind}::parse(message, "{prefix}")'
+            if kind == "Channel" and not prefix:
+                fields.append(("channel", kind, f"{value}?"))
+            else:
+                fields.append((field_of(prefix + kind), f"Option<{kind}>", value))
+    numbered = [header for header in event.headers if re.search(r"[a-z]X[A-Z]", header)]
     for header in event.headers:
-        fields.append((snake(header), "Option<String>", f'text(message, "{header}")'))
-    print(f"/// See [`Event::{name}`](super::Event::{name}).")
+        if header not in numbered:
+            fields.append((field_of(header), "Option<String>", f'text(message, "{header}")'))
+    for header in numbered:
+        print(f"// TODO: `{header}` has a number instead of the X.")
+    print(f"/// See [`Event::{type_name}`](super::Event::{type_name}).")
     print("#[derive(Debug, Clone, PartialEq, Eq)]\n#[non_exhaustive]")
-    print(f"pub struct {name} {{")
-    for field_name, type_name, _ in fields:
-        print(f"    /// TODO: the unit, and when it is missing.\n    pub {field_name}: {type_name},")
-    print(f"}}\n\nimpl {name} {{\n    pub(super) fn parse(message: &AmiMessage) -> Option<Self> {{\n        Some(Self {{")
+    print(f"pub struct {type_name} {{")
+    for field_name, field_type, _ in fields:
+        print(f"    /// TODO: the unit, and when it is missing.\n    pub {field_name}: {field_type},")
+    print(f"}}\n\nimpl {type_name} {{")
+    print("    pub(super) fn parse(message: &AmiMessage) -> Option<Self> {\n        Some(Self {")
     for field_name, _, value in fields:
         print(f"            {field_name}: {value},")
     print("        })\n    }\n}")

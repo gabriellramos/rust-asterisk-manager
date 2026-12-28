@@ -19,11 +19,11 @@ action DAHDI*: only for the cards of DAHDI
 action PRI*: only for the cards of DAHDI
 action AOCMessage: the cost of the calls in ISDN lines
 
-# Old protocols.
-event FAX*: fax
-event ReceiveFAX: fax
-event SendFAX: fax
-action FAX*: fax
+# The tests have no server with these.
+event FAX*: needs the module res_fax and a driver for it
+event ReceiveFAX: needs the module res_fax and a driver for it
+event SendFAX: needs the module res_fax and a driver for it
+action FAX*: needs the module res_fax and a driver for it
 action IAX*: only for IAX2
 action PlayMF: tones of old telephone exchanges
 action JabberSend: XMPP
@@ -42,5 +42,4 @@ event DeadlockStart: only for who develops Asterisk
 event LogChannel: about the files of the log
 action LoggerRotate: about the files of the log
 action BridgeTechnology*: only for who develops Asterisk
-action LocalOptimizeAway: only for who develops Asterisk
 action SorceryMemoryCache*: the caches of the configuration
