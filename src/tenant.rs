@@ -263,9 +263,10 @@ impl Tenant {
     ///   [`to_spy`](crate::actions::Originate::to_spy). Another application could call
     ///   anyone.
     /// - A variable cannot be a function, such as `QUEUE_MEMBER(...)`, except for
-    ///   [`Originate::tenant`](crate::actions::Originate::tenant). It cannot change one that
-    ///   the server uses by itself, such as `TRANSFER_CONTEXT` or `MONITOR_EXEC`. Any name
-    ///   with `CONTEXT`, `SEND_SUB`, `EXEC`, `GOTO_ON`, `FEATURES` or `PARKING` is refused.
+    ///   [`Originate::tenant`](crate::actions::Originate::tenant). The name of one to change
+    ///   can only have letters, digits and `_`, and cannot be of one that the server uses by
+    ///   itself, such as `TRANSFER_CONTEXT` or `MONITOR_EXEC`. Any name with `CONTEXT`,
+    ///   `SEND_SUB`, `EXEC`, `GOTO_ON`, `FEATURES` or `PARKING` is refused.
     ///
     /// It does not look at the names of the files of the recordings, nor at what the
     /// dialplan does with a variable or an extension. A `Getvar` reads a global variable if
@@ -325,8 +326,11 @@ impl Tenant {
             }
             Variable => !value.contains('('),
             NewVariable => {
+                // The server takes some other characters out of the name.
+                let is_plain = |c: char| c.is_ascii_alphanumeric() || c == '_';
                 let name = value.to_ascii_uppercase();
-                !value.contains('(') && !SERVER_VARIABLES.iter().any(|part| name.contains(part))
+                name.chars().all(is_plain)
+                    && !SERVER_VARIABLES.iter().any(|part| name.contains(part))
             }
             Argument => is_one_argument(value),
             RecordingOptions => {
@@ -591,6 +595,14 @@ mod tests {
                 .into(),
             ActionRequest::from(Originate::to_extension(ours, "acme-internal", "9"))
                 .header("Variable", "A=1,DB(a/b)=1"),
+            // The server takes these characters out of the name.
+            ActionRequest::from(Originate::to_extension(ours, "acme-internal", "9"))
+                .header("Variable", r"TRANSFER_CON\TEXT=beta-a"),
+            ActionRequest::from(Originate::to_extension(ours, "acme-internal", "9"))
+                .header("Variable", "TRANSFER_CON\"\"TEXT=beta-a"),
+            ActionRequest::from(Originate::to_extension(ours, "acme-internal", "9"))
+                .header("Variable", r"A,TRANSFER_CON\TEXT=beta-a"),
+            Originate::to_application(ours, "ChanSpy", "PJSIP/acme-1,uqEx").into(),
             ActionRequest::from(Originate::to_extension(ours, "acme-internal", "9"))
                 .header("PreDialGoSub", "beta-internal,s,1"),
             ActionRequest::new("QueueStatus").header("Queue ", "acme-a"),
@@ -674,6 +686,14 @@ mod tests {
             error.contains("Channel") && !error.contains("beta"),
             "{error}"
         );
+
+        // Another restriction does not take the place of the first one.
+        let beta = Tenant::new("beta");
+        for queue in ["acme-a", "beta-a"] {
+            let status = || QueueStatus::new().queue(queue);
+            assert!(beta.restrict(acme.restrict(status())).serialize().is_err());
+            assert!(acme.restrict(beta.restrict(status())).serialize().is_err());
+        }
     }
 
     /// When an action gets another option, add it here and to `RULES`.

@@ -743,6 +743,19 @@ mod tests {
     }
 
     #[test]
+    fn test_id_of_a_recording_is_not_empty() {
+        let response = |id: &str| AmiResponse {
+            response: "Success".to_string(),
+            action_id: None,
+            message: None,
+            command_output: None,
+            fields: [("MixMonitorID".to_string(), id.into())].into(),
+        };
+        assert_eq!(MixMonitor::id(&response("0x1")), Some("0x1"));
+        assert_eq!(MixMonitor::id(&response("")), None);
+    }
+
+    #[test]
     fn test_name_of_a_recording_cannot_run_a_command() {
         let record = |file: &str| MixMonitor::new("PJSIP/1-1", file);
         let expected = [
