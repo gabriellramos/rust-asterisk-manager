@@ -2,7 +2,7 @@
 
 use super::{number, text, Channel};
 use crate::AmiMessage;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// See [`Event::PeerStatus`](super::Event::PeerStatus).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,6 +96,87 @@ pub struct FullyBooted {
     pub last_reload: Option<Duration>,
 }
 
+/// The server sends 0 or `N/A` if it did not measure.
+fn round_trip(message: &AmiMessage) -> Option<Duration> {
+    let time = number(message, "RoundtripUsec").filter(|time| *time > 0);
+    time.map(Duration::from_micros)
+}
+
+/// See [`Event::EndpointList`](super::Event::EndpointList).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EndpointList {
+    /// Its name, such as `100` for the channels `PJSIP/100-...`.
+    pub endpoint: String,
+    /// The names of its AORs, where its contacts register.
+    pub aors: Vec<String>,
+    /// Where it can be called: the AOR, a `/` and the address. It is empty if nobody is
+    /// registered.
+    pub contacts: Vec<String>,
+    /// Such as `Not in use`, `In use`, `Ringing` or `Unavailable`. These are not the words of
+    /// [`DeviceStateChange`].
+    pub device_state: Option<String>,
+    /// How many channels it has now.
+    pub active_channels: Option<u32>,
+}
+
+impl EndpointList {
+    pub(super) fn parse(message: &AmiMessage) -> Option<Self> {
+        let list = |name| {
+            // There is a `Contacts` for each AOR.
+            let names = message.get_all(name).flat_map(|names| names.split(','));
+            let names = names.map(str::trim).filter(|name| !name.is_empty());
+            names.map(String::from).collect()
+        };
+        Some(Self {
+            endpoint: text(message, "ObjectName")?,
+            aors: list("Aor"),
+            contacts: list("Contacts"),
+            device_state: text(message, "DeviceState"),
+            active_channels: number(message, "ActiveChannels"),
+        })
+    }
+}
+
+/// See [`Event::ContactList`](super::Event::ContactList).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ContactList {
+    /// The address, such as `sip:100@10.0.0.5:5060`.
+    pub uri: String,
+    /// The endpoint that registered it.
+    pub endpoint: Option<String>,
+    /// The name and the version of the phone.
+    pub user_agent: Option<String>,
+    /// `Reachable`, `Unreachable`, `NonQualified` if the server does not check, or
+    /// `Unknown`. The same words as in [`ContactStatus`].
+    pub status: Option<String>,
+    /// How long the device took to answer, if the server measured it.
+    pub round_trip: Option<Duration>,
+    /// When the registration ends, if it is not renewed.
+    pub expiration: Option<SystemTime>,
+    /// The IP address in the `Via` header of the registration.
+    pub via_address: Option<String>,
+}
+
+impl ContactList {
+    pub(super) fn parse(message: &AmiMessage) -> Option<Self> {
+        Some(Self {
+            uri: text(message, "Uri")?,
+            endpoint: text(message, "Endpoint"),
+            user_agent: text(message, "UserAgent"),
+            status: text(message, "Status"),
+            round_trip: round_trip(message),
+            expiration: number(message, "ExpirationTime")
+                .filter(|seconds| *seconds > 0)
+                .and_then(|seconds| {
+                    SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(seconds))
+                }),
+            via_address: text(message, "ViaAddr"),
+        })
+    }
+}
+
 /// See [`Event::Load`](super::Event::Load).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -157,10 +238,7 @@ impl ContactStatus {
             uri: text(message, "URI"),
             status: text(message, "ContactStatus"),
             endpoint: text(message, "EndpointName"),
-            // The server sends 0 if it did not measure.
-            round_trip: number(message, "RoundtripUsec")
-                .filter(|time| *time > 0)
-                .map(Duration::from_micros),
+            round_trip: round_trip(message),
         })
     }
 }

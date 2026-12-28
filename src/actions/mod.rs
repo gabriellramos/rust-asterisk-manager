@@ -98,6 +98,7 @@ macro_rules! into_request {
 mod calls;
 mod dialplan;
 mod modules;
+mod phones;
 mod queues;
 
 pub use calls::{CoreShowChannels, MixMonitor, SpyMode, StopMixMonitor};
@@ -106,6 +107,11 @@ pub use dialplan::{
     ExtensionStateList, Reload, ShowDialPlan,
 };
 pub use modules::{Module, ModuleCheck, ModuleLoad, ModuleShow};
+pub(crate) use phones::is_digit;
+pub use phones::{
+    Atxfer, BlindTransfer, CancelAtxfer, MuteAudio, MutedAudio, PJSIPShowContacts,
+    PJSIPShowEndpoints, PlayDTMF,
+};
 pub use queues::{
     QueueChangePriorityCaller, QueueMemberRingInUse, QueuePenalty, QueueReset, QueueStatus,
     QueueSummary, QueueWithdrawCaller,
@@ -604,7 +610,7 @@ mod tests {
     fn test_every_required_value_is_checked() {
         type Build = fn([&str; 4]) -> ActionRequest;
         // How many values each one requires.
-        let actions: [(usize, Build); 34] = [
+        let actions: [(usize, Build); 39] = [
             (3, |v| Originate::to_extension(v[0], v[1], v[2]).into()),
             (2, |v| Originate::to_application(v[0], v[1], "").into()),
             (1, |v| {
@@ -638,6 +644,11 @@ mod tests {
             (2, |v| StopMixMonitor::new(v[0]).recording(v[1]).into()),
             (1, |v| Reload::module(v[0]).into()),
             (1, |v| ModuleLoad::load(v[0]).into()),
+            (3, |v| BlindTransfer::new(v[0], v[1]).context(v[2]).into()),
+            (3, |v| Atxfer::new(v[0], v[1]).context(v[2]).into()),
+            (1, |v| CancelAtxfer::new(v[0]).into()),
+            (1, |v| MuteAudio::mute(v[0], MutedAudio::Both).into()),
+            (1, |v| PlayDTMF::new(v[0], '1').into()),
             (1, |v| ModuleLoad::unload(v[0]).into()),
             (1, |v| ModuleCheck::new(v[0]).into()),
             (1, |v| ModuleShow::like(v[0]).into()),
@@ -918,5 +929,60 @@ x.so                                                                    1       
                 (("x.so", ""), 1, true, "unknown"),
             ]
         );
+    }
+
+    #[test]
+    fn test_phone_actions_have_the_headers_of_the_server() {
+        let lines = |action: ActionRequest| headers(action).join("|");
+        for (action, expected) in [
+            (PJSIPShowEndpoints::new().into(), "PJSIPShowEndpoints"),
+            (PJSIPShowContacts::new().into(), "PJSIPShowContacts"),
+            (
+                BlindTransfer::new("a", "x1").context("c").into(),
+                "BlindTransfer|Channel: a|Exten: x1|Context: c",
+            ),
+            (
+                Atxfer::new("a", "1*#D").context("c").into(),
+                "Atxfer|Channel: a|Exten: 1*#D|Context: c",
+            ),
+            (CancelAtxfer::new("a").into(), "CancelAtxfer|Channel: a"),
+            (
+                MuteAudio::mute("a", MutedAudio::Said).into(),
+                "MuteAudio|Channel: a|Direction: in|State: on",
+            ),
+            (
+                MuteAudio::mute("a", MutedAudio::Heard).into(),
+                "MuteAudio|Channel: a|Direction: out|State: on",
+            ),
+            (
+                MuteAudio::unmute("a", MutedAudio::Both).into(),
+                "MuteAudio|Channel: a|Direction: all|State: off",
+            ),
+            (
+                PlayDTMF::new("a", '#')
+                    .duration(Duration::from_millis(250))
+                    .received()
+                    .into(),
+                "PlayDTMF|Channel: a|Digit: #|Duration: 250|Receive: true",
+            ),
+            // The connection waits for it.
+            (
+                PlayDTMF::new("a", '1').duration(Duration::MAX).into(),
+                "PlayDTMF|Channel: a|Digit: 1|Duration: 5000",
+            ),
+        ] {
+            assert_eq!(lines(action), format!("Action: {expected}"));
+        }
+        for action in [
+            Atxfer::new("a", "sales").into(),
+            Atxfer::new("a", "1 2").into(),
+            BlindTransfer::new("a", "9@b").into(),
+            BlindTransfer::new("a", "9/n").into(),
+            PlayDTMF::new("a", 'x').into(),
+            PlayDTMF::new("a", ' ').into(),
+        ] {
+            let action: ActionRequest = action;
+            assert!(action.serialize().is_err(), "{action:?}");
+        }
     }
 }

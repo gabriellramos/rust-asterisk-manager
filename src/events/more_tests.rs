@@ -354,3 +354,64 @@ fn test_module_events_have_the_module_and_the_result() {
     );
     assert_eq!(parse!(Unload, "Module: app_echo.so\n").status, None);
 }
+
+#[test]
+fn test_lists_of_phones_have_who_is_registered() {
+    let phone = parse!(
+        EndpointList,
+        "ObjectType: endpoint\nObjectName: 100\nAor: 100, desk\n\
+         Contacts: 100/sip:100@10.0.0.1:5060,100/sip:100@10.0.0.3:5060,\n\
+         Contacts: desk/sip:d@10.0.0.2:5060,\nContacts: \n\
+         DeviceState: Not in use\nActiveChannels: 2\n"
+    );
+    assert_eq!(
+        (phone.endpoint.as_str(), phone.aors),
+        ("100", vec!["100".into(), "desk".into()])
+    );
+    // The server sends a header for each AOR.
+    let contacts = [
+        "100/sip:100@10.0.0.1:5060",
+        "100/sip:100@10.0.0.3:5060",
+        "desk/sip:d@10.0.0.2:5060",
+    ];
+    assert_eq!(phone.contacts, contacts);
+    assert_eq!(
+        (phone.device_state, phone.active_channels),
+        (some("Not in use"), Some(2))
+    );
+    let nobody = parse!(EndpointList, "ObjectName: 100\nAor: \nContacts: \n");
+    assert!(nobody.aors.is_empty() && nobody.contacts.is_empty());
+
+    let contact = parse!(
+        ContactList,
+        "ObjectName: 100;@19f8\nEndpoint: 100\nUri: sip:100@10.0.0.1:5060\nUserAgent: Desk 1.0\n\
+         ViaAddr: 10.0.0.1\nExpirationTime: 1700000000\nStatus: Reachable\nRoundtripUsec: 1500\n"
+    );
+    assert_eq!(
+        (contact.uri.as_str(), contact.endpoint),
+        ("sip:100@10.0.0.1:5060", some("100"))
+    );
+    assert_eq!(
+        (contact.user_agent, contact.status),
+        (some("Desk 1.0"), some("Reachable"))
+    );
+    assert_eq!(contact.round_trip, Some(Duration::from_micros(1500)));
+    let expiration = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    assert_eq!(
+        (contact.expiration, contact.via_address),
+        (Some(expiration), some("10.0.0.1"))
+    );
+    let unknown = parse!(ContactList, "Uri: sip:1\nUserAgent: \nRoundtripUsec: N/A\n");
+    assert_eq!((unknown.user_agent, unknown.round_trip), (None, None));
+}
+
+#[test]
+fn test_supervisor_and_recording_events_have_their_channels() {
+    let (spyer, spyee) = (channel("Spyer", "1.1"), channel("Spyee", "2.2"));
+    let start = parse!(ChanSpyStart, format!("{spyer}{spyee}"));
+    assert_eq!(start.spyer.uniqueid, "1.1");
+    assert_eq!(start.spyee.unwrap().uniqueid, "2.2");
+    assert_eq!(parse!(ChanSpyStop, spyer).spyee, None);
+    let record = parse!(MixMonitorStart, channel("", "3.3"));
+    assert_eq!(record.channel.uniqueid, "3.3");
+}

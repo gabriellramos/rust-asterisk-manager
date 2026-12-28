@@ -1,3 +1,4 @@
+use crate::actions::is_digit;
 use crate::{ActionRequest, AmiMessage, EventFilter};
 
 /// One of the customers of a server that several share, each as if it had its own PBX.
@@ -45,10 +46,11 @@ pub struct Tenant {
 const CHANNELS: [&str; 2] = ["Channel", "Context"];
 
 /// The other headers of the events with a name.
-const NAMES: [&str; 9] = [
+const NAMES: [&str; 10] = [
     "Queue",
     "Interface",
     "EndpointName",
+    "Endpoint",
     "ObjectName",
     "AOR",
     "Aor",
@@ -75,6 +77,10 @@ enum Allowed {
     Channel,
     /// The same, for a member of a queue.
     Member,
+    /// An extension to transfer to. The server can call it as a `Local` channel.
+    Extension,
+    /// The digits of an extension.
+    Digits,
     /// About a member of a queue.
     MemberText,
     /// `NAME=value`, for a channel.
@@ -102,7 +108,7 @@ type Rule = (
 /// The actions that [`Tenant::restrict`] accepts. Everything that is not here is refused,
 /// also what a later version of the server adds.
 #[rustfmt::skip]
-const RULES: [Rule; 19] = [
+const RULES: [Rule; 24] = [
     ("QueueStatus", &[("Queue", Name)], &[("Member", Anything)]),
     ("QueueSummary", &[("Queue", Name)], &[]),
     ("QueueAdd", &[("Queue", Name), ("Interface", Member)], &[
@@ -137,6 +143,14 @@ const RULES: [Rule; 19] = [
     ("Redirect", &[("Channel", Channel), ("Context", Name)], &[
         ("Exten", Anything), ("Priority", Anything), ("ExtraChannel", Channel),
         ("ExtraContext", Name), ("ExtraExten", Anything), ("ExtraPriority", Anything),
+    ]),
+    // Without a context, the server would choose one.
+    ("BlindTransfer", &[("Channel", Channel), ("Context", Name)], &[("Exten", Extension)]),
+    ("Atxfer", &[("Channel", Channel), ("Context", Name)], &[("Exten", Digits)]),
+    ("CancelAtxfer", &[("Channel", Channel)], &[]),
+    ("MuteAudio", &[("Channel", Channel)], &[("Direction", Anything), ("State", Anything)]),
+    ("PlayDTMF", &[("Channel", Channel)], &[
+        ("Digit", Anything), ("Duration", Anything), ("Receive", Anything),
     ]),
     ("Getvar", &[("Channel", Channel), ("Variable", Variable)], &[]),
     ("Setvar", &[("Channel", Channel), ("Variable", NewVariable)], &[("Value", Anything)]),
@@ -244,6 +258,7 @@ impl Tenant {
     /// - The channels and the members have to be `PJSIP` or `Local`, with less than 80 bytes.
     /// - The name of a member and the reason of a pause cannot have a comma, `|` or `;`,
     ///   which the server uses to keep the members of a queue.
+    /// - A transfer needs its context.
     /// - An `Originate` has to go to a context, or be
     ///   [`to_spy`](crate::actions::Originate::to_spy). Another application could call
     ///   anyone.
@@ -296,6 +311,8 @@ impl Tenant {
             Name => self.has_prefix(value),
             Channel => self.has_channel(value),
             Member => self.has_channel(value) && is_member_text(value),
+            Extension => value.len() < 80 && !value.contains(['@', '/']),
+            Digits => value.chars().all(is_digit),
             MemberText => is_member_text(value),
             Variables => {
                 let (name, value) = value.split_once('=').unwrap_or((value, ""));
@@ -440,6 +457,7 @@ mod tests {
             ("Device: Queue:acme-sales_pause_Local/9@beta-a", Some(true)),
             ("Device: Queue:beta-sales_pause_PJSIP/acme-1", None),
             ("ObjectName: acme-1|Aor: acme-1", Some(true)),
+            ("ObjectName: acme-1;@19f8|Endpoint: acme-1", Some(true)),
             ("Interface: PJSIP/acme-1/sip:1@10.0.0.1", Some(true)),
             ("Interface: Local/acme-1@beta-internal/n", Some(false)),
             ("Peer: PJSIP/acme-1", Some(true)),
@@ -493,6 +511,15 @@ mod tests {
             Originate::to_spy(ours, "PJSIP/acme-2-01", SpyMode::Whisper).into(),
             ActionRequest::new("Hangup").header("channel", "PJSIP/acme-1-0001"),
             Hangup::new("Local/9@acme-internal-0001;1").into(),
+            BlindTransfer::new("PJSIP/acme-1-01", "9")
+                .context("acme-internal")
+                .into(),
+            Atxfer::new("PJSIP/acme-1-01", "9")
+                .context("acme-internal")
+                .into(),
+            CancelAtxfer::new("PJSIP/acme-1-01").into(),
+            MuteAudio::mute("PJSIP/acme-1-01", MutedAudio::Both).into(),
+            PlayDTMF::new("PJSIP/acme-1-01", '1').received().into(),
             Originate::to_extension(ours, "acme-internal", "9")
                 .variable("NAME", "Ana (VIP), 2")
                 .tenant("acme")
@@ -593,6 +620,31 @@ mod tests {
             Setvar::of_channel("PJSIP/acme-1-01", "REDIRECTING_SEND_SUB", "beta-a,1,1").into(),
             Setvar::of_channel("PJSIP/acme-1-01", "PARKINGLOT", "beta-lot").into(),
             Setvar::of_channel("PJSIP/acme-1-01", "DYNAMIC_FEATURES", "x").into(),
+            BlindTransfer::new("PJSIP/acme-1-01", "9").into(),
+            BlindTransfer::new("PJSIP/acme-1-01", "9")
+                .context("beta-a")
+                .into(),
+            BlindTransfer::new("PJSIP/beta-1-01", "9")
+                .context("acme-a")
+                .into(),
+            // The server can call it as a `Local`, which has options and a context.
+            ActionRequest::new("BlindTransfer")
+                .header("Channel", "PJSIP/acme-1-01")
+                .header("Context", "acme-a")
+                .header("Exten", "9@beta-a/n"),
+            BlindTransfer::new("PJSIP/acme-1-01", "9".repeat(80))
+                .context("acme-a")
+                .into(),
+            ActionRequest::new("Atxfer")
+                .header("Channel", "PJSIP/acme-1-01")
+                .header("Context", "acme-a")
+                .header("Exten", "9@beta-a"),
+            Atxfer::new("PJSIP/acme-1-01", "9").into(),
+            Atxfer::new("PJSIP/acme-1-01", "9").context("beta-a").into(),
+            CancelAtxfer::new("PJSIP/beta-1-01").into(),
+            MuteAudio::mute("PJSIP/beta-1-01", MutedAudio::Both).into(),
+            PlayDTMF::new("PJSIP/beta-1-01", '1').into(),
+            PJSIPShowEndpoints::new().into(),
             CoreShowChannels::new().into(),
             DialplanReload::new().into(),
             Reload::every_module().into(),
