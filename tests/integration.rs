@@ -2267,7 +2267,12 @@ mod tenants {
             assert_ne!(Tenant::new("beta").owns(message), Some(true), "{message:?}");
             names.push(message.name().to_string());
             let has = |name: &str| names.iter().any(|seen| seen == name);
-            let last = ["Newchannel", "Hangup", "QueueMemberPause"];
+            let last = [
+                "Newchannel",
+                "Hangup",
+                "QueueMemberPause",
+                "DeviceStateChange",
+            ];
             last.into_iter().all(has).then_some(())
         })
         .await;
