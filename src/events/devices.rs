@@ -96,6 +96,27 @@ pub struct FullyBooted {
     pub last_reload: Option<Duration>,
 }
 
+/// See [`Event::Load`](super::Event::Load).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ModuleChange {
+    /// The name as it was asked for, such as `app_queue.so`, or `app_queue` if someone
+    /// unloaded it like that in the command line.
+    pub module: String,
+    /// `Success`, or another word such as `Decline` or `Failure`. Some failures do not have
+    /// an event, such as a file that does not exist.
+    pub status: Option<String>,
+}
+
+impl ModuleChange {
+    pub(super) fn parse(message: &AmiMessage) -> Option<Self> {
+        Some(Self {
+            module: text(message, "Module")?,
+            status: text(message, "Status"),
+        })
+    }
+}
+
 /// See [`Event::Shutdown`](super::Event::Shutdown).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]

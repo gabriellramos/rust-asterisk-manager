@@ -88,7 +88,12 @@ impl std::fmt::Debug for HideSecrets<'_> {
 impl std::fmt::Debug for ActionRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let headers = self.headers.iter();
-        let headers = headers.map(|(name, value)| (name, shown(name, value)));
+        // The key of an MD5 login lets others guess the password.
+        let is_login = self.action.eq_ignore_ascii_case("Login");
+        let headers = headers.map(|(name, value)| match name {
+            _ if is_login && name.eq_ignore_ascii_case("Key") => (name, "[hidden]"),
+            _ => (name, shown(name, value)),
+        });
         f.debug_struct("ActionRequest")
             .field("action", &self.action)
             .field("headers", &headers.collect::<Vec<_>>())

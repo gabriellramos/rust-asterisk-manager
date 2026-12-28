@@ -146,6 +146,42 @@ async fn login_fails_with_wrong_password() {
 }
 
 #[tokio::test]
+#[ignore = "needs an Asterisk server"]
+async fn md5_login_is_accepted_only_with_the_right_password() {
+    let mut manager = Manager::new().with_md5_login();
+    manager.connect_and_login(options()).await.unwrap();
+    manager.send(ActionRequest::new("Ping")).await.unwrap();
+
+    let mut wrong = options();
+    wrong.password = "wrong".to_string();
+    let refused = manager.connect_and_login(wrong).await;
+    assert!(
+        matches!(refused, Err(AmiError::AuthenticationFailed(_))),
+        "unexpected result: {refused:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs an Asterisk server"]
+async fn md5_login_is_used_to_reconnect() {
+    let proxy = Proxy::start().await;
+    let builder = ResilientBuilder::new(proxy.resilient_options())
+        .md5_login()
+        .event_filter(EventFilter::only(["UserEvent"]))
+        .backoff(short_backoff());
+    let (manager, mut updates) = builder.connect_with_messages().await.unwrap();
+    for _ in 0..2 {
+        let connected = async { while updates.next().await != Some(Update::Connected) {} };
+        let result = timeout(RECOVERY_TIMEOUT, connected).await;
+        result.expect("did not connect");
+        manager.send(ActionRequest::new("Ping")).await.unwrap();
+        proxy.set(Network::Down);
+        sleep(Duration::from_millis(300)).await;
+        proxy.set(Network::Up);
+    }
+}
+
+#[tokio::test]
 #[ignore = "requires a running Asterisk server"]
 async fn ping_is_answered() {
     let response = connect()
@@ -2234,6 +2270,57 @@ mod actions {
             _ => None,
         });
         assert!(hints.await.contains(&"PJSIP/sipp-answer".to_string()));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs an Asterisk server"]
+    async fn module_is_unloaded_loaded_and_listed() {
+        let manager = connect().await;
+        let mut updates = manager.messages_stream().await;
+        let listed = async || {
+            let response = manager.send(ModuleShow::like("APP_ECHO")).await.unwrap();
+            ModuleShow::modules(&response)
+        };
+        let echo = listed().await.remove(0);
+        assert_eq!((echo.name.as_str(), echo.is_running), ("app_echo.so", true));
+        assert_eq!((echo.use_count, echo.support_level.as_str()), (0, "core"));
+        assert!(!echo.description.is_empty());
+
+        manager.send(ModuleLoad::unload("app_echo")).await.unwrap();
+        assert_eq!(listed().await, []);
+        let is_missing = manager.send(ModuleCheck::new("app_echo")).await;
+        assert!(
+            matches!(is_missing, Err(SendError::Refused(_))),
+            "{is_missing:?}"
+        );
+        manager.send(ModuleLoad::load("app_echo")).await.unwrap();
+        manager.send(ModuleCheck::new("app_echo")).await.unwrap();
+        manager.send(ModuleLoad::refresh("app_echo")).await.unwrap();
+        assert_eq!(listed().await, [echo]);
+
+        let unknown = manager.send(ModuleLoad::load("app_missing")).await;
+        assert!(matches!(unknown, Err(SendError::Refused(_))), "{unknown:?}");
+        // Other parts of the server use it.
+        let in_use = manager.send(ModuleLoad::unload("res_pjsip")).await;
+        assert!(matches!(in_use, Err(SendError::Refused(_))), "{in_use:?}");
+
+        let mut events = Vec::new();
+        wait_for_message(&mut updates, |message| {
+            events.push(match message.into() {
+                Event::Load(change) => ("load", change.module, change.status),
+                Event::Unload(change) => ("unload", change.module, change.status),
+                _ => return None,
+            });
+            (events.len() == 2).then_some(())
+        })
+        .await;
+        let success = |name| (name, "app_echo.so".to_string(), Some("Success".to_string()));
+        assert_eq!(events, [success("unload"), success("load")]);
+
+        // Every line of the table but the first and the last one is a module.
+        let response = manager.send(ModuleShow::new()).await.unwrap();
+        let lines = response.command_output.as_ref().unwrap().len();
+        assert_eq!(ModuleShow::modules(&response).len(), lines - 2);
     }
 }
 

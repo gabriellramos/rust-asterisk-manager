@@ -344,3 +344,13 @@ fn test_server_and_user_events_have_their_headers() {
     );
     assert_eq!(of_call.channel.unwrap().uniqueid, "1.1");
 }
+
+#[test]
+fn test_module_events_have_the_module_and_the_result() {
+    let load = parse!(Load, "Module: app_echo.so\nStatus: Success\n");
+    assert_eq!(
+        (load.module.as_str(), load.status),
+        ("app_echo.so", some("Success"))
+    );
+    assert_eq!(parse!(Unload, "Module: app_echo.so\n").status, None);
+}

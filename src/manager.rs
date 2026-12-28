@@ -26,6 +26,7 @@ use uuid::Uuid;
 #[derive(Default)]
 struct Settings {
     filter: Option<EventFilter>,
+    md5_login: bool,
     #[cfg(feature = "tls")]
     tls: Option<TlsOptions>,
 }
@@ -124,6 +125,20 @@ impl Manager {
             }),
             settings: SharedSettings::default(),
         }
+    }
+
+    /// Logs in with a key made from the password, instead of sending the password. Also
+    /// when it connects again. If the server does not accept it, the login fails: the
+    /// password is never sent.
+    ///
+    /// It is for all the clones of this manager, from the next connection on.
+    ///
+    /// The rest of the connection can still be read by others, and MD5 is a weak
+    /// algorithm: someone who sees the login can try passwords until one fits. Use it with
+    /// a long password, and only when you cannot use TLS, which protects everything.
+    pub fn with_md5_login(self) -> Self {
+        self.settings.lock().unwrap().md5_login = true;
+        self
     }
 
     /// Chooses which events the server sends, in every connection from now on,
@@ -306,6 +321,24 @@ impl Manager {
         Ok(response)
     }
 
+    /// What the key of an MD5 login starts with. The server sends one for each connection.
+    async fn challenge(&self, connection_id: u64) -> Result<String, AmiError> {
+        let request = ActionRequest::new("Challenge").header("AuthType", "MD5");
+        let response = self.send_login(connection_id, request).await?;
+        if !response.is_success() {
+            let message = response.message.unwrap_or_default();
+            return Err(AmiError::AuthenticationFailed(message));
+        }
+        let challenge = response.fields.get("Challenge").and_then(|c| c.as_str());
+        match challenge {
+            Some(challenge) if !challenge.is_empty() => Ok(challenge.to_string()),
+            _ => {
+                let message = "the server sent no challenge".to_string();
+                Err(AmiError::AuthenticationFailed(message))
+            }
+        }
+    }
+
     /// With a filter, only asks for events after setting it.
     async fn log_in(
         &self,
@@ -314,13 +347,28 @@ impl Manager {
         filter: Option<EventFilter>,
     ) -> Result<(), AmiError> {
         let events = if filter.is_some() { "off" } else { "on" };
-        let login = AmiAction::Login {
-            username: options.username,
-            secret: options.password,
-            events: Some(events.to_string()),
-            action_id: Some(LOGIN_ID.to_string()),
+        let md5_login = self.settings.lock().unwrap().md5_login;
+        let login = if md5_login {
+            let challenge = self.challenge(connection_id).await?;
+            // The server ignores what comes before a value, also in its configuration.
+            let password = options.password.trim_start_matches(|c| c <= ' ');
+            let key = md5::compute(challenge + password);
+            ActionRequest::new("Login")
+                .header("Username", options.username)
+                .header("AuthType", "MD5")
+                .header("Key", format!("{key:x}"))
+                .header("Events", events)
+                .header("ActionID", LOGIN_ID)
+        } else {
+            let login = AmiAction::Login {
+                username: options.username,
+                secret: options.password,
+                events: Some(events.to_string()),
+                action_id: Some(LOGIN_ID.to_string()),
+            };
+            login.into()
         };
-        let response = self.send_login(connection_id, login.into()).await?;
+        let response = self.send_login(connection_id, login).await?;
         if !response.is_success() {
             let message = response.message.unwrap_or_default();
             return Err(AmiError::AuthenticationFailed(message));
