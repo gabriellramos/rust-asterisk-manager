@@ -458,3 +458,50 @@ async fn resilient_functions_keep_their_behavior() {
     }
     assert_eq!(names, ["First", "lost", "Second"]);
 }
+
+/// Applications choose what to log by the target.
+struct Targets(std::sync::Mutex<std::collections::BTreeSet<String>>);
+
+static TARGETS: Targets = Targets(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+
+impl log::Log for Targets {
+    fn enabled(&self, _: &log::Metadata) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record) {
+        self.0.lock().unwrap().insert(record.target().to_string());
+    }
+
+    fn flush(&self) {}
+}
+
+#[tokio::test]
+async fn log_has_the_same_targets() {
+    log::set_logger(&TARGETS).unwrap();
+    log::set_max_level(log::LevelFilter::Trace);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let options = ResilientOptions {
+        manager_options: manager_options(listener.local_addr().unwrap().port()),
+        ..Default::default()
+    };
+    tokio::spawn(async move {
+        // The connection is lost once, so that every task has something to log.
+        for _ in 0..2 {
+            let mut manager = BufReader::new(listener.accept().await.unwrap().0);
+            answer(&mut manager, "Response: Success").await;
+            manager.write_all(b"Unknown: 1\r\n\r\n").await.unwrap();
+            answer(&mut manager, "Response: Success").await;
+        }
+    });
+    let manager = connect_resilient(options).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    manager.disconnect().await.unwrap();
+
+    let targets = TARGETS.0.lock().unwrap();
+    let ours: Vec<_> = targets
+        .iter()
+        .filter(|target| target.starts_with("asterisk_manager"))
+        .collect();
+    assert_eq!(ours, ["asterisk_manager", "asterisk_manager::resilient"]);
+}
