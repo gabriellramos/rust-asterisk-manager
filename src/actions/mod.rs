@@ -97,6 +97,7 @@ macro_rules! into_request {
 
 mod calls;
 mod dialplan;
+mod modules;
 mod queues;
 
 pub use calls::{CoreShowChannels, MixMonitor, SpyMode, StopMixMonitor};
@@ -104,6 +105,7 @@ pub use dialplan::{
     DialplanExtensionAdd, DialplanExtensionRemove, DialplanReload, ExtensionState,
     ExtensionStateList, Reload, ShowDialPlan,
 };
+pub use modules::{Module, ModuleCheck, ModuleLoad, ModuleShow};
 pub use queues::{
     QueueChangePriorityCaller, QueueMemberRingInUse, QueuePenalty, QueueReset, QueueStatus,
     QueueSummary, QueueWithdrawCaller,
@@ -602,7 +604,7 @@ mod tests {
     fn test_every_required_value_is_checked() {
         type Build = fn([&str; 4]) -> ActionRequest;
         // How many values each one requires.
-        let actions: [(usize, Build); 30] = [
+        let actions: [(usize, Build); 34] = [
             (3, |v| Originate::to_extension(v[0], v[1], v[2]).into()),
             (2, |v| Originate::to_application(v[0], v[1], "").into()),
             (1, |v| {
@@ -635,6 +637,10 @@ mod tests {
             (2, |v| MixMonitor::new(v[0], v[1]).into()),
             (2, |v| StopMixMonitor::new(v[0]).recording(v[1]).into()),
             (1, |v| Reload::module(v[0]).into()),
+            (1, |v| ModuleLoad::load(v[0]).into()),
+            (1, |v| ModuleLoad::unload(v[0]).into()),
+            (1, |v| ModuleCheck::new(v[0]).into()),
+            (1, |v| ModuleShow::like(v[0]).into()),
             (2, |v| {
                 ShowDialPlan::new().context(v[0]).extension(v[1]).into()
             }),
@@ -832,5 +838,85 @@ mod tests {
             .is_err());
         let first = DialplanExtensionAdd::new("a", "1", 0, "NoOp", "");
         assert!(ActionRequest::from(first).serialize().is_err());
+    }
+
+    #[test]
+    fn test_module_actions_have_the_headers_of_the_server() {
+        let lines = |action: ActionRequest| headers(action).join("|");
+        // The server only finds the file with its whole name.
+        for (action, expected) in [
+            (ModuleLoad::load("app_echo"), "app_echo.so|LoadType: load"),
+            (
+                ModuleLoad::unload("app_echo.so"),
+                "app_echo.so|LoadType: unload",
+            ),
+            (
+                ModuleLoad::refresh("app_echo"),
+                "app_echo.so|LoadType: refresh",
+            ),
+        ] {
+            let expected = format!("Action: ModuleLoad|Module: {expected}");
+            assert_eq!(lines(action.into()), expected);
+        }
+        assert_eq!(
+            lines(ModuleCheck::new("app_echo").into()),
+            "Action: ModuleCheck|Module: app_echo"
+        );
+        assert_eq!(
+            lines(ModuleShow::new().into()),
+            "Action: Command|Command: module show"
+        );
+        assert_eq!(
+            lines(ModuleShow::like("res_pjsip.so").into()),
+            "Action: Command|Command: module show like res_pjsip.so"
+        );
+        for text in ["", "a b", "\"a\"", "a;b", "a\tb"] {
+            let show = ActionRequest::from(ModuleShow::like(text));
+            assert!(show.serialize().is_err(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn test_table_of_modules_is_read() {
+        let output = "\
+Module                         Description                              Use Count  Status      Support Level
+chan_pjsip.so                  PJSIP Channel Driver                     42         Running              core
+res_pjsip_endpoint_identifier_user.so PJSIP username endpoint identifier       0          Running              core
+format_pcm.so                  Raw/Sun uLaw/ALaw 8KHz (PCM,PCMA,AU), G. 0          Running              core
+res_odbc.so                    ODBC resource                            0          Not Running      extended
+x.so                                                                    1          Running           unknown
+41 modules loaded";
+        let response = AmiResponse {
+            response: "Success".to_string(),
+            action_id: None,
+            message: None,
+            command_output: Some(output.lines().map(String::from).collect()),
+            fields: Default::default(),
+        };
+        let modules = ModuleShow::modules(&response);
+        let read: Vec<_> = modules
+            .iter()
+            .map(|m| {
+                let text = (m.name.as_str(), m.description.as_str());
+                (text, m.use_count, m.is_running, m.support_level.as_str())
+            })
+            .collect();
+        let long = "res_pjsip_endpoint_identifier_user.so";
+        let cut = "Raw/Sun uLaw/ALaw 8KHz (PCM,PCMA,AU), G.";
+        assert_eq!(
+            read,
+            [
+                (("chan_pjsip.so", "PJSIP Channel Driver"), 42, true, "core"),
+                (
+                    (long, "PJSIP username endpoint identifier"),
+                    0,
+                    true,
+                    "core"
+                ),
+                (("format_pcm.so", cut), 0, true, "core"),
+                (("res_odbc.so", "ODBC resource"), 0, false, "extended"),
+                (("x.so", ""), 1, true, "unknown"),
+            ]
+        );
     }
 }

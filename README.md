@@ -163,6 +163,8 @@ openssl req -x509 -newkey rsa:2048 -noenc -days 825 \
 
 Set `asterisk.crt` as `tlscertfile` and `asterisk.key` as `tlsprivatekey` in `manager.conf`. The application only needs `ca.crt`. Keep `ca.key` away from both.
 
+If the server cannot use TLS, `Manager::with_md5_login` and `ResilientBuilder::md5_login` at least do not send the password. The rest can still be read, and a short password can be guessed from the login.
+
 ### Sending Actions
 
 Use the `manager.send_action()` method. It intelligently handles different types of responses:
@@ -402,6 +404,12 @@ manager.send(MixMonitor::new(&channel, "sales/call.wav")).await?;
 
 // The same as `dialplan reload` in the command line of the server
 manager.send(DialplanReload::new()).await?;
+
+// The modules with this text in their name
+let response = manager.send(ModuleShow::like("pjsip")).await?;
+for module in ModuleShow::modules(&response) {
+    println!("{} runs: {}", module.name, module.is_running);
+}
 ```
 
 ### Avoiding Duplicates

@@ -197,3 +197,51 @@ async fn test_manager_is_authenticated_when_connected_is_sent() {
     inner.announce_connection(1);
     assert!(!inner.authenticated);
 }
+
+#[tokio::test]
+async fn test_md5_login_does_not_send_the_password() {
+    let (listener, mut options) = fake_server().await;
+    options.password = "secret-pass".to_string();
+    let mut manager = Manager::new().with_md5_login();
+    let respond = |action: &str| match action.starts_with("Action: Challenge") {
+        true => "Success\r\nChallenge: 10040254",
+        false => "Success",
+    };
+    // Also when it connects again.
+    for _ in 0..2 {
+        let (login, (actions, _server)) = tokio::join!(
+            manager.connect_and_login(options.clone()),
+            serve_actions(&listener, 2, respond)
+        );
+        login.unwrap();
+        assert_eq!(actions[0], "Action: Challenge|AuthType: MD5|");
+        // printf 10040254secret-pass | md5sum
+        let key = "c2cc1bd6ab3da890ea151900e45cbca2";
+        let expected = format!("Username: test|AuthType: MD5|Key: {key}|Events: on|");
+        assert_eq!(actions[1], format!("Action: Login|{expected}"));
+    }
+}
+
+#[tokio::test]
+async fn test_md5_login_never_falls_back_to_the_password() {
+    for (answer, reason) in [
+        (
+            "Error\r\nMessage: Must specify AuthType",
+            "Must specify AuthType",
+        ),
+        ("Success", "the server sent no challenge"),
+        ("Success\r\nChallenge: ", "the server sent no challenge"),
+    ] {
+        let (listener, options) = fake_server().await;
+        let mut manager = Manager::new().with_md5_login();
+        let (login, (actions, _)) = tokio::join!(
+            manager.connect_and_login(options),
+            serve_actions(&listener, 2, |_| answer)
+        );
+        match login {
+            Err(AmiError::AuthenticationFailed(message)) => assert_eq!(message, reason),
+            result => panic!("unexpected result: {result:?}"),
+        }
+        assert_eq!(actions, ["Action: Challenge|AuthType: MD5|"]);
+    }
+}

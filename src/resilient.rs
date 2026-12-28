@@ -189,6 +189,7 @@ pub struct ResilientBuilder {
     options: ResilientOptions,
     backoff: Option<Backoff>,
     filter: Option<EventFilter>,
+    md5_login: bool,
     #[cfg(feature = "tls")]
     tls: Option<TlsOptions>,
 }
@@ -199,6 +200,7 @@ impl ResilientBuilder {
             options,
             backoff: None,
             filter: None,
+            md5_login: false,
             #[cfg(feature = "tls")]
             tls: None,
         }
@@ -207,6 +209,13 @@ impl ResilientBuilder {
     /// Waits longer after each failed reconnection.
     pub fn backoff(mut self, backoff: Backoff) -> Self {
         self.backoff = Some(backoff);
+        self
+    }
+
+    /// Logs in without sending the password, also in each reconnection. See
+    /// [`Manager::with_md5_login`].
+    pub fn md5_login(mut self) -> Self {
+        self.md5_login = true;
         self
     }
 
@@ -346,6 +355,9 @@ async fn connect<T: Broadcast>(
     let mut manager = Manager::new_with_buffer(options.buffer_size);
     if let Some(filter) = &builder.filter {
         manager = manager.with_event_filter(filter.clone());
+    }
+    if builder.md5_login {
+        manager = manager.with_md5_login();
     }
     #[cfg(feature = "tls")]
     if let Some(tls) = &builder.tls {

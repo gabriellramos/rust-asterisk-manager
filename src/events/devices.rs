@@ -96,6 +96,25 @@ pub struct FullyBooted {
     pub last_reload: Option<Duration>,
 }
 
+/// See [`Event::Load`](super::Event::Load).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ModuleChange {
+    /// Such as `app_queue.so`.
+    pub module: String,
+    /// `Success`, or why it failed.
+    pub status: Option<String>,
+}
+
+impl ModuleChange {
+    pub(super) fn parse(message: &AmiMessage) -> Option<Self> {
+        Some(Self {
+            module: text(message, "Module")?,
+            status: text(message, "Status"),
+        })
+    }
+}
+
 /// See [`Event::Shutdown`](super::Event::Shutdown).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]

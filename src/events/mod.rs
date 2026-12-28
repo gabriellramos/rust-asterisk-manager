@@ -37,8 +37,8 @@ pub use channels::{
     Newexten, Pickup, Rename, VarSet,
 };
 pub use devices::{
-    ContactStatus, DeviceStateChange, ExtensionStatus, FullyBooted, ListDialplan, PeerStatus,
-    Shutdown, UserEvent,
+    ContactStatus, DeviceStateChange, ExtensionStatus, FullyBooted, ListDialplan, ModuleChange,
+    PeerStatus, Shutdown, UserEvent,
 };
 pub use queues::{AgentLogin, AgentLogoff, Percentage, QueueEntry, QueueParams, QueueSummary};
 
@@ -178,6 +178,10 @@ pub enum Event {
     FullyBooted(FullyBooted),
     /// The server is stopping.
     Shutdown(Shutdown),
+    /// The server loaded a module, or could not.
+    Load(ModuleChange),
+    /// The server unloaded a module, or could not.
+    Unload(ModuleChange),
     /// An event of an application or of the dialplan.
     UserEvent(UserEvent),
     /// An event without a type in this version, or without a header that its type
@@ -666,6 +670,8 @@ impl Event {
             "DTMFEnd" => Self::DTMFEnd(Dtmf::parse(message)?),
             "Pickup" => Self::Pickup(Box::new(Pickup::parse(message)?)),
             "FullyBooted" => Self::FullyBooted(FullyBooted::parse(message)),
+            "Load" => Self::Load(ModuleChange::parse(message)?),
+            "Unload" => Self::Unload(ModuleChange::parse(message)?),
             "Shutdown" => Self::Shutdown(Shutdown::parse(message)),
             _ => return None,
         };
@@ -1098,7 +1104,7 @@ ChanVariable: FOO={\"a\":\"b\\c\"}
     fn test_each_event_has_the_variant_with_its_name() {
         let text = format!(
             "{}{}{}{}{}{}Newname: c\nVariable: d\nAgent: 1\nPeer: e\nAOR: f\nDevice: g\n\
-             UserEvent: h\nLocation: i\nQueue: a\nInterface: b\nBridgeUniqueid: c\nToBridgeUniqueid: d\n\
+             UserEvent: h\nModule: j\nLocation: i\nQueue: a\nInterface: b\nBridgeUniqueid: c\nToBridgeUniqueid: d\n\
              FromBridgeUniqueid: e\nResponse: Success\n\n",
             channel("", "1"),
             channel("Dest", "2"),
@@ -1116,7 +1122,7 @@ ChanVariable: FOO={\"a\":\"b\\c\"}
              AgentLogin AgentLogoff Newexten NewCallerid NewAccountCode HangupRequest \
              SoftHangupRequest Rename VarSet DTMFBegin DTMFEnd MusicOnHoldStart MusicOnHoldStop \
              ChannelTalkingStart ChannelTalkingStop Pickup CoreShowChannel PeerStatus ContactStatus \
-             DeviceStateChange ExtensionStatus ListDialplan FullyBooted Shutdown UserEvent";
+             DeviceStateChange ExtensionStatus ListDialplan FullyBooted Shutdown Load Unload UserEvent";
         for name in names.split_whitespace() {
             let debug = format!("{:?}", event(&format!("Event: {name}\n{text}")));
             assert_eq!(debug.split('(').next(), Some(name));
