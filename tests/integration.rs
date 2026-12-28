@@ -1463,7 +1463,7 @@ async fn filter_of_a_queue_has_its_members_and_not_the_ones_of_others() {
     let every_queue = EventFilter::every_queue();
     let mut received = Vec::new();
     for filter in [queue, every_queue] {
-        let filter = filter.combine(EventFilter::except(["QueueMemberPenalty"]));
+        let filter = filter.without(["QueueMemberPenalty"]);
         let mut manager = Manager::new().with_event_filter(filter);
         let updates = manager.messages_stream().await;
         manager.connect_and_login(options()).await.unwrap();
@@ -1510,7 +1510,10 @@ async fn filter_of_a_queue_has_its_members_and_not_the_ones_of_others() {
 #[ignore = "needs an Asterisk server"]
 async fn filter_of_a_tenant_has_its_channels_and_not_the_ones_of_others() {
     // The phone `sipp-answer` is of the tenant `acme`, and `sipp-busy` of `globex`.
-    let mut manager = Manager::new().with_event_filter(EventFilter::tenants(["globex"]));
+    let filter = EventFilter::tenants(["globex"])
+        .or(EventFilter::queues(["globex-queue"]))
+        .or(EventFilter::with_value("Event", ["UserEvent"]));
+    let mut manager = Manager::new().with_event_filter(filter);
     let mut updates = manager.messages_stream().await;
     manager.connect_and_login(options()).await.unwrap();
     let ids = [unique_id(), unique_id()];
@@ -1520,20 +1523,32 @@ async fn filter_of_a_tenant_has_its_channels_and_not_the_ones_of_others() {
     }
 
     let mut names = Vec::new();
+    let add = QueueAdd::new("globex-queue", "Local/answer@ami-test");
+    manager.send(add).await.unwrap();
+    let user_event = ActionRequest::new("UserEvent").header("UserEvent", &ids[1]);
+    manager
+        .send(user_event.header("Uniqueid", &ids[1]))
+        .await
+        .unwrap();
+
     wait_for_message(&mut updates, |message| {
-        let has = |headers: [&str; 2], value: &str| {
-            let mut headers = headers.iter();
-            headers.any(|header| message.get(header) == Some(value))
-        };
-        assert!(has(["Tenantid", "DestTenantid"], "globex"), "{message:?}");
-        if has(["Uniqueid", "DestUniqueid"], &ids[1]) {
+        let is_ours = message.headers().any(|(header, value)| {
+            (header.ends_with("Tenantid") && value == "globex")
+                || (header == "Queue" && value == "globex-queue")
+                || (header == "Event" && value == "UserEvent")
+        });
+        assert!(is_ours, "{message:?}");
+        let ids_of_event = [message.get("Uniqueid"), message.get("DestUniqueid")];
+        if message.get("Queue").is_some() || ids_of_event.contains(&Some(&ids[1])) {
             names.push(message.name().to_string());
         }
-        (names.last()? == "Hangup").then_some(())
+        let has = |name: &str| names.iter().any(|seen| seen == name);
+        let last = ["Hangup", "QueueMemberAdded", "UserEvent"];
+        last.into_iter().all(has).then_some(())
     })
     .await;
     // The only channel of `DialBegin` is the one that is called.
-    for name in ["Newchannel", "DialBegin", "Hangup"] {
+    for name in ["Newchannel", "DialBegin"] {
         assert!(names.contains(&name.to_string()), "{names:?}");
     }
 }
