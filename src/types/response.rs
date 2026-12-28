@@ -1,5 +1,5 @@
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::HashMap;
 #[cfg(feature = "docs")]
 use utoipa::ToSchema;
@@ -23,64 +23,50 @@ pub struct AmiResponse {
     pub fields: HashMap<String, Value>,
 }
 
-impl AmiResponse {
-    pub(crate) fn is_success(&self) -> bool {
-        self.response.eq_ignore_ascii_case("Success")
-    }
-}
-
 impl<'de> Deserialize<'de> for AmiResponse {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {
-        let mut map: HashMap<String, Value> = HashMap::deserialize(deserializer)?;
+        Map::deserialize(deserializer).map(Self::from_fields)
+    }
+}
 
-        let response = map
-            .get("Response")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
+impl AmiResponse {
+    pub(crate) fn is_success(&self) -> bool {
+        self.response.eq_ignore_ascii_case("Success")
+    }
 
-        let action_id = map
-            .get("ActionID")
-            .and_then(|v| v.as_str())
-            .map(String::from);
-
-        let message = map
-            .get("Message")
-            .and_then(|v| v.as_str())
-            .map(String::from);
-
-        let command_output = map.get("Output").and_then(|v| match v {
-            Value::Array(arr) => Some(
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect(),
-            ),
-            Value::String(s) => Some(vec![s.clone()]),
+    pub(crate) fn from_fields(mut fields: Map<String, Value>) -> Self {
+        let mut take = |name| match fields.remove(name) {
+            Some(Value::String(value)) => Some(value),
             _ => None,
-        });
+        };
+        let response = take("Response").unwrap_or_default();
+        let action_id = take("ActionID");
+        let message = take("Message");
 
-        // Backwards compatibility: keep "Output" as last value String in fields
-        if let Some(Value::Array(arr)) = map.get("Output") {
-            if let Some(last) = arr.last() {
-                map.insert("Output".to_string(), last.clone());
+        let text = |value: &Value| value.as_str().map(String::from);
+        let command_output = match fields.get("Output") {
+            Some(Value::String(line)) => Some(vec![line.clone()]),
+            Some(output) => output
+                .as_array()
+                .map(|lines| lines.iter().filter_map(text).collect()),
+            None => None,
+        };
+        // The first versions only had the last line, as a string.
+        if let Some(Value::Array(lines)) = fields.get_mut("Output") {
+            if let Some(last) = lines.pop() {
+                fields.insert("Output".to_string(), last);
             }
         }
 
-        let skip_keys: &[&str] = &["Response", "ActionID", "Message"];
-        let fields: HashMap<String, Value> = map
-            .into_iter()
-            .filter(|(k, _)| !skip_keys.contains(&k.as_str()))
-            .collect();
-
-        Ok(AmiResponse {
+        Self {
             response,
             action_id,
             message,
             command_output,
-            fields,
-        })
+            fields: fields.into_iter().collect(),
+        }
     }
 }

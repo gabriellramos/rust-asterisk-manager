@@ -3,98 +3,52 @@ use super::*;
 #[test]
 fn test_parse_ami_protocol_message() {
     let raw = "Response: Success\r\nActionID: 123\r\nMessage: Authentication accepted\r\n\r\n";
-    let parsed = parse_ami_protocol_message(raw).unwrap();
-    assert_eq!(parsed.len(), 1);
-    let obj = &parsed[0];
+    let parsed = fields(raw);
+    let obj = &parsed;
     assert_eq!(obj["Response"], "Success");
     assert_eq!(obj["ActionID"], "123");
     assert_eq!(obj["Message"], "Authentication accepted");
 }
 
 #[tokio::test]
-async fn test_orphaned_action_id_event_is_broadcast() {
-    use tokio_stream::StreamExt;
-
+async fn test_response_that_nobody_waits_for_is_not_an_event() {
     let manager = Manager::new();
     let mut stream = manager.all_events_stream().await;
-
-    let orphaned_action_id = "orphaned-action-123";
-
-    // Simulate an orphaned message: it has ActionID + Event but no pending responder.
-    // This is the exact scenario that OriginateResponse triggers after async Originate
-    // already returned Success and was removed from pending_responses.
-    let raw = format!(
-        "Event: OriginateResponse\r\nActionID: {orphaned_action_id}\r\nResponse: Success\r\nChannel: SIP/100-00000001\r\nUniqueid: 1234\r\n\r\n"
-    );
-    let parsed = parse_ami_protocol_message(&raw).unwrap();
-    assert_eq!(parsed.len(), 1);
-    assert_eq!(parsed[0]["ActionID"], orphaned_action_id);
-    assert_eq!(parsed[0]["Event"], "OriginateResponse");
-
-    // Directly broadcast through the event broadcaster to simulate what the dispatcher does
-    {
-        let inner = manager.inner.lock().await;
-        let event: AmiEvent =
-            serde_json::from_value(parsed[0].clone()).expect("should parse as AmiEvent");
-        let _ = inner.event_broadcaster.send(event);
+    let dispatch_tx = spawn_test_dispatcher(manager.inner.clone());
+    for block in [
+        "Response: Success\r\nActionID: nobody\r\n\r\n",
+        "Response: Success\r\n\r\n",
+        "Event: Last\r\n\r\n",
+    ] {
+        dispatch_tx.send(block.to_string()).await.unwrap();
     }
-
-    let received = tokio::time::timeout(Duration::from_secs(2), stream.next())
-        .await
-        .expect("should receive event within timeout")
-        .expect("stream should not be empty")
-        .expect("event should parse successfully");
-
-    match received {
-        AmiEvent::UnknownEvent { event_type, fields } => {
-            assert_eq!(event_type, "OriginateResponse");
-            assert_eq!(
-                fields.get("ActionID").map(|s| s.as_str()),
-                Some(orphaned_action_id)
-            );
-            assert_eq!(fields.get("Response").map(|s| s.as_str()), Some("Success"));
-        }
-        _ => panic!(
-            "Expected UnknownEvent(OriginateResponse), got {:?}",
-            received
-        ),
-    }
+    let first = stream.next().await.unwrap().unwrap();
+    assert!(matches!(first, AmiEvent::UnknownEvent { event_type, .. } if event_type == "Last"));
 }
 
+/// The server may write many messages at once, or a message in parts.
 #[tokio::test]
-async fn test_orphaned_action_id_without_event_is_not_broadcast() {
-    use tokio_stream::StreamExt;
-
-    let manager = Manager::new();
+async fn test_messages_do_not_depend_on_how_they_arrive() {
+    let (manager, mut server) = connect_to_fake_server().await;
     let mut stream = manager.all_events_stream().await;
-
-    // Simulate a message with ActionID but NO Event field and no pending responder.
-    // This should NOT be broadcast — only logged as a warning.
-    let raw = "Response: Success\r\nActionID: orphaned-no-event\r\nMessage: Done\r\n\r\n";
-    let parsed = parse_ami_protocol_message(raw).unwrap();
-    assert_eq!(parsed.len(), 1);
-    assert!(parsed[0].get("Event").is_none());
-
-    // Directly send through the dispatcher channel to test the actual dispatch logic
-    // We need to reconstruct the inner flow. Instead, verify via the broadcaster that
-    // nothing was sent.
-    let mut stream2 = manager.all_events_stream().await;
-    // Consume any existing events
-    while let Ok(Some(_)) = tokio::time::timeout(Duration::from_millis(50), stream2.next()).await {}
-
-    // The dispatcher would drop this message (no pending responder, no Event field).
-    // Verify no event was received.
-    let result = tokio::time::timeout(Duration::from_millis(100), stream.next()).await;
-    assert!(
-        result.is_err(),
-        "should timeout — no event should be broadcast"
-    );
+    let text = "Event: A\r\nX: 1\r\n\r\n\r\nEvent: B\r\nX: 2\r\n\r\nEvent: C\r\nX: 3\r\n\r\n";
+    let (whole, parts) = text.split_at(text.find("Event: C").unwrap() + 10);
+    server.write_all(whole.as_bytes()).await.unwrap();
+    for byte in parts.as_bytes() {
+        server.write_all(&[*byte]).await.unwrap();
+        tokio::task::yield_now().await;
+    }
+    for expected in [("A", "1"), ("B", "2"), ("C", "3")] {
+        let event = stream.next().await.unwrap().unwrap();
+        let AmiEvent::UnknownEvent { event_type, fields } = event else {
+            panic!("{event:?}");
+        };
+        assert_eq!((event_type.as_str(), fields["X"].as_str()), expected);
+    }
 }
 
 #[tokio::test]
 async fn test_dispatcher_originate_response_failure_real_log() {
-    use tokio_stream::StreamExt;
-
     // The EXACT raw OriginateResponse from the production log
     let raw = "Event: OriginateResponse\r\n\
         Privilege: call,all\r\n\
@@ -153,8 +107,6 @@ async fn test_dispatcher_originate_response_failure_real_log() {
 
 #[tokio::test]
 async fn test_dispatcher_originate_response_success_is_broadcast() {
-    use tokio_stream::StreamExt;
-
     let raw = "Event: OriginateResponse\r\n\
         ActionID: async-orig-success-test\r\n\
         Response: Success\r\n\
@@ -192,8 +144,6 @@ async fn test_dispatcher_originate_response_success_is_broadcast() {
 
 #[tokio::test]
 async fn test_dispatcher_pending_response_is_consumed_not_broadcast() {
-    use tokio_stream::StreamExt;
-
     let manager = Manager::new();
     let mut stream = manager.all_events_stream().await;
     let (pending_tx, pending_rx) = oneshot::channel::<Result<AmiResponse, AmiError>>();
@@ -233,62 +183,7 @@ async fn test_dispatcher_pending_response_is_consumed_not_broadcast() {
 }
 
 #[tokio::test]
-async fn test_dispatcher_multi_block_message() {
-    use tokio_stream::StreamExt;
-
-    // AMI can send multiple messages in a single TCP block (separated by \r\n\r\n).
-    // This tests that the dispatcher processes all of them correctly.
-    let raw = "Event: Newchannel\r\nChannel: SIP/100-00000001\r\nUniqueid: 999\r\n\r\n\
-        Event: OriginateResponse\r\nActionID: multi-block-test\r\nResponse: Failure\r\nChannel: SIP/100-00000001\r\n\r\n";
-
-    let manager = Manager::new();
-    let mut stream = manager.all_events_stream().await;
-    let dispatch_tx = spawn_test_dispatcher(manager.inner.clone());
-
-    dispatch_tx.send(raw.to_string()).await.unwrap();
-
-    // Should receive both events
-    let ev1 = tokio::time::timeout(Duration::from_secs(2), stream.next())
-        .await
-        .expect("timeout on first event")
-        .expect("stream not empty")
-        .expect("parse ok");
-
-    let ev2 = tokio::time::timeout(Duration::from_secs(2), stream.next())
-        .await
-        .expect("timeout on second event")
-        .expect("stream not empty")
-        .expect("parse ok");
-
-    // First: Newchannel (no ActionID)
-    match &ev1 {
-        AmiEvent::Newchannel(data) => {
-            assert_eq!(data.channel, "SIP/100-00000001");
-        }
-        AmiEvent::UnknownEvent { event_type, .. } => {
-            assert_eq!(event_type, "Newchannel");
-        }
-        other => panic!("Expected Newchannel, got {:?}", other),
-    }
-
-    // Second: OriginateResponse (orphaned ActionID)
-    match &ev2 {
-        AmiEvent::UnknownEvent { event_type, fields } => {
-            assert_eq!(event_type, "OriginateResponse");
-            assert_eq!(
-                fields.get("ActionID").map(|s| s.as_str()),
-                Some("multi-block-test")
-            );
-            assert_eq!(fields.get("Response").map(|s| s.as_str()), Some("Failure"));
-        }
-        other => panic!("Expected OriginateResponse, got {:?}", other),
-    }
-}
-
-#[tokio::test]
 async fn test_dispatcher_pending_consume_then_delayed_event_broadcast() {
-    use tokio_stream::StreamExt;
-
     // This is the COMPLETE async Originate lifecycle:
     // 1. pending_response registered for action_id
     // 2. Response: Success arrives -> consumed by pending (oneshot)
@@ -348,8 +243,6 @@ async fn test_dispatcher_pending_consume_then_delayed_event_broadcast() {
 
 #[tokio::test]
 async fn test_dispatcher_normal_event_without_actionid() {
-    use tokio_stream::StreamExt;
-
     // Regular events without ActionID should always be broadcast (unchanged behavior)
     let raw = "Event: Hangup\r\nChannel: SIP/100-00000001\r\nUniqueid: 42\r\nCause: 16\r\nCause-txt: Normal Clearing\r\n\r\n";
 
@@ -372,78 +265,6 @@ async fn test_dispatcher_normal_event_without_actionid() {
             assert_eq!(data.cause.as_deref(), Some("16"));
         }
         other => panic!("Expected Hangup, got {:?}", other),
-    }
-}
-
-#[test]
-fn test_parse_originate_response_has_event_and_response() {
-    // Verify that OriginateResponse parsed from raw has both Event and Response fields
-    let raw = "Event: OriginateResponse\r\n\
-        ActionID: req_test-123\r\n\
-        Response: Failure\r\n\
-        Channel: PJSIP/1000001001@sbc-trunk\r\n\
-        Context: default\r\n\
-        Exten: 015548991000000\r\n\
-        Reason: 0\r\n\
-        Uniqueid: call-123\r\n\
-        \r\n";
-
-    let parsed = parse_ami_protocol_message(raw).unwrap();
-    assert_eq!(parsed.len(), 1);
-
-    // Crucial: OriginateResponse has BOTH Event and Response
-    assert_eq!(parsed[0]["Event"], "OriginateResponse");
-    assert_eq!(parsed[0]["Response"], "Failure");
-    assert_eq!(parsed[0]["ActionID"], "req_test-123");
-    assert!(parsed[0].get("Channel").is_some());
-    assert!(parsed[0].get("Reason").is_some());
-}
-
-#[test]
-fn test_parse_async_originate_variable_heavy_message() {
-    // The user's real log has many variables in the Originate action.
-    // Verify we can parse the OriginateResponse that follows.
-    let raw = "Event: OriginateResponse\r\n\
-        Privilege: call,all\r\n\
-        SequenceNumber: 15\r\n\
-        File: manager.c\r\n\
-        Line: 4328\r\n\
-        Func: fast_originate\r\n\
-        ActionID: req_12594026-441c-4293-918c-655353029eeb_2a11d1e1-1ce9-42fb-8fce-12e859791fe7\r\n\
-        Response: Failure\r\n\
-        Channel: PJSIP/1000001001@sbc-trunk\r\n\
-        Context: default\r\n\
-        Exten: 015548991000000\r\n\
-        Reason: 0\r\n\
-        Uniqueid: call-12594026-441c-4293-918c-655353029eeb-2a11d1e1-1ce9-42fb-8fce-12e859791fe7\r\n\
-        CallerIDNum: 1000001001\r\n\
-        CallerIDName: Assisted Call \r\n\
-        \r\n";
-
-    let parsed = parse_ami_protocol_message(raw).unwrap();
-    assert_eq!(parsed.len(), 1);
-
-    // This message has Event + Response + ActionID — the exact pattern that was dropped before
-    assert_eq!(parsed[0]["Event"], "OriginateResponse");
-    assert_eq!(parsed[0]["Response"], "Failure");
-    assert_eq!(
-        parsed[0]["ActionID"],
-        "req_12594026-441c-4293-918c-655353029eeb_2a11d1e1-1ce9-42fb-8fce-12e859791fe7"
-    );
-
-    // It parses as UnknownEvent (not a typed event variant), preserving all fields
-    let event: AmiEvent = serde_json::from_value(parsed[0].clone()).unwrap();
-    match event {
-        AmiEvent::UnknownEvent { event_type, fields } => {
-            assert_eq!(event_type, "OriginateResponse");
-            assert_eq!(fields.get("Response"), Some(&"Failure".to_string()));
-            assert_eq!(fields.get("Reason"), Some(&"0".to_string()));
-            assert_eq!(
-                fields.get("Channel"),
-                Some(&"PJSIP/1000001001@sbc-trunk".to_string())
-            );
-        }
-        other => panic!("Expected UnknownEvent, got {:?}", other),
     }
 }
 
@@ -584,18 +405,16 @@ async fn test_unknown_event_keeps_last_value_of_repeated_header() {
 
 #[test]
 fn test_dropped_message_description_has_no_values() {
-    let messages = parse_ami_protocol_message(
-        "Event: Newchannel\r\nChannel: SIP/secret\r\n\r\nPhone: secret\r\n\r\n",
-    )
-    .unwrap();
-
-    let error = serde_json::from_value::<AmiEvent>(messages[0].clone()).unwrap_err();
-    let description = describe_dropped(&messages[0], &error.to_string());
+    let message = AmiMessage::parse("Event: Newchannel\r\nChannel: SIP/secret\r\n\r\n");
+    let error = message.event().unwrap_err();
+    let description = describe_dropped(&message, &error.to_string());
     assert!(description.contains("Newchannel"));
     assert!(description.contains("missing field `Uniqueid`"));
+    assert!(description.contains("Channel"));
     assert!(!description.contains("secret"));
 
-    let description = describe_dropped(&messages[1], "no ActionID or Event header");
+    let message = AmiMessage::parse("Phone: secret\r\n\r\n");
+    let description = describe_dropped(&message, "no ActionID or Event header");
     assert!(description.contains("Phone"));
     assert!(!description.contains("secret"));
 }

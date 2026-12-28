@@ -135,5 +135,5 @@ pub use types::{
 };
 
 /// The target of the log, except in `resilient`. Applications choose what to log by it,
-/// so it does not depend on the file.
+/// so it does not depend on the file. A test checks that every call has it.
 const LOG_TARGET: &str = "asterisk_manager";

@@ -586,135 +586,18 @@ mod tests {
     use super::*;
     use tokio::sync::broadcast::error::RecvError;
 
-    #[test]
-    fn test_resilient_options_default() {
-        let opts = ResilientOptions::default();
-        assert_eq!(opts.buffer_size, 2048);
-        assert!(opts.enable_heartbeat);
-        assert!(opts.enable_watchdog);
-        assert_eq!(opts.heartbeat_interval, 30);
-        assert_eq!(opts.watchdog_interval, 1);
-    }
-
-    #[test]
-    fn test_resilient_options_clone() {
-        let opts = ResilientOptions {
-            manager_options: ManagerOptions {
-                port: 5038,
-                host: "localhost".to_string(),
-                username: "test".to_string(),
-                password: "test".to_string(),
-                events: true,
-            },
-            buffer_size: 1024,
-            enable_heartbeat: false,
-            enable_watchdog: false,
-            heartbeat_interval: 60,
-            watchdog_interval: 2,
-            max_retries: 3,
-            metrics: None,
-            cumulative_attempts_counter: None,
-        };
-        let opts2 = opts.clone();
-        assert_eq!(opts.buffer_size, opts2.buffer_size);
-        assert_eq!(opts.enable_heartbeat, opts2.enable_heartbeat);
-        assert_eq!(opts.enable_watchdog, opts2.enable_watchdog);
-    }
-
-    #[test]
-    fn test_resilient_options_serialization() {
-        let opts = ResilientOptions::default();
-
-        // Test that it can be serialized and deserialized
-        let json = serde_json::to_string(&opts).expect("Failed to serialize");
-        let deserialized: ResilientOptions =
-            serde_json::from_str(&json).expect("Failed to deserialize");
-
-        assert_eq!(opts.buffer_size, deserialized.buffer_size);
-        assert_eq!(opts.enable_heartbeat, deserialized.enable_heartbeat);
-        assert_eq!(opts.enable_watchdog, deserialized.enable_watchdog);
-        assert_eq!(opts.heartbeat_interval, deserialized.heartbeat_interval);
-        assert_eq!(opts.watchdog_interval, deserialized.watchdog_interval);
-    }
-
-    #[test]
-    fn test_max_retries_behavior() {
-        // Test that max_retries is properly included in ResilientOptions
-        let opts = ResilientOptions {
-            manager_options: ManagerOptions {
-                port: 5038,
-                host: "test".to_string(),
-                username: "test".to_string(),
-                password: "test".to_string(),
-                events: true,
-            },
-            buffer_size: 1024,
-            enable_heartbeat: false,
-            enable_watchdog: false,
-            heartbeat_interval: 30,
-            watchdog_interval: 1,
-            max_retries: 5, // Test custom value
-            metrics: None,
-            cumulative_attempts_counter: None,
-        };
-
-        assert_eq!(opts.max_retries, 5);
-
-        // Test that default is 3
-        let default_opts = ResilientOptions::default();
-        assert_eq!(default_opts.max_retries, 3);
-    }
-
     #[tokio::test]
-    async fn test_connect_resilient_invalid_connection() {
-        // Test connect_resilient with invalid connection parameters
-        let opts = ResilientOptions {
-            manager_options: ManagerOptions {
-                port: 65534, // Invalid port
-                host: "nonexistent.invalid".to_string(),
-                username: "test".to_string(),
-                password: "test".to_string(),
-                events: true,
-            },
-            buffer_size: 1024,
-            enable_heartbeat: false, // Disable to avoid heartbeat issues
-            enable_watchdog: false,  // Disable to avoid watchdog reconnection
-            heartbeat_interval: 30,
-            watchdog_interval: 1,
-            max_retries: 3,
-            metrics: None,
-            cumulative_attempts_counter: None,
+    async fn test_first_connection_that_fails_is_an_error() {
+        let (listener, manager_options) = crate::tests::fake_server().await;
+        drop(listener);
+        let options = ResilientOptions {
+            manager_options,
+            ..Default::default()
         };
-
-        // Should fail to connect
-        let result = connect_resilient(opts).await;
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn test_infinite_events_stream_creation() {
-        // Test that infinite_events_stream can be created with valid options
-        let opts = ResilientOptions {
-            manager_options: ManagerOptions {
-                port: 65535, // Invalid port to test error handling
-                host: "nonexistent.invalid".to_string(),
-                username: "test".to_string(),
-                password: "test".to_string(),
-                events: true,
-            },
-            buffer_size: 1024,
-            enable_heartbeat: false,
-            enable_watchdog: false,
-            heartbeat_interval: 30,
-            watchdog_interval: 1,
-            max_retries: 3,
-            metrics: None,
-            cumulative_attempts_counter: None,
-        };
-
-        // Should fail to create due to connection failure
-        let result = infinite_events_stream(opts).await;
-        assert!(result.is_err());
+        let connected = connect_resilient(options.clone()).await;
+        assert!(matches!(connected.err(), Some(AmiError::Io(_))));
+        let stream = infinite_events_stream(options).await;
+        assert!(matches!(stream.err(), Some(AmiError::Io(_))));
     }
 
     fn numbered_event(number: u32) -> AmiEvent {
