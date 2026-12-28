@@ -8,6 +8,7 @@
 //! docker compose -f tests/asterisk/docker-compose.yml run --rm --build tests
 //! ```
 
+use asterisk_manager::actions::{Originate, QueueAdd, QueuePenalty, QueueRemove};
 use asterisk_manager::resilient::{
     connect_resilient, connect_resilient_with_backoff, infinite_events_stream,
     infinite_events_stream_with_backoff, Backoff, ResilientBuilder, ResilientMetrics,
@@ -1453,6 +1454,88 @@ async fn filter_only_receives_the_events_with_its_names() {
     let list = manager.send(ActionRequest::new("QueueStatus")).await;
     let types = collected_event_types(&list.unwrap());
     assert!(types.contains(&"QueueParams".to_string()), "{types:?}");
+}
+
+#[tokio::test]
+#[ignore = "needs an Asterisk server"]
+async fn filter_of_a_queue_has_its_members_and_not_the_ones_of_others() {
+    let queue = EventFilter::queues(["filtered"]);
+    let every_queue = EventFilter::every_queue();
+    let mut received = Vec::new();
+    for filter in [queue, every_queue] {
+        let filter = filter.combine(EventFilter::except(["QueueMemberPenalty"]));
+        let mut manager = Manager::new().with_event_filter(filter);
+        let updates = manager.messages_stream().await;
+        manager.connect_and_login(options()).await.unwrap();
+        received.push((manager, updates));
+    }
+
+    let manager = connect().await;
+    let interface = "Local/answer@ami-test";
+    // The name of the first one starts with the name of the other.
+    for queue in ["filtered-b", "filtered"] {
+        manager.send(QueueAdd::new(queue, interface)).await.unwrap();
+        let penalty = QueuePenalty::new(interface, 3).queue(queue);
+        manager.send(penalty).await.unwrap();
+        manager
+            .send(QueueRemove::new(queue, interface))
+            .await
+            .unwrap();
+    }
+
+    let mut queues = Vec::new();
+    for (_manager, updates) in &mut received {
+        let mut seen = Vec::new();
+        wait_for_message(updates, |message| {
+            let queue = message.get("Queue").expect("an event without a queue");
+            assert_ne!(message.name(), "QueueMemberPenalty");
+            let added_or_removed = ["QueueMemberAdded", "QueueMemberRemoved"];
+            if queue.starts_with("filtered") && added_or_removed.contains(&message.name()) {
+                seen.push(queue.to_string());
+            }
+            let is_last = queue == "filtered" && message.name() == "QueueMemberRemoved";
+            is_last.then_some(())
+        })
+        .await;
+        queues.push(seen);
+    }
+    assert_eq!(queues[0], ["filtered", "filtered"]);
+    assert_eq!(
+        queues[1],
+        ["filtered-b", "filtered-b", "filtered", "filtered"]
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs an Asterisk server"]
+async fn filter_of_a_tenant_has_its_channels_and_not_the_ones_of_others() {
+    // The phone `sipp-answer` is of the tenant `acme`, and `sipp-busy` of `globex`.
+    let mut manager = Manager::new().with_event_filter(EventFilter::tenants(["globex"]));
+    let mut updates = manager.messages_stream().await;
+    manager.connect_and_login(options()).await.unwrap();
+    let ids = [unique_id(), unique_id()];
+    for (id, phone) in ids.iter().zip(["sipp-answer", "sipp-busy"]) {
+        let call = Originate::to_application(format!("PJSIP/{phone}"), "Wait", "1");
+        manager.send(call.channel_id(id)).await.unwrap();
+    }
+
+    let mut names = Vec::new();
+    wait_for_message(&mut updates, |message| {
+        let has = |headers: [&str; 2], value: &str| {
+            let mut headers = headers.iter();
+            headers.any(|header| message.get(header) == Some(value))
+        };
+        assert!(has(["Tenantid", "DestTenantid"], "globex"), "{message:?}");
+        if has(["Uniqueid", "DestUniqueid"], &ids[1]) {
+            names.push(message.name().to_string());
+        }
+        (names.last()? == "Hangup").then_some(())
+    })
+    .await;
+    // The only channel of `DialBegin` is the one that is called.
+    for name in ["Newchannel", "DialBegin", "Hangup"] {
+        assert!(names.contains(&name.to_string()), "{names:?}");
+    }
 }
 
 #[tokio::test]
