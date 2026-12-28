@@ -13,30 +13,45 @@ A server in the same process sends 10,000 events of 476 bytes and 22 headers, al
 and the application reads them. The bench counts every allocation of the process.
 
 - **The allocations are the same on every run,** so compare them first.
-- **The time depends on the machine and on what else runs.** Run both versions on the same
-  machine, one after the other and several times, and compare the medians.
+- **The time depends on the runtime most of all,** then on the machine and on what else
+  runs. The bench uses both runtimes of Tokio. With many threads, the same version can
+  give twice as much in one run as in another, depending on how the tasks are scheduled.
+- **To compare two versions,** run them in turns, several times, on the same machine and
+  the same runtime, and look at every run, not only at the median.
 
 To measure a published version, copy `benches/throughput.rs` to `src/main.rs` of a new
-project that depends on it: it only uses the public API.
+project that depends on it, on `tokio` and on `tokio-stream`: it only uses the public API.
+It needs 2.3.0 or later, which has `messages_stream`.
 
 ## Results
 
-The median of 5 runs of the bench, on 4 cores of a 2.1 GHz Xeon in a virtual machine:
+Events per second, the median of 5 runs in turns, on 4 cores of a 2.1 GHz Xeon in a
+virtual machine:
 
-| Reads | Version | Events per second | Allocations per event | Bytes per event |
+| Runtime | Reads | 2.4.0 | After 2.4.0 | |
 |---|---|---|---|---|
-| `all_events_stream` | 2.4.0 | 22,400 | 214 | 13,463 |
-| | after 2.4.0 | 23,900 (+7%) | 171 | 13,100 |
-| `messages_stream` | 2.4.0 | 18,500 | 262 | 16,216 |
-| | after 2.4.0 | 22,600 (+22%) | 172 | 12,587 |
-| Both | 2.4.0 | 14,000 | 305 | 18,171 |
-| | after 2.4.0 | 19,500 (+39%) | 215 | 14,542 |
+| One thread | `all_events_stream` | 74,200 | 89,300 | +20% |
+| | `messages_stream` | 60,300 | 90,100 | +49% |
+| | Both | 53,300 | 67,500 | +27% |
+| Many threads | `all_events_stream` | 21,200 | 24,100 | +14% |
+| | `messages_stream` | 17,900 | 23,200 | +30% |
+| | Both | 13,800 | 19,700 | +43% |
 
-This is the limit of the library, with an application that does nothing with the events.
+With one thread, most rows had a run that was a fifth to a third slower than the others, so
+take the differences as approximate. The allocations do not vary:
+
+| Reads | Allocations per event, 2.4.0 | After 2.4.0 | Bytes per event, 2.4.0 | After 2.4.0 |
+|---|---|---|---|---|
+| `all_events_stream` | 214 | 171 | 13,463 | 13,100 |
+| `messages_stream` | 262 | 172 | 16,216 | 12,587 |
+| Both | 305 | 215 | 18,171 | 14,542 |
+
+The application of the bench does nothing with the events.
 
 ## Where the time goes
 
-Each step alone, for the event of the bench, after 2.4.0:
+Each step alone, for the event of the bench, after 2.4.0. These come from a program that
+called each step 20,000 times, which is not in the repository:
 
 | Step | Time | Allocations |
 |---|---|---|
@@ -45,11 +60,12 @@ Each step alone, for the event of the bench, after 2.4.0:
 | Group the headers, and make the `AmiEvent` | 4.5 µs | 52 |
 | Copy it for each stream | 1.4 µs | 43 |
 | **Total of the work** | **about 9 µs** | **168** |
-| Time for each event in the bench | about 42 µs | 171 |
+| Time for each event in the bench, one thread | about 11 µs | 171 |
+| Time for each event in the bench, many threads | about 42 µs | 171 |
 
-The work is less than a quarter of the time. The rest is most likely the handover between
-tasks: an event goes from the reader to the dispatcher, and then to the stream. Handing a
-message to another task and back took about 35 µs in the same machine.
+With one thread, almost all of the time is work. With many threads, most of it is the
+handover between threads: an event goes from the reader to the dispatcher, and then to the
+stream, and each one may have to wake up another thread.
 
 ## Bottlenecks found
 
@@ -77,15 +93,18 @@ Each one was tried in a copy of the code, both together:
 | Use the same buffer for every line | 23 allocations less for each event |
 | Do not make the `AmiEvent` when nobody reads `all_events_stream` | Only helps `messages_stream`. An event that lacks a header would no longer be in the log |
 
-`messages_stream` went from 22,600 to 26,300 events per second, `all_events_stream` from
-23,900 to 25,000, and both from 19,500 to 20,600.
+With many threads, `messages_stream` went from 22,600 to 26,300 events per second,
+`all_events_stream` from 23,900 to 25,000, and both from 19,500 to 20,600. With one thread
+they were not measured, and could give more, because the work is most of the time there.
 
-Fewer handovers would probably give more, because that is where most of the time goes. For
-example, the reader could give the dispatcher all the messages that have arrived at once.
-This was not tried.
+With many threads, fewer handovers would probably give more. For example, the reader could
+give the dispatcher all the messages that have arrived at once. This was not tried.
 
 ## For applications
 
+- **If events are most of what the application does,** try Tokio with one thread:
+  `#[tokio::main(flavor = "current_thread")]`. Slow work must then go to
+  `spawn_blocking`, because it stops everything else. Measure it with your application.
 - **Read only one stream.** `messages_stream` has everything, and
   `events::Event::from` makes a typed event without another stream.
 - **Ask for fewer events.** `EventFilter` makes the server not send them, which is cheaper

@@ -126,10 +126,24 @@ async fn round(reads: Reads) -> (Duration, u64, u64) {
     (time, allocations, bytes)
 }
 
-#[tokio::main]
-async fn main() {
-    println!("| Reads | Events per second | Allocations per event | Bytes per event |");
-    println!("|---|---|---|---|");
+fn main() {
+    println!("| Runtime | Reads | Events per second | Allocations per event | Bytes per event |");
+    println!("|---|---|---|---|---|");
+    let mut one_thread = tokio::runtime::Builder::new_current_thread();
+    let mut many_threads = tokio::runtime::Builder::new_multi_thread();
+    for (name, builder) in [
+        ("One thread", &mut one_thread),
+        ("Many threads", &mut many_threads),
+    ] {
+        builder
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(measure(name));
+    }
+}
+
+async fn measure(runtime: &str) {
     for (name, reads) in [
         ("`all_events_stream`", Reads::Events),
         ("`messages_stream`", Reads::Messages),
@@ -144,7 +158,7 @@ async fn main() {
         let (time, allocations, bytes) = rounds[ROUNDS / 2];
         let events = EVENTS as f64;
         println!(
-            "| {name} | {:.0} | {:.1} | {:.0} |",
+            "| {runtime} | {name} | {:.0} | {:.1} | {:.0} |",
             events / time.as_secs_f64(),
             allocations as f64 / events,
             bytes as f64 / events

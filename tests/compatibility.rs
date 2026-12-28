@@ -498,7 +498,8 @@ async fn log_has_the_same_targets() {
     tokio::time::sleep(Duration::from_millis(2500)).await;
     manager.disconnect().await.unwrap();
 
-    let targets = TARGETS.0.lock().unwrap();
+    // Not locked during the assertion: if it fails, the tasks that end still log.
+    let targets = TARGETS.0.lock().unwrap().clone();
     let ours: Vec<_> = targets
         .iter()
         .filter(|target| target.starts_with("asterisk_manager"))

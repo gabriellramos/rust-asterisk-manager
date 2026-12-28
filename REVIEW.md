@@ -10,6 +10,8 @@ For a person or an agent. The rules behind the questions are in
 - What happens with a missing, empty, repeated, escaped or huge value? With a lost
   connection, two calls at the same time, or a caller that stops waiting?
 - Can it panic, wait forever, or act on something other than what the caller asked?
+- What else uses the files that changed? For example, `tests/asterisk/Dockerfile` compiles
+  with `Cargo.toml` alone, and the fuzz targets and the CI have their own steps.
 
 ## Compatible
 
