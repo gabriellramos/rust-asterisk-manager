@@ -2170,12 +2170,12 @@ mod actions {
                 .unwrap();
             let spy = Originate::to_spy("PJSIP/sipp-answer", &agent, mode);
             manager.send(spy.channel_id(&supervisor)).await.unwrap();
-            let start = wait_for_message(&mut updates, |message| {
-                let ours = message.get("SpyerUniqueid") == Some(supervisor.as_str());
-                (ours && message.name() == "ChanSpyStart").then(|| message.clone())
+            let spyee = wait_for_message(&mut updates, |message| match message.into() {
+                Event::ChanSpyStart(spy) if spy.spyer.uniqueid == supervisor => spy.spyee,
+                _ => None,
             })
             .await;
-            assert_eq!(start.get("SpyeeUniqueid"), Some(agent.as_str()));
+            assert_eq!(spyee.uniqueid, agent);
             let step = listed(&manager, CoreShowChannels::new(), |event| match event {
                 Event::CoreShowChannel(show) if show.channel.uniqueid == supervisor => {
                     Some((show.application, show.application_data))
@@ -2190,11 +2190,16 @@ mod actions {
 
             // The supervisor leaves with the agent.
             manager.send(Hangup::new(&agent)).await.unwrap();
+            let mut has_stopped = false;
             wait_for_message(&mut updates, |message| {
                 let ours = message.get("Uniqueid") == Some(supervisor.as_str());
+                if let Event::ChanSpyStop(spy) = message.into() {
+                    has_stopped |= spy.spyer.uniqueid == supervisor;
+                }
                 (ours && message.name() == "Hangup").then_some(())
             })
             .await;
+            assert!(has_stopped);
         }
     }
 
@@ -2202,6 +2207,7 @@ mod actions {
     #[ignore = "needs an Asterisk server"]
     async fn call_is_recorded_until_its_recording_is_stopped() {
         let manager = connect().await;
+        let mut updates = manager.messages_stream().await;
         let id = &unique_id();
         let call = Originate::to_application("PJSIP/sipp-answer", "Wait", "20");
         manager
@@ -2215,6 +2221,20 @@ mod actions {
         assert_eq!(variable(&manager, id, "MIXMONITOR_FILENAME").await, *file);
         let stop = || StopMixMonitor::new(id).recording(recording);
         manager.send(stop()).await.unwrap();
+        let mut recorded = Vec::new();
+        wait_for_message(&mut updates, |message| {
+            let (step, event) = match message.into() {
+                Event::MixMonitorStart(event) => ("start", event),
+                Event::MixMonitorStop(event) => ("stop", event),
+                _ => return None,
+            };
+            if event.channel.uniqueid == *id {
+                recorded.push(step);
+            }
+            (step == "stop" && recorded.len() == 2).then_some(())
+        })
+        .await;
+        assert_eq!(recorded, ["start", "stop"]);
         let again = manager.send(stop()).await;
         assert!(matches!(again, Err(SendError::Refused(_))), "{again:?}");
         manager.send(Hangup::new(id)).await.unwrap();
@@ -2270,6 +2290,80 @@ mod actions {
             _ => None,
         });
         assert!(hints.await.contains(&"PJSIP/sipp-answer".to_string()));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs an Asterisk server"]
+    async fn phones_are_listed_with_their_contacts() {
+        let manager = connect().await;
+        let phones = listed(&manager, PJSIPShowEndpoints::new(), |event| match event {
+            Event::EndpointList(phone) => Some((phone.endpoint.clone(), phone)),
+            other => panic!("{other:?}"),
+        });
+        let phones: HashMap<_, _> = phones.await.into_iter().collect();
+        let phone = &phones["acme-100"];
+        assert_eq!(phone.aors, ["sipp-answer"]);
+        let contact = "sipp-answer/sip:answer@sipp-answer:5060";
+        assert_eq!(phone.contacts, [contact]);
+        assert!(phone.device_state.is_some() && phone.active_channels.is_some());
+        let nobody = &phones["sipp-call"];
+        assert_eq!(
+            (nobody.contacts.len(), nobody.active_channels.is_some()),
+            (0, true)
+        );
+        assert_eq!(nobody.device_state.as_deref(), Some("Unavailable"));
+
+        // One phone registers, and unregisters a moment later, over and over.
+        let search = async {
+            loop {
+                match manager.list(PJSIPShowContacts::new()).await {
+                    Ok(messages) => return Event::from(&messages[0]),
+                    Err(SendError::Refused(_)) => sleep(Duration::from_millis(20)).await,
+                    Err(error) => panic!("{error}"),
+                }
+            }
+        };
+        let contact = timeout(EVENT_TIMEOUT, search).await;
+        let Event::ContactList(contact) = contact.expect("nobody registered") else {
+            panic!("no type");
+        };
+        assert_eq!(contact.endpoint.as_deref(), Some("sipp-register"));
+        assert!(contact.uri.starts_with("sip:sipp-register@"), "{contact:?}");
+        assert!(contact.expiration > Some(std::time::SystemTime::now()));
+        assert!(contact.status.is_some() && contact.via_address.is_some());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs an Asterisk server"]
+    async fn channel_is_muted_and_gets_digits() {
+        let manager = connect().await;
+        let mut updates = manager.messages_stream().await;
+        let id = &unique_id();
+        let call = Originate::to_application("PJSIP/sipp-answer", "Wait", "20");
+        let call = call.channel_id(id).wait_for_answer();
+        manager.send(call).await.unwrap();
+        for audio in [MutedAudio::Said, MutedAudio::Heard, MutedAudio::Both] {
+            manager.send(MuteAudio::mute(id, audio)).await.unwrap();
+            manager.send(MuteAudio::unmute(id, audio)).await.unwrap();
+        }
+        let digit = PlayDTMF::new(id, '5').duration(Duration::from_millis(100));
+        manager.send(digit).await.unwrap();
+        manager
+            .send(PlayDTMF::new(id, '#').received())
+            .await
+            .unwrap();
+        // Only the one that it receives has an event.
+        let digit = wait_for_message(&mut updates, |message| match message.into() {
+            Event::DTMFEnd(key) if key.channel.uniqueid == *id => Some((key.digit, key.direction)),
+            _ => None,
+        });
+        let expected = (Some("#".to_string()), Some("Received".to_string()));
+        assert_eq!(digit.await, expected);
+        manager.send(Hangup::new(id)).await.unwrap();
+        let unknown = manager
+            .send(MuteAudio::mute("missing", MutedAudio::Both))
+            .await;
+        assert!(matches!(unknown, Err(SendError::Refused(_))), "{unknown:?}");
     }
 
     #[tokio::test]
@@ -2468,7 +2562,9 @@ mod tenants {
 
 mod typed_events {
     use super::*;
-    use asterisk_manager::actions::{Hangup, Originate, QueueAdd, QueuePause, QueueRemove, Setvar};
+    use asterisk_manager::actions::{
+        Atxfer, BlindTransfer, Hangup, Originate, QueueAdd, QueuePause, QueueRemove, Setvar,
+    };
     use asterisk_manager::events::{Channel, Event};
     use std::time::SystemTime;
 
@@ -2741,10 +2837,7 @@ mod typed_events {
         let caller = call_agent(&manager, &mut updates, "queue-blind").await;
         // It is refused until the agent enters the bridge too.
         eventually("transfer the call", async || {
-            let transfer = ActionRequest::new("BlindTransfer")
-                .header("Channel", &caller.name)
-                .header("Context", "ami-test")
-                .header("Exten", "7");
+            let transfer = BlindTransfer::new(&caller.name, "7").context("ami-test");
             manager.send(transfer).await.is_ok()
         })
         .await;
@@ -2770,10 +2863,7 @@ mod typed_events {
         let mut updates = manager.messages_stream().await;
         let caller = call_agent(&manager, &mut updates, "transfer").await;
         // Sends the code of the transfer, and calls the target.
-        let transfer = ActionRequest::new("Atxfer")
-            .header("Channel", &caller.name)
-            .header("Context", "ami-test")
-            .header("Exten", "7");
+        let transfer = Atxfer::new(&caller.name, "7").context("ami-test");
         manager.send(transfer).await.unwrap();
 
         // The channel only reads the digits when something arrives, and it has no audio.

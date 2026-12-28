@@ -33,12 +33,12 @@ mod more_tests;
 mod queues;
 
 pub use channels::{
-    ChannelTalkingStop, CoreShowChannel, Dtmf, HangupRequest, MusicOnHoldStart, NewAccountCode,
-    Newexten, Pickup, Rename, VarSet,
+    ChanSpy, ChannelTalkingStop, CoreShowChannel, Dtmf, HangupRequest, MusicOnHoldStart,
+    NewAccountCode, Newexten, Pickup, Rename, VarSet,
 };
 pub use devices::{
-    ContactStatus, DeviceStateChange, ExtensionStatus, FullyBooted, ListDialplan, ModuleChange,
-    PeerStatus, Shutdown, UserEvent,
+    ContactList, ContactStatus, DeviceStateChange, EndpointList, ExtensionStatus, FullyBooted,
+    ListDialplan, ModuleChange, PeerStatus, Shutdown, UserEvent,
 };
 pub use queues::{AgentLogin, AgentLogoff, Percentage, QueueEntry, QueueParams, QueueSummary};
 
@@ -160,12 +160,24 @@ pub enum Event {
     ChannelTalkingStop(ChannelTalkingStop),
     /// A channel answered the call of another one.
     Pickup(Box<Pickup>),
+    /// The server records a channel.
+    MixMonitorStart(ChannelEvent),
+    /// A recording of a channel ended.
+    MixMonitorStop(ChannelEvent),
+    /// A supervisor hears a channel.
+    ChanSpyStart(Box<ChanSpy>),
+    /// A supervisor stopped hearing a channel.
+    ChanSpyStop(Box<ChanSpy>),
     /// A channel, in the answer of `CoreShowChannels`.
     CoreShowChannel(CoreShowChannel),
     /// A device registered, or its availability changed.
     PeerStatus(PeerStatus),
     /// The status of an address of a PJSIP device changed.
     ContactStatus(ContactStatus),
+    /// A PJSIP endpoint, in the answer of `PJSIPShowEndpoints`.
+    EndpointList(EndpointList),
+    /// A registered contact, in the answer of `PJSIPShowContacts`.
+    ContactList(ContactList),
     /// The state of a device changed. The server only sends it with the module
     /// `res_manager_devicestate`.
     DeviceStateChange(DeviceStateChange),
@@ -656,6 +668,8 @@ impl Event {
             "ChannelTalkingStop" => Self::ChannelTalkingStop(ChannelTalkingStop::parse(message)?),
             "CoreShowChannel" => Self::CoreShowChannel(CoreShowChannel::parse(message)?),
             "PeerStatus" => Self::PeerStatus(PeerStatus::parse(message)?),
+            "EndpointList" => Self::EndpointList(EndpointList::parse(message)?),
+            "ContactList" => Self::ContactList(ContactList::parse(message)?),
             "ContactStatus" => Self::ContactStatus(ContactStatus::parse(message)?),
             "DeviceStateChange" => Self::DeviceStateChange(DeviceStateChange::parse(message)?),
             "ListDialplan" => Self::ListDialplan(ListDialplan::parse(message)?),
@@ -668,6 +682,10 @@ impl Event {
             "SoftHangupRequest" => Self::SoftHangupRequest(HangupRequest::parse(message)?),
             "DTMFBegin" => Self::DTMFBegin(Dtmf::parse(message)?),
             "DTMFEnd" => Self::DTMFEnd(Dtmf::parse(message)?),
+            "MixMonitorStart" => Self::MixMonitorStart(ChannelEvent::parse(message)?),
+            "MixMonitorStop" => Self::MixMonitorStop(ChannelEvent::parse(message)?),
+            "ChanSpyStart" => Self::ChanSpyStart(Box::new(ChanSpy::parse(message)?)),
+            "ChanSpyStop" => Self::ChanSpyStop(Box::new(ChanSpy::parse(message)?)),
             "Pickup" => Self::Pickup(Box::new(Pickup::parse(message)?)),
             "FullyBooted" => Self::FullyBooted(FullyBooted::parse(message)),
             "Load" => Self::Load(ModuleChange::parse(message)?),
@@ -1104,14 +1122,14 @@ ChanVariable: FOO={\"a\":\"b\\c\"}
     fn test_each_event_has_the_variant_with_its_name() {
         let text = format!(
             "{}{}{}{}{}{}Newname: c\nVariable: d\nAgent: 1\nPeer: e\nAOR: f\nDevice: g\n\
-             UserEvent: h\nModule: j\nLocation: i\nQueue: a\nInterface: b\nBridgeUniqueid: c\nToBridgeUniqueid: d\n\
+             UserEvent: h\nModule: j\nObjectName: k\nUri: l\nLocation: i\nQueue: a\nInterface: b\nBridgeUniqueid: c\nToBridgeUniqueid: d\n\
              FromBridgeUniqueid: e\nResponse: Success\n\n",
             channel("", "1"),
             channel("Dest", "2"),
             channel("Transferer", "3"),
             channel("OrigTransferer", "4"),
             channel("SecondTransferer", "5"),
-            channel("Transferee", "6"),
+            channel("Transferee", "6") + &channel("Spyer", "7"),
         );
         let names = "Newchannel Newstate NewConnectedLine Hangup Hold Unhold DialBegin DialState \
              DialEnd OriginateResponse BridgeCreate BridgeDestroy BridgeMerge BridgeEnter \
@@ -1122,7 +1140,8 @@ ChanVariable: FOO={\"a\":\"b\\c\"}
              AgentLogin AgentLogoff Newexten NewCallerid NewAccountCode HangupRequest \
              SoftHangupRequest Rename VarSet DTMFBegin DTMFEnd MusicOnHoldStart MusicOnHoldStop \
              ChannelTalkingStart ChannelTalkingStop Pickup CoreShowChannel PeerStatus ContactStatus \
-             DeviceStateChange ExtensionStatus ListDialplan FullyBooted Shutdown Load Unload UserEvent";
+             DeviceStateChange ExtensionStatus ListDialplan FullyBooted Shutdown Load Unload UserEvent \
+             MixMonitorStart MixMonitorStop ChanSpyStart ChanSpyStop EndpointList ContactList";
         for name in names.split_whitespace() {
             let debug = format!("{:?}", event(&format!("Event: {name}\n{text}")));
             assert_eq!(debug.split('(').next(), Some(name));

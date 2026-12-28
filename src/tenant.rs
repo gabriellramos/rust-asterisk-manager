@@ -102,7 +102,7 @@ type Rule = (
 /// The actions that [`Tenant::restrict`] accepts. Everything that is not here is refused,
 /// also what a later version of the server adds.
 #[rustfmt::skip]
-const RULES: [Rule; 19] = [
+const RULES: [Rule; 24] = [
     ("QueueStatus", &[("Queue", Name)], &[("Member", Anything)]),
     ("QueueSummary", &[("Queue", Name)], &[]),
     ("QueueAdd", &[("Queue", Name), ("Interface", Member)], &[
@@ -137,6 +137,14 @@ const RULES: [Rule; 19] = [
     ("Redirect", &[("Channel", Channel), ("Context", Name)], &[
         ("Exten", Anything), ("Priority", Anything), ("ExtraChannel", Channel),
         ("ExtraContext", Name), ("ExtraExten", Anything), ("ExtraPriority", Anything),
+    ]),
+    // Without a context, the server would choose one.
+    ("BlindTransfer", &[("Channel", Channel), ("Context", Name)], &[("Exten", Anything)]),
+    ("Atxfer", &[("Channel", Channel), ("Context", Name)], &[("Exten", Anything)]),
+    ("CancelAtxfer", &[("Channel", Channel)], &[]),
+    ("MuteAudio", &[("Channel", Channel)], &[("Direction", Anything), ("State", Anything)]),
+    ("PlayDTMF", &[("Channel", Channel)], &[
+        ("Digit", Anything), ("Duration", Anything), ("Receive", Anything),
     ]),
     ("Getvar", &[("Channel", Channel), ("Variable", Variable)], &[]),
     ("Setvar", &[("Channel", Channel), ("Variable", NewVariable)], &[("Value", Anything)]),
@@ -244,6 +252,7 @@ impl Tenant {
     /// - The channels and the members have to be `PJSIP` or `Local`, with less than 80 bytes.
     /// - The name of a member and the reason of a pause cannot have a comma, `|` or `;`,
     ///   which the server uses to keep the members of a queue.
+    /// - A transfer needs its context.
     /// - An `Originate` has to go to a context, or be
     ///   [`to_spy`](crate::actions::Originate::to_spy). Another application could call
     ///   anyone.
@@ -493,6 +502,15 @@ mod tests {
             Originate::to_spy(ours, "PJSIP/acme-2-01", SpyMode::Whisper).into(),
             ActionRequest::new("Hangup").header("channel", "PJSIP/acme-1-0001"),
             Hangup::new("Local/9@acme-internal-0001;1").into(),
+            BlindTransfer::new("PJSIP/acme-1-01", "9")
+                .context("acme-internal")
+                .into(),
+            Atxfer::new("PJSIP/acme-1-01", "9")
+                .context("acme-internal")
+                .into(),
+            CancelAtxfer::new("PJSIP/acme-1-01").into(),
+            MuteAudio::mute("PJSIP/acme-1-01", MutedAudio::Both).into(),
+            PlayDTMF::new("PJSIP/acme-1-01", '1').received().into(),
             Originate::to_extension(ours, "acme-internal", "9")
                 .variable("NAME", "Ana (VIP), 2")
                 .tenant("acme")
@@ -593,6 +611,19 @@ mod tests {
             Setvar::of_channel("PJSIP/acme-1-01", "REDIRECTING_SEND_SUB", "beta-a,1,1").into(),
             Setvar::of_channel("PJSIP/acme-1-01", "PARKINGLOT", "beta-lot").into(),
             Setvar::of_channel("PJSIP/acme-1-01", "DYNAMIC_FEATURES", "x").into(),
+            BlindTransfer::new("PJSIP/acme-1-01", "9").into(),
+            BlindTransfer::new("PJSIP/acme-1-01", "9")
+                .context("beta-a")
+                .into(),
+            BlindTransfer::new("PJSIP/beta-1-01", "9")
+                .context("acme-a")
+                .into(),
+            Atxfer::new("PJSIP/acme-1-01", "9").into(),
+            Atxfer::new("PJSIP/acme-1-01", "9").context("beta-a").into(),
+            CancelAtxfer::new("PJSIP/beta-1-01").into(),
+            MuteAudio::mute("PJSIP/beta-1-01", MutedAudio::Both).into(),
+            PlayDTMF::new("PJSIP/beta-1-01", '1').into(),
+            PJSIPShowEndpoints::new().into(),
             CoreShowChannels::new().into(),
             DialplanReload::new().into(),
             Reload::every_module().into(),

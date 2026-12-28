@@ -405,6 +405,16 @@ manager.send(MixMonitor::new(&channel, "sales/call.wav")).await?;
 // The same as `dialplan reload` in the command line of the server
 manager.send(DialplanReload::new()).await?;
 
+// Who is registered now. `Event::ContactStatus` tells what changes after that
+for message in manager.list(PJSIPShowEndpoints::new()).await? {
+    if let Event::EndpointList(phone) = Event::from(&message) {
+        println!("{}: {:?}", phone.endpoint, phone.contacts);
+    }
+}
+
+manager.send(BlindTransfer::new(&channel, "200").context("internal")).await?;
+manager.send(MuteAudio::mute(&channel, MutedAudio::Said)).await?;
+
 // The modules with this text in their name
 let response = manager.send(ModuleShow::like("pjsip")).await?;
 for module in ModuleShow::modules(&response) {

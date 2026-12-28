@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 -   `Tenant`, for the customers that share a server. It tells whether an event is of one of them, filters its events, and refuses an action on something of another one. `Originate::tenant` sets the tenant of a call. All of it is optional. ([#85](https://github.com/gabriellramos/rust-asterisk-manager/issues/85))
 -   `Manager::with_md5_login` and `ResilientBuilder::md5_login`, to log in without sending the password. The default does not change. ([#23](https://github.com/gabriellramos/rust-asterisk-manager/issues/23))
 -   Types in `actions` for the modules: `ModuleLoad`, `ModuleCheck` and `ModuleShow`, which lists them, and the events `Load` and `Unload`. ([#87](https://github.com/gabriellramos/rust-asterisk-manager/issues/87))
+-   Types in `actions` for the phones and their calls: `PJSIPShowEndpoints` and `PJSIPShowContacts` to know who is registered, `BlindTransfer`, `Atxfer` and `CancelAtxfer`, `MuteAudio` and `PlayDTMF`. Also the events of these lists, of the recordings and of the supervisors. ([#89](https://github.com/gabriellramos/rust-asterisk-manager/issues/89))
 
 ### Changed
 

@@ -1,0 +1,214 @@
+//! Actions on the calls of the phones, and to list the phones.
+
+use crate::ActionRequest;
+use std::time::Duration;
+
+action! {
+    /// Asks for the PJSIP endpoints, with their contacts and their state. Send it with
+    /// [`Manager::list`](crate::Manager::list): the answer has
+    /// [`EndpointList`](crate::events::Event::EndpointList). The user needs the `system`
+    /// class in the `write` option of `manager.conf`.
+    ///
+    /// Use it after each connection to know who is registered. After that,
+    /// [`ContactStatus`](crate::events::Event::ContactStatus) tells what changes.
+    PJSIPShowEndpoints
+}
+
+impl PJSIPShowEndpoints {
+    /// Every endpoint. The server refuses it if there is none.
+    pub fn new() -> Self {
+        Self::action()
+    }
+}
+
+impl Default for PJSIPShowEndpoints {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+action! {
+    /// Asks for the registered PJSIP contacts, with their addresses. Send it with
+    /// [`Manager::list`](crate::Manager::list): the answer has
+    /// [`ContactList`](crate::events::Event::ContactList). The user needs the `system`
+    /// class in the `write` option of `manager.conf`.
+    ///
+    /// **If nobody is registered, the server refuses it**, so the result is
+    /// [`SendError::Refused`](crate::SendError::Refused) instead of an empty list. The
+    /// contacts of the configuration may be missing:
+    /// [`PJSIPShowEndpoints`] has them.
+    PJSIPShowContacts
+}
+
+impl PJSIPShowContacts {
+    /// Every contact.
+    pub fn new() -> Self {
+        Self::action()
+    }
+}
+
+impl Default for PJSIPShowContacts {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+action! {
+    /// Transfers the other side of a call to an extension, as if the phone of this channel
+    /// did it. This channel leaves the call.
+    BlindTransfer
+}
+
+impl BlindTransfer {
+    /// `channel` is the one that transfers, by its name or unique ID. It has to be in a
+    /// call.
+    pub fn new(channel: impl Into<String>, extension: impl Into<String>) -> Self {
+        Self::action()
+            .with_required("Channel", channel)
+            .with_required("Exten", extension)
+    }
+
+    /// The context of the extension. By default, the one of the channel.
+    pub fn context(self, context: impl Into<String>) -> Self {
+        self.with_required("Context", context)
+    }
+}
+
+action! {
+    /// Starts an attended transfer: the other side waits, while this channel calls an
+    /// extension.
+    ///
+    /// The transfer ends when this channel hangs up, for example with
+    /// [`Hangup`](super::Hangup). To go back to the call, use [`CancelAtxfer`].
+    ///
+    /// The server does it by sending digits to the channel, so:
+    ///
+    /// - It needs `atxfer` in the `[featuremap]` of `features.conf`, and the call needs the
+    ///   option that lets this side transfer, such as `t` or `T` of `Dial` and `Queue`.
+    /// - A success only says that the digits were sent. See
+    ///   [`AttendedTransfer`](crate::events::Event::AttendedTransfer) for the result.
+    Atxfer
+}
+
+impl Atxfer {
+    /// `channel` is the one that transfers, by its name or unique ID. The extension can only
+    /// have digits, `*`, `#` and the letters from A to D.
+    pub fn new(channel: impl Into<String>, extension: impl Into<String>) -> Self {
+        let extension = extension.into();
+        let is_dialed = extension.chars().all(is_digit);
+        let mut transfer = Self::action()
+            .with_required("Channel", channel)
+            .with_required("Exten", extension);
+        if !is_dialed {
+            transfer.0.refuse("extension cannot be dialed".to_string());
+        }
+        transfer
+    }
+
+    /// The context of the extension. By default, the one of the channel. The server keeps it
+    /// for the next transfers of the channel.
+    pub fn context(self, context: impl Into<String>) -> Self {
+        self.with_required("Context", context)
+    }
+}
+
+action! {
+    /// Cancels an attended transfer, and goes back to the call. A success only says that the
+    /// digits of `atxferabort` were sent.
+    CancelAtxfer
+}
+
+impl CancelAtxfer {
+    /// `channel` is the one that transfers, by its name or unique ID.
+    pub fn new(channel: impl Into<String>) -> Self {
+        Self::action().with_required("Channel", channel)
+    }
+}
+
+/// Which audio of a channel [`MuteAudio`] mutes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum MutedAudio {
+    /// What this channel says: the others do not hear it.
+    Said,
+    /// What this channel hears: it does not hear the others.
+    Heard,
+    /// Both.
+    Both,
+}
+
+action! {
+    /// Mutes a channel, or ends it. The server needs the module `res_mutestream`, and the
+    /// user the `system` class in the `write` option of `manager.conf`.
+    MuteAudio
+}
+
+impl MuteAudio {
+    /// Mutes the channel with this name or unique ID.
+    pub fn mute(channel: impl Into<String>, audio: MutedAudio) -> Self {
+        Self::new(channel, audio, "on")
+    }
+
+    /// Ends what [`mute`](Self::mute) did with the same `audio`.
+    pub fn unmute(channel: impl Into<String>, audio: MutedAudio) -> Self {
+        Self::new(channel, audio, "off")
+    }
+
+    fn new(channel: impl Into<String>, audio: MutedAudio, state: &str) -> Self {
+        let direction = match audio {
+            MutedAudio::Said => "in",
+            MutedAudio::Heard => "out",
+            MutedAudio::Both => "all",
+        };
+        Self::action()
+            .with_required("Channel", channel)
+            .with("Direction", direction)
+            .with("State", state)
+    }
+}
+
+action! {
+    /// Sends a digit to a channel, such as the option of a menu. The server needs the
+    /// module `app_senddtmf`.
+    PlayDTMF
+}
+
+impl PlayDTMF {
+    /// Sends the digit to the phone of the channel with this name or unique ID. It can be a
+    /// number, `*`, `#` or a letter from A to D. The server sends no event for it.
+    pub fn new(channel: impl Into<String>, digit: char) -> Self {
+        let mut play = Self::action()
+            .with_required("Channel", channel)
+            .with("Digit", digit);
+        if !is_digit(digit) {
+            play.0.refuse(format!("{digit:?} is not a digit"));
+        }
+        play
+    }
+
+    /// How long it sounds. By default, the server chooses.
+    pub fn duration(self, duration: Duration) -> Self {
+        let milliseconds = u32::try_from(duration.as_millis()).unwrap_or(u32::MAX);
+        self.with("Duration", milliseconds.to_string())
+    }
+
+    /// As if the phone of the channel had sent it, instead of sending it to the phone. The
+    /// server sends a [`DTMFEnd`](crate::events::Event::DTMFEnd) when the channel reads it.
+    pub fn received(self) -> Self {
+        self.with("Receive", "true")
+    }
+}
+
+fn is_digit(c: char) -> bool {
+    matches!(c, '0'..='9' | '*' | '#' | 'A'..='D' | 'a'..='d')
+}
+
+into_request!(
+    PJSIPShowEndpoints,
+    PJSIPShowContacts,
+    BlindTransfer,
+    Atxfer,
+    CancelAtxfer,
+    MuteAudio,
+    PlayDTMF
+);

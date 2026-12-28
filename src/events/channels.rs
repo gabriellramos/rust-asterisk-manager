@@ -37,6 +37,25 @@ pub struct HangupRequest {
     pub cause: Option<u32>,
 }
 
+/// See [`Event::ChanSpyStart`](super::Event::ChanSpyStart).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ChanSpy {
+    /// The channel of the supervisor.
+    pub spyer: Channel,
+    /// The channel that is spied. A `ChanSpyStop` can come without it.
+    pub spyee: Option<Channel>,
+}
+
+impl ChanSpy {
+    pub(super) fn parse(message: &AmiMessage) -> Option<Self> {
+        Some(Self {
+            spyer: Channel::parse(message, "Spyer")?,
+            spyee: Channel::parse(message, "Spyee"),
+        })
+    }
+}
+
 /// See [`Event::Rename`](super::Event::Rename).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
