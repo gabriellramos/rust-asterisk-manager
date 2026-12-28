@@ -93,10 +93,11 @@ pub enum Event {
     /// A caller entered a queue.
     QueueCallerJoin(QueueCaller),
     /// The caller left the queue, for any reason. An agent answered only if there is an
-    /// `AgentConnect` too, and the caller gave up if there is a `QueueCallerAbandon`. In
-    /// other cases, the queue ended the wait, for example by its timeout.
+    /// `AgentConnect` too.
     QueueCallerLeave(QueueCaller),
-    /// A caller hung up while waiting in a queue.
+    /// No agent answered: the caller hung up, or the queue ended the wait, for example by its
+    /// timeout or because it has no agents. The caller then goes on in the dialplan, so only
+    /// what comes after tells one from the other. [`live::Call`](crate::live::Call) does it.
     QueueCallerAbandon(QueueCallerAbandon),
     /// The queue calls an agent.
     AgentCalled(Box<AgentCall>),

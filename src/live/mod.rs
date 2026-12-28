@@ -45,6 +45,35 @@
 //! # }
 //! ```
 //!
+//! # The calls
+//!
+//! [`Live::calls`] follows each call, with what happens to it. The whole of it comes when it
+//! ends:
+//!
+//! ```rust,no_run
+//! # async fn example(options: asterisk_manager::resilient::ResilientOptions) -> Result<(), asterisk_manager::AmiError> {
+//! # use asterisk_manager::{live::{Change, Live}, resilient::ResilientBuilder};
+//! use asterisk_manager::live::Activity;
+//!
+//! let (manager, updates) = ResilientBuilder::new(options).connect_with_messages().await?;
+//! let mut live = Live::new(manager, updates).calls().trunks(["PJSIP/provider"]);
+//! while let Some(change) = live.next().await {
+//!     let Change::CallEnded { call, .. } = change else {
+//!         continue;
+//!     };
+//!     for step in &call.steps {
+//!         match &step.activity {
+//!             Activity::Menu { digits, .. } => println!("pressed {digits}"),
+//!             Activity::Queue { name, outcome, .. } => println!("{name}: {outcome:?}"),
+//!             Activity::Ring { to, result, .. } => println!("{to} rang: {result:?}"),
+//!             _ => {}
+//!         }
+//!     }
+//! }
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! # What the user of AMI needs
 //!
 //! In `manager.conf`. Without the class to read, the state is ready but never changes.
@@ -53,6 +82,7 @@
 //! |---|---|---|
 //! | [`queues`](Live::queues) | `agent` | |
 //! | [`channels`](Live::channels) | `call`, and `dialplan` for the applications | `system` or `reporting` |
+//! | [`calls`](Live::calls) | `call`, `agent` for the queues, and `dialplan` and `dtmf` for the menus | as `channels` |
 //! | [`phones`](Live::phones) | `system`, and `call` for the states | `system` |
 //!
 //! # What it cannot know
@@ -77,10 +107,14 @@
 
 #![warn(missing_docs)]
 
+mod calls;
+#[cfg(test)]
+mod calls_tests;
 mod state;
 #[cfg(test)]
 mod tests;
 
+pub use calls::{Activity, Call, CallChannel, ChannelKind, Direction, QueueOutcome, Step};
 pub use state::{Caller, Contact, DeviceState, LiveChannel, Phone, Queue, State};
 
 use crate::actions::{is_empty_list, CoreShowChannels, PJSIPShowEndpoints, QueueStatus};
@@ -155,6 +189,19 @@ pub enum Change {
         /// The name of the endpoint.
         endpoint: String,
     },
+    /// A call: a step started or ended, or a channel. It may not exist anymore, if it was
+    /// joined to another one.
+    #[non_exhaustive]
+    Call {
+        /// See [`Call::id`].
+        id: String,
+    },
+    /// A call ended, a moment ago. The state does not have it anymore.
+    #[non_exhaustive]
+    CallEnded {
+        /// Everything that happened to it.
+        call: Box<Call>,
+    },
     /// The server does not give this part, for example because the user has no permission or
     /// a module is not loaded. The state is not ready without it, unless it was known: see
     /// [`State::is_known`] for the other parts. It is asked again from time to time, and this only comes again with another message or
@@ -220,6 +267,27 @@ impl<S: Stream<Item = Update> + Unpin> Live<S> {
         self.with(Part::Channels)
     }
 
+    /// Follows each call, with its menus, queues, agents, trunks and transfers: see
+    /// [`State::calls`], and [`Change::CallEnded`] for the whole of it. It also keeps the
+    /// [`channels`](Self::channels).
+    ///
+    /// The times are the ones of the server with `timestampevents = yes` in `manager.conf`.
+    /// Without it, they are when each event is read.
+    pub fn calls(mut self) -> Self {
+        self.state.trace();
+        self.with(Part::Channels)
+    }
+
+    /// The names of the devices that are trunks, such as `PJSIP/provider`, for the
+    /// [`calls`](Self::calls): the server does not say it. Call it before
+    /// [`next`](Self::next).
+    pub fn trunks<T: Into<String>>(mut self, names: impl IntoIterator<Item = T>) -> Self {
+        self.state
+            .trace()
+            .add_trunks(names.into_iter().map(Into::into));
+        self
+    }
+
     /// Keeps the PJSIP endpoints, with their contacts.
     pub fn phones(self) -> Self {
         self.with(Part::Phones)
@@ -263,16 +331,23 @@ impl<S: Stream<Item = Update> + Unpin> Live<S> {
             if self.ask_at.is_some_and(|at| at + LATE < Instant::now()) {
                 self.ask();
             }
+            let finish_at = self.state.finish_at();
+            if finish_at.is_some_and(|at| at <= Instant::now()) {
+                self.state.finish_calls(&mut self.changes);
+                continue;
+            }
             if let Some(change) = self.changes.pop_front() {
                 return Some(change);
             }
             let ask_at = self.ask_at.unwrap_or_else(Instant::now);
+            let timer = finish_at.unwrap_or_else(Instant::now);
             tokio::select! {
                 // First the updates that arrived: one of them may be the connection.
                 biased;
                 update = self.updates.next() => self.read(update?),
                 Some(answer) = self.answers.join_next() => self.read_answer(answer),
                 () = tokio::time::sleep_until(ask_at), if self.ask_at.is_some() => self.ask(),
+                () = tokio::time::sleep_until(timer), if finish_at.is_some() => {}
             }
         }
     }

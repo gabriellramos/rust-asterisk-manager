@@ -396,6 +396,23 @@ while let Some(change) = live.next().await {
 }
 ```
 
+With `.calls()`, it also follows each call, and gives the whole of it when it ends: the menus and what the caller chose, the queues and each agent that rang, the trunks, the transfers, and how long each one took:
+
+```rust,ignore
+let mut live = Live::new(manager, updates).calls().trunks(["PJSIP/provider"]);
+
+while let Some(change) = live.next().await {
+    if let Change::CallEnded { call, .. } = change {
+        println!("{:?}: waited {:?}, talked {:?}", call.direction(), call.waited(), call.talked());
+        for step in &call.steps {
+            println!("  {:?}", step.activity);
+        }
+    }
+}
+```
+
+`call.is_complete` is `false` if events were lost during the call, or if it started before the connection.
+
 For one customer of a shared server, add `.tenant(tenant)`. The classes that the user of AMI needs, and what the server does not tell, are in the documentation of the `live` module.
 
 The example [`queue_panel`](examples/queue_panel.rs) shows the queues in the terminal: who waits, and what each agent does.

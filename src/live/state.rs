@@ -1,8 +1,9 @@
+use super::calls::{Call, Tracer};
 use super::{Change, Part};
 use crate::events::{Channel, ContactStatus, Event, QueueEntry, QueueMember, QueueParams};
 use crate::{AmiMessage, Tenant};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// How many channels that ended it remembers, because their last events can arrive after
 /// the `Hangup`.
@@ -163,6 +164,7 @@ pub struct State {
     phones: BTreeMap<String, Phone>,
     ended: Ended,
     tenant: Option<Tenant>,
+    tracer: Option<Tracer>,
 }
 
 /// In [`Known::seen`], for a channel that ended after the question. The answer can still have
@@ -171,19 +173,23 @@ const HAS_ENDED: &str = "ended";
 
 /// The channels that ended, up to [`ENDED`].
 #[derive(Debug, Default)]
-struct Ended {
+pub(super) struct Ended {
     order: VecDeque<String>,
     uniqueids: HashSet<String>,
 }
 
 impl Ended {
-    fn remove(&mut self, uniqueid: &str) {
+    pub(super) fn contains(&self, uniqueid: &str) -> bool {
+        self.uniqueids.contains(uniqueid)
+    }
+
+    pub(super) fn remove(&mut self, uniqueid: &str) {
         if self.uniqueids.remove(uniqueid) {
             self.order.retain(|ended| ended != uniqueid);
         }
     }
 
-    fn add(&mut self, uniqueid: String) {
+    pub(super) fn add(&mut self, uniqueid: String) {
         if self.uniqueids.insert(uniqueid.clone()) {
             self.order.push_back(uniqueid);
         }
@@ -253,6 +259,45 @@ impl State {
         }
     }
 
+    /// The calls that go on, in no order. See [`Live::calls`](super::Live::calls).
+    pub fn calls(&self) -> impl Iterator<Item = &Call> {
+        let calls = self.tracer.iter().flat_map(Tracer::calls);
+        calls.filter(|call| self.owns_call(call))
+    }
+
+    /// A call that goes on, by its [`id`](Call::id).
+    pub fn call(&self, id: &str) -> Option<&Call> {
+        let call = self.tracer.as_ref()?.call(id)?;
+        self.owns_call(call).then_some(call)
+    }
+
+    /// A call is of a customer if one of its channels is.
+    fn owns_call(&self, call: &Call) -> bool {
+        self.tenant.as_ref().map_or(true, |tenant| {
+            let mut channels = call.channels.iter();
+            channels.any(|channel| tenant.owns_named(channel.tenant_id.as_ref(), &channel.name))
+        })
+    }
+
+    pub(super) fn trace(&mut self) -> &mut Tracer {
+        self.tracer.get_or_insert_with(Tracer::default)
+    }
+
+    /// When to call [`finish_calls`](Self::finish_calls).
+    pub(super) fn finish_at(&self) -> Option<tokio::time::Instant> {
+        self.tracer.as_ref()?.finish_at()
+    }
+
+    pub(super) fn finish_calls(&mut self, changes: &mut VecDeque<Change>) {
+        let calls = self.tracer.as_mut().map(Tracer::finish);
+        for call in calls.into_iter().flatten() {
+            if self.owns_call(&call) {
+                let call = Box::new(call);
+                changes.push_back(Change::CallEnded { call });
+            }
+        }
+    }
+
     pub(super) fn restrict_to(&mut self, tenant: Tenant) {
         self.tenant = Some(tenant);
     }
@@ -296,6 +341,9 @@ impl State {
     pub(super) fn lose(&mut self, changes: &mut VecDeque<Change>) {
         for (_, known) in &mut self.parts {
             *known = Known::default();
+        }
+        if let Some(tracer) = &mut self.tracer {
+            tracer.lose();
         }
         // The next answer does not have these, so they would stay as they were.
         for contact in self
@@ -360,6 +408,9 @@ impl State {
             ..Known::default()
         };
         let is_seen = |name: &str, item: &str| seen.contains(&(name.to_string(), item.to_string()));
+        if let Some(tracer) = self.tracer.as_mut().filter(|_| part == Part::Channels) {
+            tracer.retain(|uniqueid| is_seen(uniqueid, ""));
+        }
         let mut keep = |name: &str, has_changed: bool, change: fn(String) -> Change| {
             let exists = is_seen(name, "");
             if has_changed || !exists {
@@ -409,6 +460,19 @@ impl State {
             }
         }
         let event = Event::from(message);
+        if let Some(tracer) = &mut self.tracer {
+            let mut traced = VecDeque::new();
+            tracer.apply(&event, time_of(message), &mut traced);
+            // The ones that were joined to another one do not exist anymore.
+            traced.retain(|change| match change {
+                Change::Call { id } => match self.tracer.as_ref().and_then(|t| t.call(id)) {
+                    Some(call) => self.owns_call(call),
+                    None => self.tenant.is_none(),
+                },
+                _ => true,
+            });
+            changes.append(&mut traced);
+        }
         match &event {
             Event::QueueParams(_)
             | Event::QueueMember(_)
@@ -605,15 +669,17 @@ impl State {
         change: impl FnOnce(&mut LiveChannel) -> bool,
     ) {
         let uniqueid = channel.uniqueid.clone();
-        if self.ended.uniqueids.contains(&uniqueid) {
+        if self.ended.contains(&uniqueid) {
             return;
         }
         let is_known = self.channels.contains_key(&uniqueid);
         let tenant = self.tenant.as_ref();
-        if !is_known && !tenant.map_or(true, |tenant| tenant.owns_channel(&channel)) {
+        let is_ours = is_known || tenant.map_or(true, |tenant| tenant.owns_channel(&channel));
+        // Also the others: a call of this customer can have them.
+        self.see(Part::Channels, &uniqueid, "");
+        if !is_ours {
             return;
         }
-        self.see(Part::Channels, &uniqueid, "");
         let has_changed = match self.channels.get_mut(&uniqueid) {
             Some(live) => replace(&mut live.channel, channel) | change(live),
             None => {
@@ -689,6 +755,14 @@ impl State {
             changes.push_back(Change::Phone { endpoint });
         }
     }
+}
+
+/// When it happened, if the server says it: see `timestampevents` in `manager.conf`.
+fn time_of(message: &AmiMessage) -> SystemTime {
+    let seconds = message.get("Timestamp").and_then(|text| text.parse().ok());
+    let since = seconds.and_then(|seconds| Duration::try_from_secs_f64(seconds).ok());
+    let time = since.and_then(|since| SystemTime::UNIX_EPOCH.checked_add(since));
+    time.unwrap_or_else(SystemTime::now)
 }
 
 /// Tells whether it was another value.
