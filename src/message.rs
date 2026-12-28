@@ -84,6 +84,21 @@ impl AmiMessage {
             Some(((_, value), rest)) if value.trim().is_empty() => rest,
             _ => &self.0,
         };
+        Self::group(headers)
+    }
+
+    /// The [`fields`](Self::fields) of a message that was read from `block`. An empty
+    /// header stays if another line follows it, which only the block tells.
+    pub(crate) fn fields_of(&self, block: &str) -> Map<String, Value> {
+        let ends_with_a_name = block.trim_end().ends_with(':');
+        if ends_with_a_name {
+            self.fields()
+        } else {
+            Self::group(&self.0)
+        }
+    }
+
+    fn group(headers: &[(String, String)]) -> Map<String, Value> {
         let mut fields = Map::new();
         for (name, value) in headers {
             let value = Value::from(value.trim());

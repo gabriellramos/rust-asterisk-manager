@@ -19,15 +19,21 @@ pub(crate) fn spawn_dispatcher_task(
         let _dispatched = dispatched;
         while let Some(block) = dispatch_rx.recv().await {
             let message = AmiMessage::parse(&block);
+            let fields = message.fields_of(&block);
             let mut inner = inner_arc.lock().await;
-            deliver(&mut inner, connection_id, ready_id, message);
+            deliver(&mut inner, connection_id, ready_id, message, fields);
         }
     })
 }
 
 /// Gives a message to the action that waits for it, or to the streams.
-fn deliver(inner: &mut InnerManager, connection_id: u64, ready_id: &str, message: AmiMessage) {
-    let fields = message.fields();
+fn deliver(
+    inner: &mut InnerManager,
+    connection_id: u64,
+    ready_id: &str,
+    message: AmiMessage,
+    fields: Map<String, Value>,
+) {
     let is_event = fields.contains_key("Event");
     if let Some(action_id) = fields.get("ActionID").and_then(Value::as_str) {
         // A closed responder means that the caller stopped waiting.
@@ -84,7 +90,12 @@ fn broadcast_event(
 /// not their values, which can hold phone numbers or secrets.
 pub(crate) fn describe_dropped(message: &AmiMessage, reason: &str) -> String {
     let event = message.get("Event").unwrap_or("none");
-    let headers: Vec<_> = message.headers().map(|(name, _)| name).collect();
+    let mut headers = Vec::new();
+    for (name, _) in message.headers() {
+        if !headers.contains(&name) {
+            headers.push(name);
+        }
+    }
     format!(
         "Dropped AMI message: {reason} (event: {event}, headers: {})",
         headers.join(", ")

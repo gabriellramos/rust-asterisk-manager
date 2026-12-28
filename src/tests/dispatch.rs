@@ -1,10 +1,10 @@
 use super::*;
 
 #[test]
-fn test_parse_ami_protocol_message() {
+fn test_response_has_its_headers() {
     let raw = "Response: Success\r\nActionID: 123\r\nMessage: Authentication accepted\r\n\r\n";
     let parsed = fields(raw);
-    let obj = &parsed;
+    let obj = parsed;
     assert_eq!(obj["Response"], "Success");
     assert_eq!(obj["ActionID"], "123");
     assert_eq!(obj["Message"], "Authentication accepted");
@@ -401,6 +401,19 @@ async fn test_unknown_event_keeps_last_value_of_repeated_header() {
             .await;
     assert!(matches!(event, AmiEvent::UnknownEvent { fields, .. }
         if fields["ChanVariable"] == "BAR=2"));
+}
+
+/// The value of the last header can start with a line break, as in `AppData`.
+#[tokio::test]
+async fn test_empty_header_is_only_left_out_at_the_very_end() {
+    let app_data = |event: AmiEvent| match event {
+        AmiEvent::UnknownEvent { fields, .. } => fields.get("AppData").cloned(),
+        _ => panic!("{event:?}"),
+    };
+    let event = dispatch_event("Event: Newexten\r\nAppData: \r\n\r\n").await;
+    assert_eq!(app_data(event), None);
+    let event = dispatch_event("Event: Newexten\r\nAppData: \nrest\r\n\r\n").await;
+    assert_eq!(app_data(event).as_deref(), Some(""));
 }
 
 #[test]

@@ -32,7 +32,7 @@ fn test_serialize_command_action() {
 fn test_deserialize_ami_response() {
     let raw = "Response: Success\r\nActionID: 123\r\nMessage: Authentication accepted\r\n\r\n";
     let parsed = fields(raw);
-    let resp: AmiResponse = serde_json::from_value(parsed.clone()).unwrap();
+    let resp: AmiResponse = serde_json::from_value(parsed).unwrap();
     assert_eq!(resp.response, "Success");
     assert_eq!(resp.action_id.as_deref(), Some("123"));
     assert_eq!(resp.message.as_deref(), Some("Authentication accepted"));
@@ -43,7 +43,7 @@ fn test_parse_command_response_multi_output() {
     let raw = "Response: Success\r\nActionID: cmd-1\r\nOutput: Context:  demo\r\nOutput:   => 1.   NoOp(Test)\r\nOutput:   => 2.   Goto(default,s,1)\r\nOutput: -= 2 extensions (2 priorities) in 1 context. =-\r\n\r\n";
     let parsed = fields(raw);
 
-    let resp: AmiResponse = serde_json::from_value(parsed.clone()).unwrap();
+    let resp: AmiResponse = serde_json::from_value(parsed).unwrap();
     assert_eq!(resp.response, "Success");
     assert_eq!(resp.action_id.as_deref(), Some("cmd-1"));
     assert!(resp.command_output.is_some());
@@ -60,7 +60,7 @@ fn test_parse_command_response_multi_output() {
 fn test_parse_command_response_single_output() {
     let raw = "Response: Success\r\nActionID: cmd-2\r\nOutput: Channel\r\n\r\n";
     let parsed = fields(raw);
-    let resp: AmiResponse = serde_json::from_value(parsed.clone()).unwrap();
+    let resp: AmiResponse = serde_json::from_value(parsed).unwrap();
 
     let output = resp.command_output.unwrap();
     assert_eq!(output.len(), 1);
@@ -71,7 +71,7 @@ fn test_parse_command_response_single_output() {
 fn test_fields_output_backwards_compat() {
     let raw = "Response: Success\r\nActionID: cmd-3\r\nOutput: Line 1\r\nOutput: Line 2\r\nOutput: Line 3\r\n\r\n";
     let parsed = fields(raw);
-    let resp: AmiResponse = serde_json::from_value(parsed.clone()).unwrap();
+    let resp: AmiResponse = serde_json::from_value(parsed).unwrap();
 
     // command_output has all lines
     assert_eq!(resp.command_output.as_ref().unwrap().len(), 3);
@@ -86,7 +86,7 @@ fn test_fields_output_backwards_compat() {
 fn test_deserialize_newchannel_event() {
     let raw = "Event: Newchannel\r\nChannel: SIP/100-00000001\r\nUniqueid: 1234\r\nChannelState: 4\r\nChannelStateDesc: Ring\r\nCallerIDNum: 100\r\nCallerIDName: Alice\r\n\r\n";
     let parsed = fields(raw);
-    let event: AmiEvent = serde_json::from_value(parsed.clone()).unwrap();
+    let event: AmiEvent = serde_json::from_value(parsed).unwrap();
     match event {
         AmiEvent::Newchannel(data) => {
             assert_eq!(data.channel, "SIP/100-00000001");
@@ -104,7 +104,7 @@ fn test_deserialize_newchannel_event() {
 fn test_deserialize_hangup_event() {
     let raw = "Event: Hangup\r\nChannel: SIP/100-00000001\r\nUniqueid: 1234\r\nCause: 16\r\nCause-txt: Normal Clearing\r\n\r\n";
     let parsed = fields(raw);
-    let event: AmiEvent = serde_json::from_value(parsed.clone()).unwrap();
+    let event: AmiEvent = serde_json::from_value(parsed).unwrap();
     match event {
         AmiEvent::Hangup(data) => {
             assert_eq!(data.channel, "SIP/100-00000001");
@@ -120,7 +120,7 @@ fn test_deserialize_hangup_event() {
 fn test_deserialize_peerstatus_event() {
     let raw = "Event: PeerStatus\r\nPeer: SIP/100\r\nPeerStatus: Registered\r\n\r\n";
     let parsed = fields(raw);
-    let event: AmiEvent = serde_json::from_value(parsed.clone()).unwrap();
+    let event: AmiEvent = serde_json::from_value(parsed).unwrap();
     match event {
         AmiEvent::PeerStatus(data) => {
             assert_eq!(data.peer, "SIP/100");
@@ -134,7 +134,7 @@ fn test_deserialize_peerstatus_event() {
 fn test_deserialize_unknown_event() {
     let raw = "Event: FooBar\r\nSomeField: Value\r\n\r\n";
     let parsed = fields(raw);
-    let event: AmiEvent = serde_json::from_value(parsed.clone()).unwrap();
+    let event: AmiEvent = serde_json::from_value(parsed).unwrap();
     match event {
         AmiEvent::UnknownEvent { event_type, fields } => {
             assert_eq!(event_type, "FooBar");
