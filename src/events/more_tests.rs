@@ -292,6 +292,31 @@ fn test_agent_and_device_events_have_their_headers() {
 }
 
 #[test]
+fn test_dialplan_has_steps_hints_and_included_contexts() {
+    let step = parse!(
+        ListDialplan,
+        "Context: sales\nExtension: _1XX\nExtensionLabel: ring\nPriority: 2\n\
+         Application: Dial\nAppData: PJSIP/1,30\nRegistrar: pbx_config\n"
+    );
+    assert_eq!(
+        (step.context.as_str(), step.extension),
+        ("sales", some("_1XX"))
+    );
+    assert_eq!((step.priority, step.label), (some("2"), some("ring")));
+    assert_eq!(step.application, some("Dial"));
+    assert_eq!(step.application_data, some("PJSIP/1,30"));
+    assert_eq!(
+        (step.included_context, step.registrar),
+        (None, some("pbx_config"))
+    );
+    let include = parse!(ListDialplan, "Context: sales\nIncludeContext: common\n");
+    assert_eq!(
+        (include.extension, include.included_context),
+        (None, some("common"))
+    );
+}
+
+#[test]
 fn test_server_and_user_events_have_their_headers() {
     let ready = parse!(
         FullyBooted,

@@ -16,6 +16,9 @@ pub(crate) trait Broadcast: Clone + Send + 'static {
     /// Why the connection was lost, if this tells that.
     fn loss(&self) -> Option<&str>;
 
+    /// The name and the `ActionID`, if this can belong to a list.
+    fn list_item(&self) -> Option<(&str, &str)>;
+
     /// Reports that a slow reader lost this many.
     fn lagged(count: u64) -> Result<Self, AmiError>;
 }
@@ -28,6 +31,15 @@ impl Broadcast for AmiEvent {
     fn loss(&self) -> Option<&str> {
         match self {
             AmiEvent::InternalConnectionLost { error } => Some(error),
+            _ => None,
+        }
+    }
+
+    fn list_item(&self) -> Option<(&str, &str)> {
+        match self {
+            AmiEvent::UnknownEvent { event_type, fields } => {
+                Some((event_type, fields.get("ActionID")?))
+            }
             _ => None,
         }
     }
@@ -47,6 +59,13 @@ impl Broadcast for Update {
     fn loss(&self) -> Option<&str> {
         match self {
             Update::Disconnected { reason } => Some(reason),
+            _ => None,
+        }
+    }
+
+    fn list_item(&self) -> Option<(&str, &str)> {
+        match self {
+            Update::Message(message) => Some((message.name(), message.get("ActionID")?)),
             _ => None,
         }
     }

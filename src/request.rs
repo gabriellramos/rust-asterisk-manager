@@ -104,6 +104,13 @@ impl ActionRequest {
         self.headers.push((name.to_string(), value.into()));
     }
 
+    /// The value of the header with this exact name.
+    pub(crate) fn header_value(&self, name: &str) -> Option<&str> {
+        let mut headers = self.headers.iter();
+        let found = headers.find(|(header, _)| header == name);
+        found.map(|(_, value)| &**value)
+    }
+
     /// Adds a header before the others with the same name.
     pub(crate) fn header_before(&mut self, name: &str, value: String) {
         let mut headers = self.headers.iter();
@@ -164,7 +171,8 @@ impl ActionRequest {
     ///
     /// AMI has no escaping: a line break ends the header, and a blank line ends
     /// the action, so a value containing them could add headers or a whole new
-    /// action. They are refused.
+    /// action. The server also cuts a value at a NUL, and could take the rest for
+    /// another one, such as every queue. They are refused.
     pub(crate) fn serialize(&self) -> Result<(String, String), AmiError> {
         if let Some(reason) = &self.invalid {
             return Err(AmiError::SerializeError(reason.clone()));
@@ -232,14 +240,14 @@ impl From<AmiAction> for ActionRequest {
 
 /// The errors do not include the value, which can be a secret.
 fn push_header(message: &mut String, name: &str, value: &str) -> Result<(), AmiError> {
-    if name.trim().is_empty() || name.contains([':', '\r', '\n']) {
+    if name.trim().is_empty() || name.contains([':', '\r', '\n', '\0']) {
         return Err(AmiError::SerializeError(
-            "header name is empty or contains ':' or a line break".to_string(),
+            "header name is empty or contains ':', a line break or a NUL".to_string(),
         ));
     }
-    if value.contains(['\r', '\n']) {
+    if value.contains(['\r', '\n', '\0']) {
         return Err(AmiError::SerializeError(format!(
-            "value of header '{name}' contains a line break"
+            "value of header '{name}' contains a line break or a NUL"
         )));
     }
     message.push_str(&format!("{name}: {value}\r\n"));

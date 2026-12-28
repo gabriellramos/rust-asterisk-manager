@@ -63,6 +63,29 @@ pub struct ExtensionStatus {
     pub status_description: Option<String>,
 }
 
+/// A line of the dialplan, in the answer of the `ShowDialPlan` action. It is a step of an
+/// extension, or something else that the context has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ListDialplan {
+    /// The name of the context.
+    pub context: String,
+    /// The extension or its pattern, such as `_1XX`, if this is a step.
+    pub extension: Option<String>,
+    /// The number of the step, or `hint`.
+    pub priority: Option<String>,
+    /// The label of the step.
+    pub label: Option<String>,
+    /// The application, or the devices of a hint.
+    pub application: Option<String>,
+    /// The arguments of the application.
+    pub application_data: Option<String>,
+    /// Another context that this one includes.
+    pub included_context: Option<String>,
+    /// What loaded it, such as `pbx_config`.
+    pub registrar: Option<String>,
+}
+
 /// See [`Event::FullyBooted`](super::Event::FullyBooted).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -138,6 +161,21 @@ impl ExtensionStatus {
             hint: text(message, "Hint"),
             status: number(message, "Status"),
             status_description: text(message, "StatusText"),
+        })
+    }
+}
+
+impl ListDialplan {
+    pub(super) fn parse(message: &AmiMessage) -> Option<Self> {
+        Some(Self {
+            context: text(message, "Context")?,
+            extension: text(message, "Extension"),
+            priority: text(message, "Priority"),
+            label: text(message, "ExtensionLabel"),
+            application: text(message, "Application"),
+            application_data: text(message, "AppData"),
+            included_context: text(message, "IncludeContext"),
+            registrar: text(message, "Registrar"),
         })
     }
 }

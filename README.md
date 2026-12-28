@@ -377,6 +377,33 @@ let (manager, mut updates) = ResilientBuilder::new(options).connect_with_message
 
 The example [`event_collector`](examples/event_collector.rs) is a complete application: it queries the state after each connection, publishes the messages as JSON, and has a health check with counters.
 
+The example [`queue_panel`](examples/queue_panel.rs) shows the queues in real time: who waits, and what each agent does.
+
+### Queues, Calls and Dialplan
+
+`list` returns the messages of an action that answers with a list:
+
+```rust,ignore
+for message in manager.list(QueueStatus::new().queue("sales")).await? {
+    if let Event::QueueMember(agent) = Event::from(&message) {
+        println!("{}: paused {:?}", agent.interface, agent.paused);
+    }
+}
+```
+
+`actions` has types to manage the queues, and also for:
+
+```rust,ignore
+// The supervisor hears the call, and only the agent hears the supervisor
+let spy = Originate::to_spy("PJSIP/supervisor", &agent.uniqueid, SpyMode::Whisper);
+manager.send(spy).await?;
+
+manager.send(MixMonitor::new(&channel, "sales/call.wav")).await?;
+
+// The same as `dialplan reload` in the command line of the server
+manager.send(DialplanReload::new()).await?;
+```
+
 ### Avoiding Duplicates
 
 An application may receive the same event twice, for example when two of them collect from the same server during a deploy. AMI has no ID for events, but you can make one. With `timestampevents = yes` in `manager.conf`, the server adds a `Timestamp` with microseconds, once for each event, so every connection receives the same message:

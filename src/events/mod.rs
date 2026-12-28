@@ -37,7 +37,8 @@ pub use channels::{
     Newexten, Pickup, Rename, VarSet,
 };
 pub use devices::{
-    ContactStatus, DeviceStateChange, ExtensionStatus, FullyBooted, PeerStatus, Shutdown, UserEvent,
+    ContactStatus, DeviceStateChange, ExtensionStatus, FullyBooted, ListDialplan, PeerStatus,
+    Shutdown, UserEvent,
 };
 pub use queues::{AgentLogin, AgentLogoff, Percentage, QueueEntry, QueueParams, QueueSummary};
 
@@ -170,6 +171,8 @@ pub enum Event {
     DeviceStateChange(DeviceStateChange),
     /// The state of an extension that has a hint changed.
     ExtensionStatus(ExtensionStatus),
+    /// A line of the dialplan, in the answer of `ShowDialPlan`.
+    ListDialplan(ListDialplan),
     /// The server is ready. It also comes after a login, if the server is ready then and
     /// the user can read the `system` events.
     FullyBooted(FullyBooted),
@@ -651,6 +654,7 @@ impl Event {
             "PeerStatus" => Self::PeerStatus(PeerStatus::parse(message)?),
             "ContactStatus" => Self::ContactStatus(ContactStatus::parse(message)?),
             "DeviceStateChange" => Self::DeviceStateChange(DeviceStateChange::parse(message)?),
+            "ListDialplan" => Self::ListDialplan(ListDialplan::parse(message)?),
             "ExtensionStatus" => Self::ExtensionStatus(ExtensionStatus::parse(message)?),
             "UserEvent" => Self::UserEvent(UserEvent::parse(message)?),
             "NewCallerid" => Self::NewCallerid(ChannelEvent::parse(message)?),
@@ -1112,7 +1116,7 @@ ChanVariable: FOO={\"a\":\"b\\c\"}
              AgentLogin AgentLogoff Newexten NewCallerid NewAccountCode HangupRequest \
              SoftHangupRequest Rename VarSet DTMFBegin DTMFEnd MusicOnHoldStart MusicOnHoldStop \
              ChannelTalkingStart ChannelTalkingStop Pickup CoreShowChannel PeerStatus ContactStatus \
-             DeviceStateChange ExtensionStatus FullyBooted Shutdown UserEvent";
+             DeviceStateChange ExtensionStatus ListDialplan FullyBooted Shutdown UserEvent";
         for name in names.split_whitespace() {
             let debug = format!("{:?}", event(&format!("Event: {name}\n{text}")));
             assert_eq!(debug.split('(').next(), Some(name));

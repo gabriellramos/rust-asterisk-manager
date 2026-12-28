@@ -1694,9 +1694,8 @@ async fn heartbeat_waits_for_an_action_that_takes_long() {
 
 mod actions {
     use super::*;
-    use asterisk_manager::actions::{
-        Getvar, Hangup, Originate, QueueAdd, QueuePause, QueueRemove, Redirect, Setvar,
-    };
+    use asterisk_manager::actions::*;
+    use asterisk_manager::events::{Event, ListDialplan, QueueEntry};
 
     /// Reads a variable of a channel, by the name or the unique ID of the channel.
     async fn variable(manager: &Manager, channel: &str, name: &str) -> String {
@@ -1885,6 +1884,250 @@ mod actions {
         })
         .await;
         assert_eq!(variable(&manager, id, "CUSTOMER").await, "42");
+    }
+
+    /// The events of a list that `choose` accepts.
+    async fn listed<T>(
+        manager: &Manager,
+        action: impl Into<ActionRequest>,
+        choose: impl Fn(Event) -> Option<T>,
+    ) -> Vec<T> {
+        let messages = manager.list(action).await.unwrap();
+        messages
+            .iter()
+            .map(Event::from)
+            .filter_map(choose)
+            .collect()
+    }
+
+    /// The callers of a queue, in order.
+    async fn callers(manager: &Manager, queue: &str) -> Vec<QueueEntry> {
+        let choose = |event| match event {
+            Event::QueueEntry(entry) => Some(entry),
+            _ => None,
+        };
+        listed(manager, QueueStatus::new().queue(queue), choose).await
+    }
+
+    async fn dialplan_step(manager: &Manager, extension: &str) -> Option<ListDialplan> {
+        let action = ShowDialPlan::new().context("ami-test").extension(extension);
+        match manager.list(action).await {
+            Ok(messages) => messages.iter().find_map(|message| match message.into() {
+                Event::ListDialplan(step) => Some(step),
+                _ => None,
+            }),
+            Err(SendError::Refused(_)) => None,
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs an Asterisk server"]
+    async fn list_has_only_its_own_messages_and_is_empty_for_other_answers() {
+        let manager = connect().await;
+        let queues = |queue| {
+            listed(
+                &manager,
+                QueueSummary::new().queue(queue),
+                |event| match event {
+                    Event::QueueSummary(summary) => Some(summary.queue),
+                    other => panic!("{other:?}"),
+                },
+            )
+        };
+        let (first, second) = tokio::join!(queues("listed"), queues("members"));
+        assert_eq!(
+            (first, second),
+            (vec!["listed".into()], vec!["members".into()])
+        );
+
+        assert!(manager
+            .list(ActionRequest::new("Ping"))
+            .await
+            .unwrap()
+            .is_empty());
+        let unknown = manager.list(ShowDialPlan::new().context("missing")).await;
+        assert!(matches!(unknown, Err(SendError::Refused(_))), "{unknown:?}");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs an Asterisk server"]
+    async fn callers_and_member_of_a_queue_are_managed() {
+        let manager = connect().await;
+        let mut updates = manager.messages_stream().await;
+        let interface = "Local/ringing@ami-test/n";
+        let penalty = QueuePenalty::new(interface, 4).queue("managed");
+        manager.send(penalty).await.unwrap();
+        let ring = QueueMemberRingInUse::new(interface, false).queue("managed");
+        manager.send(ring).await.unwrap();
+        let ring_in_use = wait_for_message(&mut updates, |message| match message.into() {
+            Event::QueueMemberRinginuse(member) if member.queue == "managed" => member.ring_in_use,
+            _ => None,
+        });
+        assert!(!ring_in_use.await);
+        let status = QueueStatus::new().queue("managed").member(interface);
+        let members = listed(&manager, status, |event| match event {
+            Event::QueueMember(member) => member.penalty,
+            _ => None,
+        });
+        assert_eq!(members.await, [4]);
+
+        let ids = [unique_id(), unique_id()];
+        for (id, count) in ids.iter().zip(1..) {
+            let call = Originate::to_application("Local/queue-managed@ami-test/n", "Wait", "20");
+            manager.send(call.channel_id(id)).await.unwrap();
+            eventually("the caller waits", async || {
+                callers(&manager, "managed").await.len() == count
+            })
+            .await;
+        }
+        let waiting = callers(&manager, "managed").await;
+        let last = waiting[1].channel.clone();
+        assert_eq!(waiting[1].uniqueid, format!("{};2", ids[1]));
+
+        let first = QueueChangePriorityCaller::new("managed", &last, 5).immediately();
+        manager.send(first).await.unwrap();
+        let waiting = callers(&manager, "managed").await;
+        assert_eq!(waiting[0].channel, last);
+        assert_eq!(
+            (waiting[0].position, waiting[0].priority),
+            (Some(1), Some(5))
+        );
+
+        let withdraw = QueueWithdrawCaller::new("managed", &last).info("closed");
+        manager.send(withdraw).await.unwrap();
+        eventually("the caller left", async || {
+            callers(&manager, "managed").await.len() == 1
+        })
+        .await;
+        let missing = QueueWithdrawCaller::new("managed", "missing");
+        let refused = manager.send(missing).await;
+        assert!(matches!(refused, Err(SendError::Refused(_))), "{refused:?}");
+        manager.send(QueueReset::of_queue("managed")).await.unwrap();
+        for id in ids {
+            // Ended already, if its caller left.
+            let _ = manager.send(Hangup::new(id)).await;
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs an Asterisk server"]
+    async fn supervisor_spies_only_the_chosen_channel() {
+        let manager = connect().await;
+        let mut updates = manager.messages_stream().await;
+        for (mode, options) in [
+            (SpyMode::Listen, "uqE"),
+            (SpyMode::Whisper, "uqEw"),
+            (SpyMode::Barge, "uqEB"),
+        ] {
+            let (agent, supervisor) = (unique_id(), unique_id());
+            let call = Originate::to_application("PJSIP/sipp-answer", "Wait", "20");
+            manager
+                .send(call.channel_id(&agent).wait_for_answer())
+                .await
+                .unwrap();
+            let spy = Originate::to_spy("PJSIP/sipp-answer", &agent, mode);
+            manager.send(spy.channel_id(&supervisor)).await.unwrap();
+            let start = wait_for_message(&mut updates, |message| {
+                let ours = message.get("SpyerUniqueid") == Some(supervisor.as_str());
+                (ours && message.name() == "ChanSpyStart").then(|| message.clone())
+            })
+            .await;
+            assert_eq!(start.get("SpyeeUniqueid"), Some(agent.as_str()));
+            let step = listed(&manager, CoreShowChannels::new(), |event| match event {
+                Event::CoreShowChannel(show) if show.channel.uniqueid == supervisor => {
+                    Some((show.application, show.application_data))
+                }
+                _ => None,
+            });
+            let expected = (
+                Some("ChanSpy".to_string()),
+                Some(format!("{agent},{options}")),
+            );
+            assert_eq!(step.await, [expected]);
+
+            // The supervisor leaves with the agent.
+            manager.send(Hangup::new(&agent)).await.unwrap();
+            wait_for_message(&mut updates, |message| {
+                let ours = message.get("Uniqueid") == Some(supervisor.as_str());
+                (ours && message.name() == "Hangup").then_some(())
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs an Asterisk server"]
+    async fn call_is_recorded_until_its_recording_is_stopped() {
+        let manager = connect().await;
+        let id = &unique_id();
+        let call = Originate::to_application("PJSIP/sipp-answer", "Wait", "20");
+        manager
+            .send(call.channel_id(id).wait_for_answer())
+            .await
+            .unwrap();
+        // All of it is the name, instead of the start of the options.
+        let file = &format!("/tmp/{id},b(c[d.wav");
+        let recording = manager.send(MixMonitor::new(id, file)).await.unwrap();
+        let recording = MixMonitor::id(&recording).unwrap();
+        assert_eq!(variable(&manager, id, "MIXMONITOR_FILENAME").await, *file);
+        let stop = || StopMixMonitor::new(id).recording(recording);
+        manager.send(stop()).await.unwrap();
+        let again = manager.send(stop()).await;
+        assert!(matches!(again, Err(SendError::Refused(_))), "{again:?}");
+        manager.send(Hangup::new(id)).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "needs an Asterisk server"]
+    async fn dialplan_is_listed_changed_and_loaded_again() {
+        let manager = connect().await;
+        let busy = dialplan_step(&manager, "busy").await.unwrap();
+        assert_eq!(
+            (busy.context.as_str(), busy.priority.as_deref()),
+            ("ami-test", Some("1"))
+        );
+        assert_eq!(busy.application.as_deref(), Some("Hangup"));
+        assert_eq!(busy.application_data.as_deref(), Some("17"));
+
+        let add = |data| DialplanExtensionAdd::new("ami-test", "added", 1, "NoOp", data);
+        manager.send(add("a,b")).await.unwrap();
+        let added = dialplan_step(&manager, "added").await.unwrap();
+        assert_eq!(added.application_data.as_deref(), Some("a,b"));
+        let again = manager.send(add("c")).await;
+        assert!(matches!(again, Err(SendError::Refused(_))), "{again:?}");
+        manager.send(add("c").replace()).await.unwrap();
+        let replaced = dialplan_step(&manager, "added").await.unwrap();
+        assert_eq!(replaced.application_data.as_deref(), Some("c"));
+        let remove = DialplanExtensionRemove::new("ami-test", "added");
+        manager.send(remove).await.unwrap();
+        assert_eq!(dialplan_step(&manager, "added").await, None);
+
+        manager.send(add("d")).await.unwrap();
+        manager.send(DialplanReload::new()).await.unwrap();
+        assert_eq!(dialplan_step(&manager, "added").await, None);
+        assert!(dialplan_step(&manager, "busy").await.is_some());
+        manager.send(Reload::module("pbx_config")).await.unwrap();
+        let missing = manager.send(Reload::module("missing")).await;
+        assert!(matches!(missing, Err(SendError::Refused(_))), "{missing:?}");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs an Asterisk server"]
+    async fn state_of_the_extensions_is_asked() {
+        let manager = connect().await;
+        let state = async |extension| {
+            let action = ExtensionState::new("ami-test", extension);
+            let response = manager.send(action).await.unwrap();
+            response.fields["Status"].as_str().unwrap().to_string()
+        };
+        assert_eq!(state("missing").await, "-1");
+        assert_ne!(state("hinted").await, "-1");
+        let hints = listed(&manager, ExtensionStateList::new(), |event| match event {
+            Event::ExtensionStatus(status) => status.hint,
+            _ => None,
+        });
+        assert!(hints.await.contains(&"PJSIP/sipp-answer".to_string()));
     }
 }
 
@@ -2396,7 +2639,7 @@ mod typed_events {
         assert_eq!(queue.service_level, Some(Duration::from_secs(60)));
         assert_eq!(queue.service_level_performance.unwrap().value(), 0.0);
         let member = member.unwrap();
-        assert_eq!(member.interface, "Local/ringing@ami-test/n");
+        assert_eq!(member.interface, "Local/ringing@ami-test");
         assert_eq!(member.member_name.as_deref(), Some("Ana"));
         assert_eq!((member.penalty, member.paused), (Some(2), Some(false)));
         assert_eq!(member.membership.as_deref(), Some("static"));
