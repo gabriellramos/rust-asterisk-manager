@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
--   The `live` module, which keeps the state of the queues, the channels and the phones from the events. It asks the server for it after each connection and after a loss, and tells what changes. ([#93](https://github.com/gabriellramos/rust-asterisk-manager/issues/93))
+-   The `live` module, which keeps the state of the queues, the channels and the phones from the events. It asks the server for it after each connection and after a loss, and tells what changes. `Live::tenant` keeps only what is of one customer. ([#93](https://github.com/gabriellramos/rust-asterisk-manager/issues/93))
 -   `Tenant::owns_name` and `Tenant::owns_channel`, to keep only the part of a customer. ([#93](https://github.com/gabriellramos/rust-asterisk-manager/issues/93))
 
 ## [2.5.0] - 2026-12-28

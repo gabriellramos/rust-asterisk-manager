@@ -2430,10 +2430,10 @@ mod live {
     use asterisk_manager::actions::*;
     use asterisk_manager::live::{Change, Live, State};
 
-    async fn until_ready<S: Stream<Item = Update> + Unpin>(live: &mut Live<S>) {
-        let ready = async { while live.next().await.expect("ended") != Change::Ready {} };
-        let result = timeout(RECOVERY_TIMEOUT, ready).await;
-        result.expect("the state is not ready");
+    async fn until<S: Stream<Item = Update> + Unpin>(live: &mut Live<S>, wanted: &Change) {
+        let search = async { while live.next().await.as_ref().expect("ended") != wanted {} };
+        let result = timeout(RECOVERY_TIMEOUT, search).await;
+        assert!(result.is_ok(), "no {wanted:?}");
     }
 
     /// The queue `followed`, the channels of these calls, and every phone but the one that
@@ -2452,7 +2452,10 @@ mod live {
                 ));
             }
             for caller in &queue.callers {
-                lines.push(format!("caller {} {:?}", caller.uniqueid, caller.number));
+                lines.push(format!(
+                    "caller {} {:?}",
+                    caller.uniqueid, caller.caller_id_number
+                ));
             }
         }
         let mut channels: Vec<_> = state
@@ -2465,7 +2468,7 @@ mod live {
                     live.channel.name,
                     live.channel.state,
                     live.channel.caller_id_number,
-                    live.bridge
+                    live.bridge_uniqueid
                 )
             })
             .collect();
@@ -2483,11 +2486,10 @@ mod live {
 
     /// What the server answers to who connects now.
     async fn asked(ids: &[String]) -> Vec<String> {
-        let mut manager = Manager::new();
+        let manager = connect().await;
         let updates = Box::pin(manager.messages_stream().await);
-        manager.connect_and_login(options()).await.unwrap();
         let mut live = Live::new(manager, updates).queues().channels().phones();
-        until_ready(&mut live).await;
+        until(&mut live, &Change::Ready).await;
         summary(live.state(), ids)
     }
 
@@ -2532,7 +2534,7 @@ mod live {
         let builder = ResilientBuilder::new(proxy.resilient_options()).backoff(short_backoff());
         let (manager, updates) = builder.connect_with_messages().await.unwrap();
         let mut live = Live::new(manager, updates).queues().channels().phones();
-        until_ready(&mut live).await;
+        until(&mut live, &Change::Ready).await;
 
         let server = connect().await;
         let (agent, ringing) = ("PJSIP/sipp-answer", "Local/ringing@ami-test/n");
@@ -2566,12 +2568,11 @@ mod live {
         assert!(live
             .state()
             .channels()
-            .any(|channel| channel.bridge.is_some()));
+            .any(|channel| channel.bridge_uniqueid.is_some()));
 
         // Without a connection, one call ends, another starts, and a member leaves.
         proxy.set(Network::Down);
-        let lost = async { while live.next().await.expect("ended") != Change::NotReady {} };
-        timeout(RECOVERY_TIMEOUT, lost).await.expect("no loss");
+        until(&mut live, &Change::NotReady).await;
         assert!(live.state().queue("followed").is_some());
         server.send(Hangup::new(&ids[0])).await.unwrap();
         server
@@ -2582,7 +2583,7 @@ mod live {
         server.send(call.channel_id(&ids[2])).await.unwrap();
         sleep(Duration::from_millis(300)).await;
         proxy.set(Network::Up);
-        until_ready(&mut live).await;
+        until(&mut live, &Change::Ready).await;
         let gone = |lines: &[String]| {
             let first = lines.iter().any(|line| line.contains(&ids[0]));
             !first && count(lines, "member") == 1
@@ -2603,12 +2604,53 @@ mod live {
 
     #[tokio::test]
     #[ignore = "needs an Asterisk server"]
-    async fn phone_is_followed_while_it_registers() {
-        let mut manager = Manager::new();
+    async fn state_of_a_customer_has_nothing_of_the_others() {
+        let acme = Tenant::new("acme");
+        let mut manager = Manager::new().with_event_filter(acme.filter());
         let updates = Box::pin(manager.messages_stream().await);
         manager.connect_and_login(options()).await.unwrap();
+        let mut live = Live::new(manager, updates).queues().channels().phones();
+        live = live.tenant(acme.clone());
+        until(&mut live, &Change::Ready).await;
+
+        let server = connect().await;
+        let ids = [unique_id(), unique_id()];
+        for (id, phone) in ids.iter().zip(["PJSIP/beta-100", "PJSIP/acme-100"]) {
+            let call = Originate::to_application(phone, "Wait", "20").channel_id(id);
+            server.send(call.wait_for_answer()).await.unwrap();
+        }
+        let ours = async {
+            while live.state().channel(&ids[1]).is_none() {
+                live.next().await.expect("ended");
+            }
+        };
+        timeout(EVENT_TIMEOUT, ours).await.expect("no channel");
+        // The answers of the server have everybody, unlike the events.
+        live.refresh();
+        until(&mut live, &Change::Ready).await;
+        let state = live.state();
+        assert!(state.channel(&ids[0]).is_none() && state.channel(&ids[1]).is_some());
+        assert!(state
+            .channels()
+            .all(|live| acme.owns_channel(&live.channel)));
+        let queues: Vec<_> = state.queues().map(|queue| queue.name.as_str()).collect();
+        let phones: Vec<_> = state
+            .phones()
+            .map(|phone| phone.endpoint.as_str())
+            .collect();
+        assert_eq!((queues, phones), (vec!["acme-sales"], vec!["acme-100"]));
+        for id in ids {
+            server.send(Hangup::new(id)).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs an Asterisk server"]
+    async fn phone_is_followed_while_it_registers() {
+        let manager = connect().await;
+        let updates = Box::pin(manager.messages_stream().await);
         let mut live = Live::new(manager, updates).phones();
-        until_ready(&mut live).await;
+        until(&mut live, &Change::Ready).await;
         assert_eq!(
             live.state().queues().count() + live.state().channels().count(),
             0

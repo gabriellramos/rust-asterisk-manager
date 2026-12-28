@@ -105,6 +105,25 @@ pub(crate) fn update_names(updates: &[Update]) -> Vec<&str> {
 
 /// Reads `count` actions, or until the end, and answers each with `respond`,
 /// which receives its text without the `ActionID`. Returns the actions.
+/// The next action, with `|` as line breaks, and its `ActionID` with its line break. `None` if
+/// the connection was closed.
+pub(crate) async fn read_action(server: &mut BufReader<TcpStream>) -> Option<(String, String)> {
+    let mut action = String::new();
+    let mut id = String::new();
+    loop {
+        let mut line = String::new();
+        let read = timeout(Duration::from_secs(2), server.read_line(&mut line));
+        if read.await.expect("no action").unwrap() == 0 {
+            return None;
+        }
+        match line.strip_prefix("ActionID: ") {
+            _ if line == "\r\n" => return Some((action, id)),
+            Some(value) => id = value.to_string(),
+            None => action.push_str(&line.replace("\r\n", "|")),
+        }
+    }
+}
+
 pub(crate) async fn answer_actions(
     server: &mut BufReader<TcpStream>,
     count: usize,
@@ -112,20 +131,9 @@ pub(crate) async fn answer_actions(
 ) -> Vec<String> {
     let mut actions = Vec::new();
     while actions.len() < count {
-        let mut action = String::new();
-        let mut id = String::new();
-        loop {
-            let mut line = String::new();
-            let read = timeout(Duration::from_secs(2), server.read_line(&mut line));
-            if read.await.expect("no action").unwrap() == 0 {
-                return actions;
-            }
-            match line.strip_prefix("ActionID: ") {
-                _ if line == "\r\n" => break,
-                Some(value) => id = value.to_string(),
-                None => action.push_str(&line.replace("\r\n", "|")),
-            }
-        }
+        let Some((action, id)) = read_action(server).await else {
+            break;
+        };
         let response = format!("Response: {}\r\nActionID: {id}\r\n", respond(&action));
         server.write_all(response.as_bytes()).await.unwrap();
         actions.push(action);

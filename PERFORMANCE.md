@@ -67,6 +67,21 @@ With one thread, almost all of the time is work. With many threads, most of it i
 handover between threads: an event goes from the reader to the dispatcher, and then to the
 stream, and each one may have to wake up another thread.
 
+## The state of `Live`
+
+What `live::Live` adds for each event, with the three parts, 5,000 channels and 1,024 that
+ended. One run of a program that applied each event 100,000 times, which is not in the
+repository:
+
+| Event | Time |
+|---|---|
+| `QueueMemberStatus`, in a queue of 10, 200 or 1,000 members | about 0.45 µs |
+| `Newstate` | about 1 µs |
+| `VarSet`, which changes nothing | about 0.4 µs |
+
+The first version copied the whole queue to know whether it had changed: 63 µs with 200
+members, and 340 µs with 1,000.
+
 ## Bottlenecks found
 
 ### Fixed after 2.4.0

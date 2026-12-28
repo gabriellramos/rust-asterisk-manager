@@ -13,7 +13,7 @@
 //! while let Some(change) = live.next().await {
 //!     match change {
 //!         Change::Ready => println!("{} queues", live.state().queues().count()),
-//!         Change::Queue(name) => match live.state().queue(&name) {
+//!         Change::Queue { name, .. } => match live.state().queue(&name) {
 //!             Some(queue) => println!("{name}: {} waiting", queue.callers.len()),
 //!             None => println!("{name} does not exist anymore"),
 //!         },
@@ -24,17 +24,56 @@
 //! # }
 //! ```
 //!
+//! To also read every event, look at the updates before `Live` does. They have the same
+//! order, and the losses:
+//!
+//! ```rust,no_run
+//! # async fn example(options: asterisk_manager::resilient::ResilientOptions) -> Result<(), asterisk_manager::AmiError> {
+//! # use asterisk_manager::{live::Live, resilient::ResilientBuilder};
+//! use asterisk_manager::Update;
+//! use tokio_stream::StreamExt;
+//!
+//! let (manager, updates) = ResilientBuilder::new(options).connect_with_messages().await?;
+//! let updates = updates.map(|update| {
+//!     if let Update::Message(message) = &update {
+//!         println!("{}", message.name());
+//!     }
+//!     update
+//! });
+//! let live = Live::new(manager, updates).queues();
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # What the user of AMI needs
+//!
+//! In `manager.conf`. Without the class to read, the state is ready but never changes.
+//!
+//! | Part | `read` | `write` |
+//! |---|---|---|
+//! | [`queues`](Live::queues) | `agent` | |
+//! | [`channels`](Live::channels) | `call`, and `dialplan` for the applications | `system` or `reporting` |
+//! | [`phones`](Live::phones) | `system`, and `call` for the states | `system` |
+//!
 //! # What it cannot know
 //!
-//! - The server has no event for `QueueChangePriorityCaller`, for a queue that a reload adds
-//!   or removes, nor for an endpoint that a reload changes. Use [`Live::refresh`] after them.
+//! The server has no event for these. Use [`Live::refresh`] after a change that you know of:
+//!
+//! - A reload that adds, changes or removes a queue, its static members or an endpoint, and
+//!   the realtime members that are added to or removed from the database.
+//! - `QueueChangePriorityCaller`.
+//! - The application that `Originate` connects a channel to. It has only the steps of the
+//!   dialplan.
+//!
+//! Also:
+//!
 //! - The counts of [`Queue::params`] are the ones of the last answer.
-//! - Whether a member can ring in another call, until it changes. `QueueStatus` does not
-//!   have it.
-//! - The application that `Originate` connects a channel to. The server only has an event for
-//!   the steps of the dialplan.
+//! - `QueueStatus` does not say whether a member can ring in another call, so it is not known
+//!   until it changes.
 //! - The state of a phone needs the module `res_manager_devicestate` to follow its changes.
-//! - The events that an [`EventFilter`](crate::EventFilter) leaves out.
+//! - An [`EventFilter`](crate::EventFilter) leaves out events, but not the answers of the
+//!   server. **What the filter leaves out stays as it was in the last answer.** For the queues
+//!   of one customer, use [`Live::tenant`] with [`Tenant::filter`].
 
 #![warn(missing_docs)]
 
@@ -44,11 +83,11 @@ mod tests;
 
 pub use state::{Caller, Contact, DeviceState, LiveChannel, Phone, Queue, State};
 
-use crate::actions::{CoreShowChannels, PJSIPShowEndpoints, QueueStatus};
-use crate::{ActionRequest, Manager, SendError, Update, LOG_TARGET};
+use crate::actions::{is_empty_list, CoreShowChannels, PJSIPShowEndpoints, QueueStatus};
+use crate::{ActionRequest, AmiError, Manager, SendError, Tenant, Update, LOG_TARGET};
 use std::collections::VecDeque;
 use std::time::Duration;
-use tokio::task::JoinSet;
+use tokio::task::{JoinError, JoinSet};
 use tokio::time::Instant;
 use tokio_stream::{Stream, StreamExt};
 use uuid::Uuid;
@@ -57,8 +96,15 @@ use uuid::Uuid;
 /// answers are events too, so a slow reader could lose even more.
 const PAUSE: Duration = Duration::from_secs(5);
 
-/// A long list takes more than the other actions.
+/// How long a list can take to arrive, after the server accepts to send it.
 const TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long to wait before asking for what the server refused, for example because the module
+/// was not loaded yet.
+const REFUSED_PAUSE: Duration = Duration::from_secs(30);
+
+/// How late a question can be. After that it goes before the updates, which may never stop.
+const LATE: Duration = Duration::from_secs(1);
 
 /// A part of the state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -86,19 +132,32 @@ impl Part {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Change {
-    /// Every part is known now.
+    /// Every part is known now. It also comes at the end of a [`Live::refresh`].
     Ready,
-    /// The state may be wrong until the next [`Ready`](Self::Ready), because the connection
-    /// or some events were lost. It still has what was known.
+    /// The connection or some events were lost, so the state may be wrong until the next
+    /// [`Ready`](Self::Ready). It still has what was known. It comes for each loss.
     NotReady,
-    /// The queue with this name, one of its members or one of its callers.
-    Queue(String),
-    /// The channel with this unique ID.
-    Channel(String),
-    /// The endpoint with this name.
-    Phone(String),
+    /// The queue, one of its members or one of its callers. It may not exist anymore.
+    #[non_exhaustive]
+    Queue {
+        /// The name of the queue.
+        name: String,
+    },
+    /// A channel. It may not exist anymore.
+    #[non_exhaustive]
+    Channel {
+        /// The unique ID of the channel.
+        uniqueid: String,
+    },
+    /// An endpoint. It may not exist anymore.
+    #[non_exhaustive]
+    Phone {
+        /// The name of the endpoint.
+        endpoint: String,
+    },
     /// The server does not give this part, for example because the user has no permission or
-    /// a module is not loaded. The state is not ready without it.
+    /// a module is not loaded. The state is not ready without it, unless it was known. It is
+    /// asked again from time to time, and this only comes again with another message.
     #[non_exhaustive]
     Refused {
         /// What it refused.
@@ -123,10 +182,12 @@ pub struct Live<S> {
     manager: Manager,
     updates: S,
     state: State,
-    /// The actions that wait for an answer, with their `ActionID`.
-    answers: JoinSet<(Part, String, Result<(), SendError>)>,
+    /// The questions, with their `ActionID` and why they have no answer.
+    answers: JoinSet<(Part, String, SendError)>,
     /// When to ask, if it has to.
     ask_at: Option<Instant>,
+    /// Whether to ask also for what is known.
+    is_refresh: bool,
     asked_at: Option<Instant>,
     changes: VecDeque<Change>,
 }
@@ -142,6 +203,7 @@ impl<S: Stream<Item = Update> + Unpin> Live<S> {
             state: State::default(),
             answers: JoinSet::new(),
             ask_at: Some(Instant::now()),
+            is_refresh: false,
             asked_at: None,
             changes: VecDeque::new(),
         }
@@ -152,16 +214,23 @@ impl<S: Stream<Item = Update> + Unpin> Live<S> {
         self.with(Part::Queues)
     }
 
-    /// Keeps the channels, with their bridges. The user needs the `system` or the
-    /// `reporting` class in the `write` option of `manager.conf`.
+    /// Keeps the channels, with their bridges.
     pub fn channels(self) -> Self {
         self.with(Part::Channels)
     }
 
-    /// Keeps the PJSIP endpoints, with their contacts. The user needs the `system` class in
-    /// the `write` option of `manager.conf`.
+    /// Keeps the PJSIP endpoints, with their contacts.
     pub fn phones(self) -> Self {
         self.with(Part::Phones)
+    }
+
+    /// Keeps only what is of this customer, by the names of the queues and of the endpoints,
+    /// and by the tenant or the name of the channels. Call it before [`next`](Self::next).
+    ///
+    /// Use it also with [`Tenant::filter`]: the server answers with the ones of everybody.
+    pub fn tenant(mut self, tenant: Tenant) -> Self {
+        self.state.restrict_to(tenant);
+        self
     }
 
     fn with(mut self, part: Part) -> Self {
@@ -174,8 +243,10 @@ impl<S: Stream<Item = Update> + Unpin> Live<S> {
         &self.state
     }
 
-    /// Asks the server for the state again, for what has no event. The state stays ready.
+    /// Asks the server for the state again, for what has no event. The state stays ready, and
+    /// [`Change::Ready`] comes when it ends.
     pub fn refresh(&mut self) {
+        self.is_refresh = true;
         self.ask_at = Some(Instant::now());
     }
 
@@ -184,6 +255,12 @@ impl<S: Stream<Item = Update> + Unpin> Live<S> {
     /// Nothing is lost if it is cancelled, for example in a `select!`.
     pub async fn next(&mut self) -> Option<Change> {
         loop {
+            while let Some(answer) = self.answers.try_join_next() {
+                self.read_answer(answer);
+            }
+            if self.ask_at.is_some_and(|at| at + LATE < Instant::now()) {
+                self.ask();
+            }
             if let Some(change) = self.changes.pop_front() {
                 return Some(change);
             }
@@ -192,12 +269,7 @@ impl<S: Stream<Item = Update> + Unpin> Live<S> {
                 // First the updates that arrived: one of them may be the connection.
                 biased;
                 update = self.updates.next() => self.read(update?),
-                Some(answer) = self.answers.join_next() => {
-                    // It only fails if the runtime stops, or by a panic.
-                    if let Ok((part, id, result)) = answer {
-                        self.read_answer(part, &id, result);
-                    }
-                }
+                Some(answer) = self.answers.join_next() => self.read_answer(answer),
                 () = tokio::time::sleep_until(ask_at), if self.ask_at.is_some() => self.ask(),
             }
         }
@@ -205,11 +277,17 @@ impl<S: Stream<Item = Update> + Unpin> Live<S> {
 
     fn read(&mut self, update: Update) {
         match update {
-            Update::Message(message) => self.state.apply(&message, &mut self.changes),
+            Update::Message(message) => {
+                self.state.apply(&message, &mut self.changes);
+                // What it refused while it was starting may exist now.
+                if message.name() == "FullyBooted" && !self.state.unknown().is_empty() {
+                    self.ask_at = Some(Instant::now());
+                }
+            }
             Update::Connected => self.ask_at = Some(Instant::now()),
             Update::Missed(_) => {
                 self.state.lose(&mut self.changes);
-                self.ask_later();
+                self.ask_again_after(PAUSE);
             }
             Update::Disconnected { .. } => {
                 self.state.lose(&mut self.changes);
@@ -219,48 +297,63 @@ impl<S: Stream<Item = Update> + Unpin> Live<S> {
         }
     }
 
-    fn ask_later(&mut self) {
+    /// Asks this long after the last time, or before if something else needs it.
+    fn ask_again_after(&mut self, pause: Duration) {
         let now = Instant::now();
-        let at = self.asked_at.map_or(now, |asked_at| asked_at + PAUSE);
-        self.ask_at = Some(at.max(now));
+        let at = self.asked_at.map_or(now, |asked_at| asked_at + pause);
+        let at = at.max(now);
+        self.ask_at = Some(self.ask_at.map_or(at, |earlier| earlier.min(at)));
     }
 
     fn ask(&mut self) {
         self.ask_at = None;
         self.asked_at = Some(Instant::now());
-        for part in self.state.parts() {
+        let parts = match std::mem::take(&mut self.is_refresh) {
+            true => self.state.parts(),
+            false => self.state.unknown(),
+        };
+        for part in parts {
             let id = Uuid::new_v4().to_string();
-            let request = part.request().header("ActionID", &id).timeout(TIMEOUT);
+            let request = part.request().header("ActionID", &id);
             self.state.expect(part, id.clone());
             let manager = self.manager.clone();
-            // In another task, to not stop reading. The answer also arrives in the updates.
+            // In another task, to not stop reading. The list arrives in the updates.
             self.answers.spawn(async move {
-                let result = manager.list(request).await;
-                (part, id, result.map(|_| ()))
+                let error = match manager.ask(&request).await {
+                    Ok(_) => {
+                        tokio::time::sleep(TIMEOUT).await;
+                        SendError::NoResponse(AmiError::Timeout)
+                    }
+                    Err(error) => error,
+                };
+                (part, id, error)
             });
         }
     }
 
-    fn read_answer(&mut self, part: Part, id: &str, result: Result<(), SendError>) {
-        if !self.state.expects(part, id) {
+    /// Why a question has no answer. If the list has already ended, it does not matter.
+    fn read_answer(&mut self, answer: Result<(Part, String, SendError), JoinError>) {
+        // It only fails if the runtime stops, or by a panic.
+        let Ok((part, id, error)) = answer else {
+            return;
+        };
+        if !self.state.expects(part, &id) {
             return;
         }
-        match result {
-            // The updates have the end of the list.
-            Ok(()) => {}
-            Err(SendError::Refused(response)) => {
+        match error {
+            SendError::Refused(response) => {
                 let message = response.message.unwrap_or_default();
-                // The server says it like this when the list is empty.
-                if part == Part::Phones && message.starts_with("No endpoints") {
+                if part == Part::Phones && is_empty_list(&message) {
                     self.state.complete(part, &mut self.changes);
                 } else {
-                    self.state.give_up(part);
-                    self.changes.push_back(Change::Refused { part, message });
+                    self.state.refuse(part, message, &mut self.changes);
+                    self.ask_again_after(REFUSED_PAUSE);
                 }
             }
-            Err(error) => {
+            error => {
                 log::warn!(target: LOG_TARGET, "cannot ask for the state: {error}");
-                self.ask_later();
+                self.state.give_up(part);
+                self.ask_again_after(PAUSE);
             }
         }
     }

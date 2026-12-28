@@ -17,9 +17,8 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) before you change anything. "Designing a
 6. Start a review with REVIEW.md and the `blind-review` skill, in an agent that did not
    see the work.
    Check each finding, and fix it with a failing test first.
-7. Run the `/simplify` skill on the change of the issue, and apply what is worth it.
-   Before the pull request of a version, run it on everything since the last tag, while
-   the names of the new API can still change.
+7. Run the `/simplify` skill when "Review" of CONTRIBUTING.md says, and apply what is
+   worth it.
 8. Open a draft pull request. Merge or publish only when a maintainer asks.
 
 ## Easy to miss

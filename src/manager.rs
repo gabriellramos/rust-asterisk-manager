@@ -498,21 +498,8 @@ impl Manager {
         &self,
         request: ActionRequest,
     ) -> Result<(AmiResponse, Option<Vec<T>>), SendError> {
-        let (message, action_id) = request.serialize().map_err(SendError::NotSent)?;
         let mut stream = self.subscribe::<T>().await;
-
-        let (response, connection_id) = self
-            .send_message(
-                None,
-                message,
-                &action_id,
-                request.timeout,
-                request.server_time(),
-            )
-            .await?;
-        if response.response.eq_ignore_ascii_case("Error") {
-            return Err(SendError::Refused(response));
-        }
+        let (response, connection_id, action_id) = self.ask(&request).await?;
         if response.field("EventList") != Some("start") {
             return Ok((response, None));
         }
@@ -525,6 +512,28 @@ impl Manager {
         .unwrap_or(Err(AmiError::Timeout))
         .map_err(SendError::NoResponse)?;
         Ok((response, Some(events)))
+    }
+
+    /// Only waits for the response, and not for the list that it may start. Returns it with
+    /// its connection and its `ActionID`.
+    pub(crate) async fn ask(
+        &self,
+        request: &ActionRequest,
+    ) -> Result<(AmiResponse, u64, String), SendError> {
+        let (message, action_id) = request.serialize().map_err(SendError::NotSent)?;
+        let (response, connection_id) = self
+            .send_message(
+                None,
+                message,
+                &action_id,
+                request.timeout,
+                request.server_time(),
+            )
+            .await?;
+        if response.response.eq_ignore_ascii_case("Error") {
+            return Err(SendError::Refused(response));
+        }
+        Ok((response, connection_id, action_id))
     }
 
     /// Sends a serialized action and waits for its response.

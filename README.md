@@ -388,13 +388,15 @@ let (manager, updates) = ResilientBuilder::new(options).connect_with_messages().
 let mut live = Live::new(manager, updates).queues().channels().phones();
 
 while let Some(change) = live.next().await {
-    if let Change::Queue(name) = change {
+    if let Change::Queue { name, .. } = change {
         if let Some(queue) = live.state().queue(&name) {
             println!("{name}: {} waiting", queue.callers.len());
         }
     }
 }
 ```
+
+For one customer of a shared server, add `.tenant(tenant)`. The classes that the user of AMI needs, and what the server does not tell, are in the documentation of the `live` module.
 
 The example [`queue_panel`](examples/queue_panel.rs) shows the queues in the terminal: who waits, and what each agent does.
 

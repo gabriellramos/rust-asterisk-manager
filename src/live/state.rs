@@ -1,6 +1,6 @@
 use super::{Change, Part};
 use crate::events::{Channel, ContactStatus, Event, QueueEntry, QueueMember, QueueParams};
-use crate::AmiMessage;
+use crate::{AmiMessage, Tenant};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -87,9 +87,9 @@ pub struct Caller {
     /// The name of the channel.
     pub channel: String,
     /// The number of the caller.
-    pub number: Option<String>,
+    pub caller_id_number: Option<String>,
     /// The name of the caller.
-    pub name: Option<String>,
+    pub caller_id_name: Option<String>,
     /// When the wait started. The server only tells the seconds, so it is not exact.
     pub since: Instant,
 }
@@ -105,8 +105,8 @@ pub struct LiveChannel {
     /// The arguments of the application.
     pub application_data: Option<String>,
     /// The unique ID of the bridge that it is in. The channels with the same one talk to
-    /// each other: see [`State::bridge`].
-    pub bridge: Option<String>,
+    /// each other: see [`State::channels_in_bridge`].
+    pub bridge_uniqueid: Option<String>,
     /// When it started. The server only tells the seconds, so it is not exact.
     pub since: Instant,
 }
@@ -129,8 +129,8 @@ pub struct Phone {
 pub struct Contact {
     /// The address, such as `sip:100@10.0.0.5:5060`.
     pub uri: String,
-    /// `Reachable`, `Unreachable` or `NonQualified`. `None` until it changes, because the
-    /// first answer of the server does not have it.
+    /// `Reachable`, `Unreachable`, `NonQualified` if the server does not check it, or
+    /// `Unknown`. `None` until it changes, because the answer of the server does not have it.
     pub status: Option<String>,
     /// How long the phone took to answer, if the server measured it.
     pub round_trip: Option<Duration>,
@@ -144,14 +144,8 @@ struct Known {
     asked: Option<String>,
     /// What arrived since the question. The rest does not exist anymore when the answer ends.
     seen: HashSet<(String, String)>,
-}
-
-impl Known {
-    fn see(&mut self, name: &str, item: &str) {
-        if self.asked.is_some() {
-            self.seen.insert((name.to_string(), item.to_string()));
-        }
-    }
+    /// Why the server did not answer the last time.
+    refused: Option<String>,
 }
 
 /// The queues, the channels and the phones, as the last events say. See
@@ -162,14 +156,35 @@ pub struct State {
     queues: BTreeMap<String, Queue>,
     channels: HashMap<String, LiveChannel>,
     phones: BTreeMap<String, Phone>,
-    ended: VecDeque<String>,
+    ended: Ended,
+    tenant: Option<Tenant>,
+}
+
+/// The channels that ended, up to [`ENDED`].
+#[derive(Debug, Default)]
+struct Ended {
+    order: VecDeque<String>,
+    uniqueids: HashSet<String>,
+}
+
+impl Ended {
+    fn add(&mut self, uniqueid: String) {
+        if self.uniqueids.insert(uniqueid.clone()) {
+            self.order.push_back(uniqueid);
+        }
+        if self.order.len() > ENDED {
+            if let Some(oldest) = self.order.pop_front() {
+                self.uniqueids.remove(&oldest);
+            }
+        }
+    }
 }
 
 impl State {
     /// Whether every part is known. It is not before the first answer of the server, nor
     /// between a loss and the next answer.
     pub fn is_ready(&self) -> bool {
-        self.parts.iter().all(|(_, known)| known.is_ready)
+        !self.parts.is_empty() && self.parts.iter().all(|(_, known)| known.is_ready)
     }
 
     /// The queues, by name.
@@ -193,9 +208,12 @@ impl State {
     }
 
     /// The channels in the bridge with this unique ID, which talk to each other.
-    pub fn bridge<'a>(&'a self, uniqueid: &'a str) -> impl Iterator<Item = &'a LiveChannel> + 'a {
-        let is_in = move |channel: &&LiveChannel| channel.bridge.as_deref() == Some(uniqueid);
-        self.channels.values().filter(is_in)
+    pub fn channels_in_bridge<'a>(
+        &'a self,
+        uniqueid: &'a str,
+    ) -> impl Iterator<Item = &'a LiveChannel> + 'a {
+        let channels = self.channels.values();
+        channels.filter(move |live| live.bridge_uniqueid.as_deref() == Some(uniqueid))
     }
 
     /// The endpoints, by name.
@@ -214,8 +232,19 @@ impl State {
         }
     }
 
+    pub(super) fn restrict_to(&mut self, tenant: Tenant) {
+        self.tenant = Some(tenant);
+    }
+
     pub(super) fn parts(&self) -> Vec<Part> {
         self.parts.iter().map(|(part, _)| *part).collect()
+    }
+
+    /// The parts that have to be asked, and are not yet.
+    pub(super) fn unknown(&self) -> Vec<Part> {
+        let parts = self.parts.iter();
+        let unknown = parts.filter(|(_, known)| !known.is_ready && known.asked.is_none());
+        unknown.map(|(part, _)| *part).collect()
     }
 
     fn known(&mut self, part: Part) -> Option<&mut Known> {
@@ -225,15 +254,18 @@ impl State {
             .map(|(_, known)| known)
     }
 
+    fn see(&mut self, part: Part, name: &str, item: &str) {
+        if let Some(known) = self.known(part).filter(|known| known.asked.is_some()) {
+            known.seen.insert((name.to_string(), item.to_string()));
+        }
+    }
+
     /// Something that it does not know happened.
     pub(super) fn lose(&mut self, changes: &mut VecDeque<Change>) {
-        let was_ready = self.is_ready();
         for (_, known) in &mut self.parts {
             *known = Known::default();
         }
-        if was_ready && !self.is_ready() {
-            changes.push_back(Change::NotReady);
-        }
+        changes.push_back(Change::NotReady);
     }
 
     /// The answer with this `ActionID` has everything that exists.
@@ -249,22 +281,42 @@ impl State {
         known.is_some_and(|known| known.asked.as_deref() == Some(id))
     }
 
+    /// The question has no answer. What was known before it is still right.
     pub(super) fn give_up(&mut self, part: Part) {
         if let Some(known) = self.known(part) {
-            *known = Known::default();
+            known.asked = None;
+            known.seen.clear();
+        }
+    }
+
+    pub(super) fn refuse(&mut self, part: Part, message: String, changes: &mut VecDeque<Change>) {
+        self.give_up(part);
+        if let Some(known) = self.known(part) {
+            if known.refused.as_ref() != Some(&message) {
+                known.refused = Some(message.clone());
+                changes.push_back(Change::Refused { part, message });
+            }
         }
     }
 
     /// Removes what the answer does not have.
     pub(super) fn complete(&mut self, part: Part, changes: &mut VecDeque<Change>) {
-        let was_ready = self.is_ready();
         let Some(known) = self.known(part) else {
             return;
         };
         let seen = std::mem::take(&mut known.seen);
-        known.asked = None;
-        known.is_ready = true;
+        *known = Known {
+            is_ready: true,
+            ..Known::default()
+        };
         let is_seen = |name: &str, item: &str| seen.contains(&(name.to_string(), item.to_string()));
+        let mut keep = |name: &str, has_changed: bool, change: fn(String) -> Change| {
+            let exists = is_seen(name, "");
+            if has_changed || !exists {
+                changes.push_back(change(name.to_string()));
+            }
+            exists
+        };
         match part {
             Part::Queues => self.queues.retain(|name, queue| {
                 let count = queue.members.len() + queue.callers.len();
@@ -274,87 +326,105 @@ impl State {
                 queue
                     .callers
                     .retain(|caller| is_seen(name, &caller.uniqueid));
-                let exists = is_seen(name, "");
-                if !exists || count != queue.members.len() + queue.callers.len() {
-                    changes.push_back(Change::Queue(name.clone()));
-                }
-                exists
+                let has_changed = count != queue.members.len() + queue.callers.len();
+                keep(name, has_changed, |name| Change::Queue { name })
             }),
             Part::Channels => self.channels.retain(|uniqueid, _| {
-                let exists = is_seen(uniqueid, "");
-                if !exists {
-                    changes.push_back(Change::Channel(uniqueid.clone()));
-                }
-                exists
+                keep(uniqueid, false, |uniqueid| Change::Channel { uniqueid })
             }),
-            Part::Phones => self.phones.retain(|endpoint, _| {
-                let exists = is_seen(endpoint, "");
-                if !exists {
-                    changes.push_back(Change::Phone(endpoint.clone()));
-                }
-                exists
-            }),
+            Part::Phones => self
+                .phones
+                .retain(|endpoint, _| keep(endpoint, false, |endpoint| Change::Phone { endpoint })),
         }
-        if !was_ready && self.is_ready() {
+        let is_over = |(_, known): &(Part, Known)| known.is_ready && known.asked.is_none();
+        if self.parts.iter().all(is_over) {
             changes.push_back(Change::Ready);
         }
     }
 
     pub(super) fn apply(&mut self, message: &AmiMessage, changes: &mut VecDeque<Change>) {
-        for part in self.parts() {
-            match part {
-                Part::Queues => self.apply_to_queues(message, changes),
-                Part::Channels => self.apply_to_channels(message, changes),
-                Part::Phones => self.apply_to_phones(message, changes),
+        if message.name().ends_with("Complete") {
+            let id = message.get("ActionID").unwrap_or_default();
+            for part in self.parts() {
+                if self.expects(part, id) {
+                    self.complete(part, changes);
+                }
             }
-            let end = match part {
-                Part::Queues => "QueueStatusComplete",
-                Part::Channels => "CoreShowChannelsComplete",
-                Part::Phones => "EndpointListComplete",
-            };
-            let id = message.get("ActionID").filter(|_| message.name() == end);
-            if id.is_some_and(|id| self.expects(part, id)) {
-                self.complete(part, changes);
+        }
+        let event = Event::from(message);
+        match &event {
+            Event::QueueParams(_)
+            | Event::QueueMember(_)
+            | Event::QueueMemberAdded(_)
+            | Event::QueueMemberPause(_)
+            | Event::QueueMemberPenalty(_)
+            | Event::QueueMemberRinginuse(_)
+            | Event::QueueMemberStatus(_)
+            | Event::QueueMemberRemoved(_)
+            | Event::QueueEntry(_)
+            | Event::QueueCallerJoin(_)
+            | Event::QueueCallerLeave(_) => {
+                if self.known(Part::Queues).is_some() {
+                    self.apply_to_queues(event, changes);
+                }
+            }
+            Event::EndpointList(_) | Event::ContactStatus(_) | Event::DeviceStateChange(_) => {
+                if self.known(Part::Phones).is_some() {
+                    self.apply_to_phones(event, changes);
+                }
+            }
+            Event::Other => {}
+            _ => {
+                if self.known(Part::Channels).is_some() {
+                    self.apply_to_channels(event, changes);
+                }
             }
         }
     }
 
-    /// Changes a queue, and tells it if it is not the same after that.
+    /// Changes a queue. `change` tells whether it is not the same after that.
     fn change_queue(
         &mut self,
         name: &str,
         item: &str,
         changes: &mut VecDeque<Change>,
-        change: impl FnOnce(&mut Queue),
+        change: impl FnOnce(&mut Queue) -> bool,
     ) {
-        if let Some(known) = self.known(Part::Queues) {
-            known.see(name, "");
-            known.see(name, item);
+        if !self
+            .tenant
+            .as_ref()
+            .map_or(true, |tenant| tenant.owns_name(name))
+        {
+            return;
         }
+        self.see(Part::Queues, name, "");
+        self.see(Part::Queues, name, item);
         let is_new = !self.queues.contains_key(name);
-        let queue = self
-            .queues
-            .entry(name.to_string())
-            .or_insert_with(|| Queue {
+        if is_new {
+            let queue = Queue {
                 name: name.to_string(),
                 params: None,
                 members: BTreeMap::new(),
                 callers: Vec::new(),
-            });
-        let before = queue.clone();
-        change(queue);
-        if is_new || *queue != before {
-            changes.push_back(Change::Queue(name.to_string()));
+            };
+            self.queues.insert(name.to_string(), queue);
+        }
+        let has_changed = self.queues.get_mut(name).is_some_and(change);
+        if is_new || has_changed {
+            let name = name.to_string();
+            changes.push_back(Change::Queue { name });
         }
     }
 
     /// An event from just before an answer can arrive after it. So each one replaces or
     /// removes what it is about, instead of counting.
-    fn apply_to_queues(&mut self, message: &AmiMessage, changes: &mut VecDeque<Change>) {
-        match Event::from(message) {
+    fn apply_to_queues(&mut self, event: Event, changes: &mut VecDeque<Change>) {
+        match event {
             Event::QueueParams(params) => {
                 let name = params.queue.clone();
-                self.change_queue(&name, "", changes, |queue| queue.params = Some(params));
+                self.change_queue(&name, "", changes, |queue| {
+                    replace(&mut queue.params, Some(params))
+                });
             }
             Event::QueueMember(member)
             | Event::QueueMemberAdded(member)
@@ -363,125 +433,133 @@ impl State {
             | Event::QueueMemberRinginuse(member)
             | Event::QueueMemberStatus(member) => {
                 let (name, interface) = (member.queue.clone(), member.interface.clone());
-                self.change_queue(&name, &interface, changes, |queue| {
-                    queue.set_member(member);
-                });
+                self.change_queue(&name, &interface, changes, |queue| queue.set_member(member));
             }
             Event::QueueMemberRemoved(member) => {
                 self.change_queue(&member.queue, "", changes, |queue| {
-                    queue.members.remove(&member.interface);
+                    queue.members.remove(&member.interface).is_some()
                 });
             }
             Event::QueueEntry(entry) => {
                 let (name, uniqueid) = (entry.queue.clone(), entry.uniqueid.clone());
-                let position = entry.position;
                 self.change_queue(&name, &uniqueid, changes, |queue| {
-                    queue.set_caller(position, entry.into());
+                    queue.set_caller(entry.position, entry.into())
                 });
             }
             Event::QueueCallerJoin(join) => {
                 let caller = Caller {
                     uniqueid: join.caller.uniqueid,
                     channel: join.caller.name,
-                    number: join.caller.caller_id_number,
-                    name: join.caller.caller_id_name,
+                    caller_id_number: join.caller.caller_id_number,
+                    caller_id_name: join.caller.caller_id_name,
                     since: Instant::now(),
                 };
                 let uniqueid = caller.uniqueid.clone();
                 self.change_queue(&join.queue, &uniqueid, changes, |queue| {
-                    queue.set_caller(join.position, caller);
+                    // The answer has the place that it has now, if this comes late.
+                    let is_new = queue.callers.iter().all(|c| c.uniqueid != caller.uniqueid);
+                    is_new && queue.set_caller(join.position, caller)
                 });
             }
             // Also comes after an agent answers, and after the caller gives up.
             Event::QueueCallerLeave(leave) => {
                 self.change_queue(&leave.queue, "", changes, |queue| {
-                    let uniqueid = &leave.caller.uniqueid;
+                    let (count, uniqueid) = (queue.callers.len(), &leave.caller.uniqueid);
                     queue.callers.retain(|caller| caller.uniqueid != *uniqueid);
+                    count != queue.callers.len()
                 });
             }
             _ => {}
         }
     }
 
-    fn apply_to_channels(&mut self, message: &AmiMessage, changes: &mut VecDeque<Change>) {
-        match Event::from(message) {
+    fn apply_to_channels(&mut self, event: Event, changes: &mut VecDeque<Change>) {
+        match event {
             Event::Hangup(event) => {
                 let uniqueid = event.channel.uniqueid;
+                self.ended.add(uniqueid.clone());
                 if self.channels.remove(&uniqueid).is_some() {
-                    changes.push_back(Change::Channel(uniqueid.clone()));
+                    changes.push_back(Change::Channel { uniqueid });
                 }
-                if self.ended.len() == ENDED {
-                    self.ended.pop_front();
-                }
-                self.ended.push_back(uniqueid);
             }
             Event::Rename(event) => {
                 if let Some(live) = self.channels.get_mut(&event.uniqueid) {
                     live.channel.name = event.new_name;
-                    changes.push_back(Change::Channel(event.uniqueid));
+                    let uniqueid = event.uniqueid;
+                    changes.push_back(Change::Channel { uniqueid });
                 }
             }
             Event::CoreShowChannel(show) => self.change_channel(show.channel, changes, |live| {
-                live.application = show.application;
-                live.application_data = show.application_data;
-                live.bridge = show.bridge_uniqueid;
                 live.since = earlier(live.since, show.duration);
+                let is_other = replace(&mut live.application, show.application);
+                let is_other =
+                    replace(&mut live.application_data, show.application_data) | is_other;
+                replace(&mut live.bridge_uniqueid, show.bridge_uniqueid) | is_other
             }),
             Event::Newexten(step) => self.change_channel(step.channel, changes, |live| {
-                live.application = step.application;
-                live.application_data = step.application_data;
+                let is_other = replace(&mut live.application, step.application);
+                replace(&mut live.application_data, step.application_data) | is_other
             }),
             Event::BridgeEnter(event) => self.change_channel(event.channel, changes, |live| {
-                live.bridge = Some(event.bridge.uniqueid);
+                replace(&mut live.bridge_uniqueid, Some(event.bridge.uniqueid))
             }),
             Event::BridgeLeave(event) => self.change_channel(event.channel, changes, |live| {
                 // It may be in another one already.
-                if live.bridge.as_ref() == Some(&event.bridge.uniqueid) {
-                    live.bridge = None;
-                }
+                let is_in = live.bridge_uniqueid.as_ref() == Some(&event.bridge.uniqueid);
+                is_in && replace(&mut live.bridge_uniqueid, None)
             }),
             Event::Newchannel(event)
             | Event::Newstate(event)
             | Event::NewConnectedLine(event)
             | Event::Hold(event)
-            | Event::Unhold(event) => self.change_channel(event.channel, changes, |_| {}),
-            Event::NewCallerid(event) => self.change_channel(event.channel, changes, |_| {}),
-            Event::NewAccountCode(event) => self.change_channel(event.channel, changes, |_| {}),
+            | Event::Unhold(event) => self.change_channel(event.channel, changes, |_| false),
+            Event::NewCallerid(event) => self.change_channel(event.channel, changes, |_| false),
+            Event::NewAccountCode(event) => {
+                self.change_channel(event.channel, changes, |_| false);
+            }
             _ => {}
         }
     }
 
+    /// `change` tells whether the rest of the channel is not the same after it.
     fn change_channel(
         &mut self,
         channel: Channel,
         changes: &mut VecDeque<Change>,
-        change: impl FnOnce(&mut LiveChannel),
+        change: impl FnOnce(&mut LiveChannel) -> bool,
     ) {
         let uniqueid = channel.uniqueid.clone();
-        if self.ended.contains(&uniqueid) {
+        if self.ended.uniqueids.contains(&uniqueid) {
             return;
         }
-        if let Some(known) = self.known(Part::Channels) {
-            known.see(&uniqueid, "");
+        let is_known = self.channels.contains_key(&uniqueid);
+        let tenant = self.tenant.as_ref();
+        if !is_known && !tenant.map_or(true, |tenant| tenant.owns_channel(&channel)) {
+            return;
         }
-        let before = self.channels.get(&uniqueid).cloned();
-        let live = self.channels.entry(uniqueid.clone());
-        let live = live.or_insert_with(|| LiveChannel {
-            channel: channel.clone(),
-            application: None,
-            application_data: None,
-            bridge: None,
-            since: Instant::now(),
-        });
-        live.channel = channel;
-        change(live);
-        if before.as_ref() != Some(live) {
-            changes.push_back(Change::Channel(uniqueid));
+        self.see(Part::Channels, &uniqueid, "");
+        let has_changed = match self.channels.get_mut(&uniqueid) {
+            Some(live) => replace(&mut live.channel, channel) | change(live),
+            None => {
+                let mut live = LiveChannel {
+                    channel,
+                    application: None,
+                    application_data: None,
+                    bridge_uniqueid: None,
+                    since: Instant::now(),
+                };
+                change(&mut live);
+                self.channels.insert(uniqueid.clone(), live);
+                true
+            }
+        };
+        if has_changed {
+            changes.push_back(Change::Channel { uniqueid });
         }
     }
 
-    fn apply_to_phones(&mut self, message: &AmiMessage, changes: &mut VecDeque<Change>) {
-        match Event::from(message) {
+    fn apply_to_phones(&mut self, event: Event, changes: &mut VecDeque<Change>) {
+        match event {
             Event::EndpointList(list) => {
                 let state = list.device_state.as_deref().unwrap_or_default();
                 self.change_phone(&list.endpoint, changes, |phone| {
@@ -514,9 +592,14 @@ impl State {
         changes: &mut VecDeque<Change>,
         change: impl FnOnce(&mut Phone),
     ) {
-        if let Some(known) = self.known(Part::Phones) {
-            known.see(endpoint, "");
+        if !self
+            .tenant
+            .as_ref()
+            .map_or(true, |tenant| tenant.owns_name(endpoint))
+        {
+            return;
         }
+        self.see(Part::Phones, endpoint, "");
         let before = self.phones.get(endpoint).cloned();
         let phone = self.phones.entry(endpoint.to_string());
         let phone = phone.or_insert_with(|| Phone {
@@ -526,32 +609,47 @@ impl State {
         });
         change(phone);
         if before.as_ref() != Some(phone) {
-            changes.push_back(Change::Phone(endpoint.to_string()));
+            let endpoint = endpoint.to_string();
+            changes.push_back(Change::Phone { endpoint });
         }
     }
 }
 
+/// Tells whether it was another value.
+fn replace<T: PartialEq>(old: &mut T, new: T) -> bool {
+    let is_other = *old != new;
+    *old = new;
+    is_other
+}
+
 impl Queue {
-    fn set_member(&mut self, mut member: QueueMember) {
-        let known = self.members.get(&member.interface);
-        // The answer of `QueueStatus` does not have it.
-        let ring_in_use = known.and_then(|known| known.ring_in_use);
-        member.ring_in_use = member.ring_in_use.or(ring_in_use);
-        self.members.insert(member.interface.clone(), member);
+    fn set_member(&mut self, mut member: QueueMember) -> bool {
+        match self.members.get_mut(&member.interface) {
+            Some(known) => {
+                // The answer of `QueueStatus` does not have it.
+                member.ring_in_use = member.ring_in_use.or(known.ring_in_use);
+                replace(known, member)
+            }
+            None => {
+                self.members.insert(member.interface.clone(), member);
+                true
+            }
+        }
     }
 
-    fn set_caller(&mut self, position: Option<u32>, mut caller: Caller) {
-        let known = self
-            .callers
-            .iter()
-            .position(|c| c.uniqueid == caller.uniqueid);
-        if let Some(index) = known {
-            // Each answer has another rounding.
-            caller.since = self.callers.remove(index).since;
-        }
-        let index = position.map_or(self.callers.len(), |position| position as usize);
+    fn set_caller(&mut self, position: Option<u32>, mut caller: Caller) -> bool {
+        let index = position.map_or(usize::MAX, |position| position as usize);
+        let mut callers = self.callers.iter();
+        let known = callers.position(|c| c.uniqueid == caller.uniqueid);
+        let known = known.map(|index| (index, self.callers.remove(index)));
         let index = index.saturating_sub(1).min(self.callers.len());
+        let is_same = known.is_some_and(|(old_index, known)| {
+            // Each answer has another rounding.
+            caller.since = known.since;
+            old_index == index && known == caller
+        });
         self.callers.insert(index, caller);
+        !is_same
     }
 }
 
@@ -560,8 +658,8 @@ impl From<QueueEntry> for Caller {
         Self {
             uniqueid: entry.uniqueid,
             channel: entry.channel,
-            number: entry.caller_id_number,
-            name: entry.caller_id_name,
+            caller_id_number: entry.caller_id_number,
+            caller_id_name: entry.caller_id_name,
             since: earlier(Instant::now(), entry.wait),
         }
     }

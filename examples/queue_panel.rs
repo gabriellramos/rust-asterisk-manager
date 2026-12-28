@@ -27,7 +27,7 @@ fn print(state: &State) {
     for queue in state.queues() {
         println!("{}: {} waiting", queue.name, queue.callers.len());
         for (caller, position) in queue.callers.iter().zip(1..) {
-            let number = caller.number.as_deref().unwrap_or("unknown");
+            let number = caller.caller_id_number.as_deref().unwrap_or("unknown");
             let wait = caller.since.elapsed().as_secs();
             println!("  {position}. {number}, for {wait} s");
         }

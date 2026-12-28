@@ -21,6 +21,11 @@ impl PJSIPShowEndpoints {
     }
 }
 
+/// Whether the server refused [`PJSIPShowEndpoints`] because there is none.
+pub(crate) fn is_empty_list(message: &str) -> bool {
+    message.starts_with("No endpoints")
+}
+
 action! {
     /// Asks for the registered PJSIP contacts, with their addresses. Send it with
     /// [`Manager::list`](crate::Manager::list): the answer has

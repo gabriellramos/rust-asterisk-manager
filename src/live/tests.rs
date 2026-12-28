@@ -1,6 +1,6 @@
 use super::*;
-use crate::tests::{answer_actions, fake_server, serve_actions};
-use crate::AmiMessage;
+use crate::tests::{answer_actions, fake_server, read_action, serve_actions};
+use crate::{AmiMessage, Tenant};
 use tokio::io::AsyncWriteExt;
 
 fn message(text: &str) -> AmiMessage {
@@ -14,6 +14,21 @@ fn apply(state: &mut State, events: &[&str]) -> Vec<Change> {
         state.apply(&message(&format!("Event: {event}")), &mut changes);
     }
     changes.into()
+}
+
+fn queue_changed(name: &str) -> Change {
+    let name = name.to_string();
+    Change::Queue { name }
+}
+
+fn channel_changed(uniqueid: &str) -> Change {
+    let uniqueid = uniqueid.to_string();
+    Change::Channel { uniqueid }
+}
+
+fn phone_changed(endpoint: &str) -> Change {
+    let endpoint = endpoint.to_string();
+    Change::Phone { endpoint }
 }
 
 fn asked(parts: &[Part]) -> State {
@@ -42,7 +57,7 @@ fn test_state_is_ready_when_every_answer_ends() {
     let entry = "QueueEntry|ActionID: Queues|Queue: a|Position: 1|Channel: c|Uniqueid: 9|Wait: 3";
     let queue = "QueueParams|ActionID: Queues|Queue: a";
     let changes = apply(&mut state, &[queue, &member, entry, END]);
-    assert_eq!(changes, vec![Change::Queue("a".to_string()); 3]);
+    assert_eq!(changes, vec![queue_changed("a"); 3]);
     let waited = state.queue("a").unwrap().callers[0].since.elapsed();
     assert!(waited >= Duration::from_secs(3), "{waited:?}");
 
@@ -56,14 +71,13 @@ fn test_state_is_ready_when_every_answer_ends() {
             "EndpointListComplete|ActionID: Phones",
         ],
     );
-    let expected = [
-        Change::Channel("1.1".to_string()),
-        Change::Phone("1".to_string()),
-        Change::Ready,
-    ];
+    let expected = [channel_changed("1.1"), phone_changed("1"), Change::Ready];
     assert_eq!(changes, expected);
     assert!(state.is_ready());
-    let bridge: Vec<_> = state.bridge("b").map(|live| &live.channel.name).collect();
+    let bridge: Vec<_> = state
+        .channels_in_bridge("b")
+        .map(|live| &live.channel.name)
+        .collect();
     assert_eq!(bridge, ["PJSIP/1-01"]);
     let phone = state.phone("1").unwrap();
     assert_eq!(phone.state, DeviceState::InUse);
@@ -101,10 +115,11 @@ fn test_what_the_answer_does_not_have_is_removed() {
         "EndpointListComplete|ActionID: Phones",
     ];
     let expected = [
-        Change::Queue("a".to_string()),
-        Change::Queue("b".to_string()),
-        Change::Channel("1.1".to_string()),
-        Change::Phone("1".to_string()),
+        queue_changed("a"),
+        queue_changed("b"),
+        channel_changed("1.1"),
+        phone_changed("1"),
+        Change::Ready,
     ];
     assert_eq!(apply(&mut state, &events), expected);
     let queue = state.queue("a").unwrap();
@@ -187,11 +202,11 @@ fn test_channel_that_ended_does_not_come_back() {
     assert_eq!(apply(&mut state, &events).len(), 3);
     let live = state.channel("1.1").unwrap();
     assert_eq!(live.application.as_deref(), Some("Dial"));
-    assert_eq!(live.bridge.as_deref(), Some("b"));
+    assert_eq!(live.bridge_uniqueid.as_deref(), Some("b"));
 
     let late = event("Newstate", "");
     let changes = apply(&mut state, &[&event("Hangup", "Cause: 16"), &late]);
-    assert_eq!(changes, [Change::Channel("1.1".to_string())]);
+    assert_eq!(changes, [channel_changed("1.1")]);
     assert!(state.channel("1.1").is_none());
 }
 
@@ -218,7 +233,7 @@ fn test_phone_follows_its_registrations_and_its_state() {
     // A device that is not an endpoint does not become one.
     let other = "DeviceStateChange|Device: PJSIP/none|State: INVALID";
     let changes = apply(&mut state, &[device, other, &contact("Removed")]);
-    assert_eq!(changes, vec![Change::Phone("1".to_string()); 2]);
+    assert_eq!(changes, vec![phone_changed("1"); 2]);
     let phone = state.phone("1").unwrap();
     assert_eq!(
         (phone.state, phone.contacts.len()),
@@ -233,7 +248,8 @@ fn test_loss_keeps_what_was_known_and_says_it() {
     let mut changes = VecDeque::new();
     state.lose(&mut changes);
     state.lose(&mut changes);
-    assert_eq!(changes, [Change::NotReady]);
+    // Each loss is told.
+    assert_eq!(changes, [Change::NotReady, Change::NotReady]);
     assert!(!state.is_ready() && state.queue("a").is_some());
     // The end of an answer from before the loss.
     assert_eq!(apply(&mut state, &[END]), []);
@@ -273,13 +289,8 @@ async fn answer_question(
     end: &str,
     events: &str,
 ) {
-    use tokio::io::AsyncBufReadExt;
-    let mut action = String::new();
-    while !action.ends_with("\r\n\r\n") {
-        assert!(server.read_line(&mut action).await.unwrap() > 0);
-    }
-    let id = action.split_once("ActionID: ").unwrap().1;
-    let id = id.split_once("\r\n").unwrap().0;
+    let (_, id) = read_action(server).await.expect("no question");
+    let id = id.trim_end();
     let events: String = events
         .split_whitespace()
         .map(|queue| format!("Event: QueueParams\r\nActionID: {id}\r\nQueue: {queue}\r\n\r\n"))
@@ -362,6 +373,9 @@ async fn test_lost_events_ask_again_after_a_pause() {
     let updates = [Update::Missed(1), Update::Missed(1)];
     let updates = tokio_stream::iter(updates).chain(tokio_stream::pending());
     let mut live = Live::new(Manager::new(), Box::pin(updates)).queues();
+    for _ in 0..2 {
+        assert_eq!(live.next().await, Some(Change::NotReady));
+    }
     // Without a connection, each question fails, and is asked again.
     let start = Instant::now();
     for (wait, asked_after) in [
@@ -382,27 +396,139 @@ async fn test_only_the_answer_to_the_last_question_counts() {
     live.state.expect(Part::Phones, "old".to_string());
     apply(&mut live.state, &["EndpointList|ObjectName: 1"]);
     live.state.expect(Part::Phones, "new".to_string());
-    let refused = |message: &str| {
+    let refused = |id: &str, message: &str| {
         let mut response = serde_json::json!({"Response": "Error"});
         response["Message"] = message.into();
-        Err(SendError::Refused(
-            serde_json::from_value(response).unwrap(),
-        ))
+        let response = serde_json::from_value(response).unwrap();
+        Ok((Part::Phones, id.to_string(), SendError::Refused(response)))
     };
-    live.read_answer(Part::Phones, "old", refused("No endpoints found"));
+    live.read_answer(refused("old", "No endpoints found"));
     assert!(live.changes.is_empty() && !live.state.is_ready());
     // The phone is only in the old answer.
-    live.read_answer(Part::Phones, "new", refused("No endpoints found"));
-    assert_eq!(
-        live.changes,
-        [Change::Phone("1".to_string()), Change::Ready]
-    );
+    live.read_answer(refused("new", "No endpoints found"));
+    assert_eq!(live.changes, [phone_changed("1"), Change::Ready]);
 
     live.changes.clear();
     live.state.expect(Part::Phones, "last".to_string());
-    live.read_answer(Part::Phones, "last", refused("Permission denied"));
     let message = "Permission denied".to_string();
     let part = Part::Phones;
+    live.read_answer(refused("last", &message));
+    // What was known is still right.
     assert_eq!(live.changes, [Change::Refused { part, message }]);
-    assert!(!live.state.is_ready());
+    assert!(live.state.is_ready());
+}
+
+#[test]
+fn test_late_join_does_not_move_a_caller() {
+    let mut state = asked(&[Part::Queues]);
+    let entry = |position: u32, id: u32| {
+        format!("QueueEntry|Queue: a|Position: {position}|Channel: c|Uniqueid: {id}")
+    };
+    // 4 came last, with a higher priority. The events of 3 and 4 come after the answer.
+    let answer = [entry(1, 4), entry(2, 1), entry(3, 2), entry(4, 3)];
+    for text in &answer {
+        apply(&mut state, &[text]);
+    }
+    let late = [
+        "QueueCallerJoin|Queue: a|Position: 3|Channel: c|Uniqueid: 3",
+        "QueueCallerJoin|Queue: a|Position: 1|Channel: c|Uniqueid: 4",
+    ];
+    assert_eq!(apply(&mut state, &late), []);
+    assert_eq!(callers(&state, "a"), ["4", "1", "2", "3"]);
+}
+
+#[test]
+fn test_state_of_a_tenant_has_nothing_of_the_others() {
+    let mut state = asked(&[Part::Queues, Part::Channels, Part::Phones]);
+    state.restrict_to(Tenant::new("acme"));
+    let events = [
+        "QueueParams|Queue: acme-a",
+        "QueueParams|Queue: beta-a",
+        "QueueEntry|Queue: beta-a|Position: 1|Channel: c|Uniqueid: 1",
+        "CoreShowChannel|Channel: PJSIP/acme-1-01|Uniqueid: 1.1",
+        "CoreShowChannel|Channel: PJSIP/beta-1-01|Uniqueid: 1.2",
+        "Newchannel|Channel: PJSIP/line-01|Uniqueid: 1.3",
+        "EndpointList|ObjectName: acme-1",
+        "EndpointList|ObjectName: beta-1",
+        END,
+        "CoreShowChannelsComplete|ActionID: Channels",
+        "EndpointListComplete|ActionID: Phones",
+    ];
+    let expected = [
+        queue_changed("acme-a"),
+        channel_changed("1.1"),
+        phone_changed("acme-1"),
+        Change::Ready,
+    ];
+    assert_eq!(apply(&mut state, &events), expected);
+    // The dialplan says later whose the call of a shared line is.
+    let step = "Newexten|Channel: PJSIP/line-01|Uniqueid: 1.3|Tenantid: acme|Application: Queue";
+    assert_eq!(apply(&mut state, &[step]), [channel_changed("1.3")]);
+    let step = state.channel("1.3").unwrap().application.as_deref();
+    assert_eq!(step, Some("Queue"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_refused_part_is_asked_again() {
+    let mut live = Live::new(Manager::new(), tokio_stream::pending::<Update>());
+    live = live.queues().phones();
+    live.ask_at = None;
+    live.asked_at = Some(Instant::now());
+    for part in [Part::Queues, Part::Phones] {
+        live.state.expect(part, "id".to_string());
+    }
+    // The server is starting, and does not have the module of the queues yet.
+    let response = serde_json::json!({"Response": "Error", "Message": "Invalid/unknown command"});
+    let refused = |part, id: &str| {
+        let response = serde_json::from_value(response.clone()).unwrap();
+        Ok((part, id.to_string(), SendError::Refused(response)))
+    };
+    live.read_answer(refused(Part::Queues, "id"));
+    apply(&mut live.state, &["EndpointListComplete|ActionID: id"]);
+    assert!(live.ask_at.unwrap() > Instant::now());
+    assert_eq!(live.state.unknown(), [Part::Queues]);
+    // The same reason is told once.
+    live.state.expect(Part::Queues, "id".to_string());
+    live.read_answer(refused(Part::Queues, "id"));
+    assert_eq!(live.changes.len(), 1);
+    // When it says that it has everything, it is asked at once.
+    live.read(Update::Message(message("Event: FullyBooted")));
+    assert!(live.ask_at.unwrap() <= Instant::now());
+}
+
+#[test]
+fn test_refresh_tells_when_it_ends() {
+    let mut state = asked(&[Part::Queues]);
+    assert_eq!(apply(&mut state, &[END]), [Change::Ready]);
+    state.expect(Part::Queues, "again".to_string());
+    assert!(state.is_ready());
+    let end = "QueueStatusComplete|ActionID: again";
+    assert_eq!(apply(&mut state, &[end]), [Change::Ready]);
+}
+
+#[tokio::test]
+async fn test_question_is_asked_also_when_updates_never_stop() {
+    let update = Update::Message(message("Event: VarSet"));
+    let mut left = 10;
+    let updates = std::iter::from_fn(move || {
+        left -= 1;
+        (left >= 0).then(|| update.clone())
+    });
+    let mut live = Live::new(Manager::new(), tokio_stream::iter(updates)).queues();
+    live.ask_at = Some(Instant::now() - Duration::from_secs(2));
+    assert_eq!(live.next().await, None);
+    assert!(live.asked_at.is_some());
+}
+
+#[test]
+fn test_change_of_the_order_is_told() {
+    let mut state = asked(&[Part::Queues]);
+    let entry = |position: u32, id: u32| {
+        format!("QueueEntry|Queue: a|Position: {position}|Channel: c|Uniqueid: {id}")
+    };
+    apply(&mut state, &[&entry(1, 1), &entry(2, 2)]);
+    // Nobody came or left, but a priority changed.
+    let changes = apply(&mut state, &[&entry(1, 2), &entry(2, 1)]);
+    assert_eq!(changes, [queue_changed("a")]);
+    assert_eq!(callers(&state, "a"), ["2", "1"]);
 }
