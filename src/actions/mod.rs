@@ -107,6 +107,7 @@ pub use dialplan::{
     ExtensionStateList, Reload, ShowDialPlan,
 };
 pub use modules::{Module, ModuleCheck, ModuleLoad, ModuleShow};
+pub(crate) use phones::is_digit;
 pub use phones::{
     Atxfer, BlindTransfer, CancelAtxfer, MuteAudio, MutedAudio, PJSIPShowContacts,
     PJSIPShowEndpoints, PlayDTMF,
@@ -964,12 +965,19 @@ x.so                                                                    1       
                     .into(),
                 "PlayDTMF|Channel: a|Digit: #|Duration: 250|Receive: true",
             ),
+            // The connection waits for it.
+            (
+                PlayDTMF::new("a", '1').duration(Duration::MAX).into(),
+                "PlayDTMF|Channel: a|Digit: 1|Duration: 5000",
+            ),
         ] {
             assert_eq!(lines(action), format!("Action: {expected}"));
         }
         for action in [
             Atxfer::new("a", "sales").into(),
             Atxfer::new("a", "1 2").into(),
+            BlindTransfer::new("a", "9@b").into(),
+            BlindTransfer::new("a", "9/n").into(),
             PlayDTMF::new("a", 'x').into(),
             PlayDTMF::new("a", ' ').into(),
         ] {

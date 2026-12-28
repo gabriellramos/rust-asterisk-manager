@@ -569,7 +569,8 @@ async fn pjsip_show_endpoints_lists_every_endpoint() {
             "sipp-answer",
             "sipp-busy",
             "sipp-call",
-            "sipp-register"
+            "sipp-register",
+            "two-aors"
         ]
     );
 }
@@ -2306,6 +2307,8 @@ mod actions {
         let contact = "sipp-answer/sip:answer@sipp-answer:5060";
         assert_eq!(phone.contacts, [contact]);
         assert!(phone.device_state.is_some() && phone.active_channels.is_some());
+        let both = ["sipp-busy/sip:busy@sipp-busy:5060", contact];
+        assert_eq!(phones["two-aors"].contacts, both);
         let nobody = &phones["sipp-call"];
         assert_eq!(
             (nobody.contacts.len(), nobody.active_channels.is_some()),

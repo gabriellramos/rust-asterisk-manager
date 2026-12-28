@@ -360,14 +360,20 @@ fn test_lists_of_phones_have_who_is_registered() {
     let phone = parse!(
         EndpointList,
         "ObjectType: endpoint\nObjectName: 100\nAor: 100, desk\n\
-         Contacts: 100/sip:100@10.0.0.1:5060,desk/sip:d@10.0.0.2:5060,\n\
+         Contacts: 100/sip:100@10.0.0.1:5060,100/sip:100@10.0.0.3:5060,\n\
+         Contacts: desk/sip:d@10.0.0.2:5060,\nContacts: \n\
          DeviceState: Not in use\nActiveChannels: 2\n"
     );
     assert_eq!(
         (phone.endpoint.as_str(), phone.aors),
         ("100", vec!["100".into(), "desk".into()])
     );
-    let contacts = ["100/sip:100@10.0.0.1:5060", "desk/sip:d@10.0.0.2:5060"];
+    // The server sends a header for each AOR.
+    let contacts = [
+        "100/sip:100@10.0.0.1:5060",
+        "100/sip:100@10.0.0.3:5060",
+        "desk/sip:d@10.0.0.2:5060",
+    ];
     assert_eq!(phone.contacts, contacts);
     assert_eq!(
         (phone.device_state, phone.active_channels),

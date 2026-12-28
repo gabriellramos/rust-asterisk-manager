@@ -1,3 +1,4 @@
+use crate::actions::is_digit;
 use crate::{ActionRequest, AmiMessage, EventFilter};
 
 /// One of the customers of a server that several share, each as if it had its own PBX.
@@ -45,10 +46,11 @@ pub struct Tenant {
 const CHANNELS: [&str; 2] = ["Channel", "Context"];
 
 /// The other headers of the events with a name.
-const NAMES: [&str; 9] = [
+const NAMES: [&str; 10] = [
     "Queue",
     "Interface",
     "EndpointName",
+    "Endpoint",
     "ObjectName",
     "AOR",
     "Aor",
@@ -75,6 +77,10 @@ enum Allowed {
     Channel,
     /// The same, for a member of a queue.
     Member,
+    /// An extension to transfer to. The server can call it as a `Local` channel.
+    Extension,
+    /// The digits of an extension.
+    Digits,
     /// About a member of a queue.
     MemberText,
     /// `NAME=value`, for a channel.
@@ -139,8 +145,8 @@ const RULES: [Rule; 24] = [
         ("ExtraContext", Name), ("ExtraExten", Anything), ("ExtraPriority", Anything),
     ]),
     // Without a context, the server would choose one.
-    ("BlindTransfer", &[("Channel", Channel), ("Context", Name)], &[("Exten", Anything)]),
-    ("Atxfer", &[("Channel", Channel), ("Context", Name)], &[("Exten", Anything)]),
+    ("BlindTransfer", &[("Channel", Channel), ("Context", Name)], &[("Exten", Extension)]),
+    ("Atxfer", &[("Channel", Channel), ("Context", Name)], &[("Exten", Digits)]),
     ("CancelAtxfer", &[("Channel", Channel)], &[]),
     ("MuteAudio", &[("Channel", Channel)], &[("Direction", Anything), ("State", Anything)]),
     ("PlayDTMF", &[("Channel", Channel)], &[
@@ -305,6 +311,8 @@ impl Tenant {
             Name => self.has_prefix(value),
             Channel => self.has_channel(value),
             Member => self.has_channel(value) && is_member_text(value),
+            Extension => value.len() < 80 && !value.contains(['@', '/']),
+            Digits => value.chars().all(is_digit),
             MemberText => is_member_text(value),
             Variables => {
                 let (name, value) = value.split_once('=').unwrap_or((value, ""));
@@ -449,6 +457,7 @@ mod tests {
             ("Device: Queue:acme-sales_pause_Local/9@beta-a", Some(true)),
             ("Device: Queue:beta-sales_pause_PJSIP/acme-1", None),
             ("ObjectName: acme-1|Aor: acme-1", Some(true)),
+            ("ObjectName: acme-1;@19f8|Endpoint: acme-1", Some(true)),
             ("Interface: PJSIP/acme-1/sip:1@10.0.0.1", Some(true)),
             ("Interface: Local/acme-1@beta-internal/n", Some(false)),
             ("Peer: PJSIP/acme-1", Some(true)),
@@ -618,6 +627,18 @@ mod tests {
             BlindTransfer::new("PJSIP/beta-1-01", "9")
                 .context("acme-a")
                 .into(),
+            // The server can call it as a `Local`, which has options and a context.
+            ActionRequest::new("BlindTransfer")
+                .header("Channel", "PJSIP/acme-1-01")
+                .header("Context", "acme-a")
+                .header("Exten", "9@beta-a/n"),
+            BlindTransfer::new("PJSIP/acme-1-01", "9".repeat(80))
+                .context("acme-a")
+                .into(),
+            ActionRequest::new("Atxfer")
+                .header("Channel", "PJSIP/acme-1-01")
+                .header("Context", "acme-a")
+                .header("Exten", "9@beta-a"),
             Atxfer::new("PJSIP/acme-1-01", "9").into(),
             Atxfer::new("PJSIP/acme-1-01", "9").context("beta-a").into(),
             CancelAtxfer::new("PJSIP/beta-1-01").into(),

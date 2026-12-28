@@ -55,17 +55,25 @@ impl Default for PJSIPShowContacts {
 
 action! {
     /// Transfers the other side of a call to an extension, as if the phone of this channel
-    /// did it. This channel leaves the call.
+    /// did it. This channel leaves the call. The user needs the `call` class in the `write`
+    /// option of `manager.conf`.
     BlindTransfer
 }
 
 impl BlindTransfer {
     /// `channel` is the one that transfers, by its name or unique ID. It has to be in a
-    /// call.
+    /// call. The extension cannot have `@` or `/`.
     pub fn new(channel: impl Into<String>, extension: impl Into<String>) -> Self {
-        Self::action()
+        let extension = extension.into();
+        // The server can call it as `Local/extension@context`.
+        let is_valid = !extension.contains(['@', '/']);
+        let mut transfer = Self::action()
             .with_required("Channel", channel)
-            .with_required("Exten", extension)
+            .with_required("Exten", extension);
+        if !is_valid {
+            transfer.0.refuse("extension has '@' or '/'".to_string());
+        }
+        transfer
     }
 
     /// The context of the extension. By default, the one of the channel.
@@ -86,7 +94,9 @@ action! {
     /// - It needs `atxfer` in the `[featuremap]` of `features.conf`, and the call needs the
     ///   option that lets this side transfer, such as `t` or `T` of `Dial` and `Queue`.
     /// - A success only says that the digits were sent. See
-    ///   [`AttendedTransfer`](crate::events::Event::AttendedTransfer) for the result.
+    ///   [`AttendedTransfer`](crate::events::Event::AttendedTransfer) for the result. If the
+    ///   call does not let this side transfer, the other side hears them.
+    /// - The user needs the `call` class in the `write` option of `manager.conf`.
     Atxfer
 }
 
@@ -114,7 +124,8 @@ impl Atxfer {
 
 action! {
     /// Cancels an attended transfer, and goes back to the call. A success only says that the
-    /// digits of `atxferabort` were sent.
+    /// digits of `atxferabort` were sent, also if there is no transfer. The user needs the
+    /// `call` class in the `write` option of `manager.conf`.
     CancelAtxfer
 }
 
@@ -169,7 +180,8 @@ impl MuteAudio {
 
 action! {
     /// Sends a digit to a channel, such as the option of a menu. The server needs the
-    /// module `app_senddtmf`.
+    /// module `app_senddtmf`, and the user the `call` class in the `write` option of
+    /// `manager.conf`.
     PlayDTMF
 }
 
@@ -186,10 +198,14 @@ impl PlayDTMF {
         play
     }
 
-    /// How long it sounds. By default, the server chooses.
+    /// How long it sounds, up to 5 seconds. By default, it is 0.1 seconds, which is also the
+    /// shortest one.
+    ///
+    /// The server does not answer other actions of this connection until it ends, unless you
+    /// use [`received`](Self::received).
     pub fn duration(self, duration: Duration) -> Self {
-        let milliseconds = u32::try_from(duration.as_millis()).unwrap_or(u32::MAX);
-        self.with("Duration", milliseconds.to_string())
+        let duration = duration.min(Duration::from_secs(5));
+        self.with("Duration", duration.as_millis().to_string())
     }
 
     /// As if the phone of the channel had sent it, instead of sending it to the phone. The
@@ -199,7 +215,7 @@ impl PlayDTMF {
     }
 }
 
-fn is_digit(c: char) -> bool {
+pub(crate) fn is_digit(c: char) -> bool {
     matches!(c, '0'..='9' | '*' | '#' | 'A'..='D' | 'a'..='d')
 }
 

@@ -123,7 +123,8 @@ pub struct EndpointList {
 impl EndpointList {
     pub(super) fn parse(message: &AmiMessage) -> Option<Self> {
         let list = |name| {
-            let names = message.get(name).unwrap_or_default().split(',');
+            // There is a `Contacts` for each AOR.
+            let names = message.get_all(name).flat_map(|names| names.split(','));
             let names = names.map(str::trim).filter(|name| !name.is_empty());
             names.map(String::from).collect()
         };
