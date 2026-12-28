@@ -103,8 +103,6 @@ pub(crate) fn update_names(updates: &[Update]) -> Vec<&str> {
     updates.iter().map(name).collect()
 }
 
-/// Reads `count` actions, or until the end, and answers each with `respond`,
-/// which receives its text without the `ActionID`. Returns the actions.
 /// The next action, with `|` as line breaks, and its `ActionID` with its line break. `None` if
 /// the connection was closed.
 pub(crate) async fn read_action(server: &mut BufReader<TcpStream>) -> Option<(String, String)> {
@@ -124,6 +122,8 @@ pub(crate) async fn read_action(server: &mut BufReader<TcpStream>) -> Option<(St
     }
 }
 
+/// Reads `count` actions, or until the end, and answers each with `respond`,
+/// which receives its text without the `ActionID`. Returns the actions.
 pub(crate) async fn answer_actions(
     server: &mut BufReader<TcpStream>,
     count: usize,

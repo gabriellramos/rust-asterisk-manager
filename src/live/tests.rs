@@ -105,7 +105,8 @@ fn test_what_the_answer_does_not_have_is_removed() {
     assert_eq!(apply(&mut state, &events).last(), Some(&Change::Ready));
 
     // Only the queue `a` is still there, without anybody.
-    for part in state.parts() {
+    state.want();
+    for part in state.to_ask() {
         state.expect(part, format!("{part:?}"));
     }
     let events = [
@@ -486,7 +487,7 @@ async fn test_refused_part_is_asked_again() {
     live.read_answer(refused(Part::Queues, "id"));
     apply(&mut live.state, &["EndpointListComplete|ActionID: id"]);
     assert!(live.ask_at.unwrap() > Instant::now());
-    assert_eq!(live.state.unknown(), [Part::Queues]);
+    assert_eq!(live.state.to_ask(), [Part::Queues]);
     // The same reason is told once.
     live.state.expect(Part::Queues, "id".to_string());
     live.read_answer(refused(Part::Queues, "id"));
@@ -531,4 +532,112 @@ fn test_change_of_the_order_is_told() {
     let changes = apply(&mut state, &[&entry(1, 2), &entry(2, 1)]);
     assert_eq!(changes, [queue_changed("a")]);
     assert_eq!(callers(&state, "a"), ["2", "1"]);
+}
+
+#[test]
+fn test_what_the_answer_does_not_tell_is_forgotten_after_a_loss() {
+    let mut state = asked(&[Part::Queues, Part::Phones]);
+    let events = [
+        "QueueMemberRinginuse|Queue: a|Interface: PJSIP/1|MemberName: 1|Ringinuse: 1",
+        "ContactStatus|EndpointName: 1|URI: sip:1@a|AOR: 1|ContactStatus: Reachable|RoundtripUsec: 9",
+    ];
+    apply(&mut state, &events);
+    let contact = &state.phone("1").unwrap().contacts[0];
+    assert!(contact.status.is_some() && contact.round_trip.is_some());
+    assert!(state.queue("a").unwrap().members["PJSIP/1"]
+        .ring_in_use
+        .is_some());
+
+    state.lose(&mut VecDeque::new());
+    let contact = &state.phone("1").unwrap().contacts[0];
+    assert_eq!((&contact.status, contact.round_trip), (&None, None));
+    assert_eq!(
+        state.queue("a").unwrap().members["PJSIP/1"].ring_in_use,
+        None
+    );
+}
+
+#[tokio::test]
+async fn test_unique_id_can_be_used_again() {
+    let mut live = Live::new(Manager::new(), tokio_stream::pending::<Update>()).channels();
+    let new = "Newchannel|Channel: PJSIP/1-01|Uniqueid: mine";
+    let hangup = "Hangup|Channel: PJSIP/1-01|Uniqueid: mine";
+    apply(&mut live.state, &[new, hangup, new]);
+    assert!(live.state.channel("mine").is_some());
+    // Its event was lost with the connection, so only the answer has it.
+    apply(&mut live.state, &[hangup]);
+    let reason = "closed".to_string();
+    live.read(Update::Disconnected { reason });
+    let shown = "CoreShowChannel|Channel: PJSIP/1-02|Uniqueid: mine";
+    apply(&mut live.state, &[shown]);
+    assert!(live.state.channel("mine").is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_failed_refresh_is_asked_again() {
+    let mut live = Live::new(Manager::new(), tokio_stream::pending::<Update>()).queues();
+    live.state.expect(Part::Queues, "first".to_string());
+    live.read(Update::Message(message(
+        "Event: QueueStatusComplete|ActionID: first",
+    )));
+    assert_eq!(live.changes, [Change::Ready]);
+    live.changes.clear();
+    live.refresh();
+    live.ask();
+    // Without a connection, it fails.
+    let answer = live.answers.join_next().await.unwrap();
+    live.read_answer(answer);
+    assert!(live.ask_at.is_some() && live.state.is_ready() && live.changes.is_empty());
+    live.ask();
+    assert_eq!(live.answers.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_refresh_during_an_answer_waits_for_its_end() {
+    let mut live = Live::new(Manager::new(), tokio_stream::pending::<Update>()).queues();
+    live.ask_at = None;
+    live.state.expect(Part::Queues, "first".to_string());
+    live.refresh();
+    live.ask();
+    assert!(live.answers.is_empty() && live.state.expects(Part::Queues, "first"));
+    let read = |live: &mut Live<_>, text: &str| live.read(Update::Message(message(text)));
+    read(&mut live, "Event: QueueParams|ActionID: first|Queue: a");
+    read(&mut live, "Event: QueueStatusComplete|ActionID: first");
+    // It is known, and is asked once more.
+    assert_eq!(live.changes, [queue_changed("a"), Change::Ready]);
+    assert!(live.ask_at.unwrap() <= Instant::now());
+    live.ask();
+    assert_eq!(live.answers.len(), 1);
+    // What is left of another answer does not count.
+    live.changes.clear();
+    read(&mut live, "Event: QueueParams|ActionID: first|Queue: b");
+    assert!(live.changes.is_empty() && live.state.queue("b").is_none());
+}
+
+#[test]
+fn test_each_part_tells_whether_it_is_known() {
+    let mut state = asked(&[Part::Queues, Part::Phones]);
+    let mut changes = VecDeque::new();
+    state.complete(Part::Queues, &mut changes);
+    state.refuse(Part::Phones, "Permission denied".to_string(), &mut changes);
+    assert!(state.is_known(Part::Queues) && !state.is_known(Part::Phones));
+    assert!(!state.is_known(Part::Channels) && !state.is_ready());
+}
+
+#[test]
+fn test_refresh_does_not_end_while_a_part_failed() {
+    let mut state = asked(&[Part::Queues, Part::Phones]);
+    let mut changes = VecDeque::new();
+    state.complete(Part::Queues, &mut changes);
+    state.complete(Part::Phones, &mut changes);
+    assert_eq!(changes, [Change::Ready]);
+    for part in [Part::Queues, Part::Phones] {
+        state.expect(part, "again".to_string());
+    }
+    state.give_up(Part::Phones);
+    state.complete(Part::Queues, &mut changes);
+    assert_eq!(changes, [Change::Ready]);
+    state.expect(Part::Phones, "last".to_string());
+    state.complete(Part::Phones, &mut changes);
+    assert_eq!(changes, [Change::Ready, Change::Ready]);
 }

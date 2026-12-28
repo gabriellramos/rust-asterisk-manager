@@ -156,8 +156,8 @@ pub enum Change {
         endpoint: String,
     },
     /// The server does not give this part, for example because the user has no permission or
-    /// a module is not loaded. The state is not ready without it, unless it was known. It is
-    /// asked again from time to time, and this only comes again with another message.
+    /// a module is not loaded. The state is not ready without it, unless it was known: see
+    /// [`State::is_known`] for the other parts. It is asked again from time to time, and this only comes again with another message.
     #[non_exhaustive]
     Refused {
         /// What it refused.
@@ -186,8 +186,6 @@ pub struct Live<S> {
     answers: JoinSet<(Part, String, SendError)>,
     /// When to ask, if it has to.
     ask_at: Option<Instant>,
-    /// Whether to ask also for what is known.
-    is_refresh: bool,
     asked_at: Option<Instant>,
     changes: VecDeque<Change>,
 }
@@ -196,6 +194,9 @@ impl<S: Stream<Item = Update> + Unpin> Live<S> {
     /// `updates` has to be of the same `manager`, as the ones of
     /// [`ResilientBuilder::connect_with_messages`](crate::resilient::ResilientBuilder::connect_with_messages).
     /// With others, the answers never arrive.
+    ///
+    /// It keeps nothing until it is told what: see [`queues`](Self::queues),
+    /// [`channels`](Self::channels) and [`phones`](Self::phones).
     pub fn new(manager: Manager, updates: S) -> Self {
         Self {
             manager,
@@ -203,7 +204,6 @@ impl<S: Stream<Item = Update> + Unpin> Live<S> {
             state: State::default(),
             answers: JoinSet::new(),
             ask_at: Some(Instant::now()),
-            is_refresh: false,
             asked_at: None,
             changes: VecDeque::new(),
         }
@@ -244,9 +244,9 @@ impl<S: Stream<Item = Update> + Unpin> Live<S> {
     }
 
     /// Asks the server for the state again, for what has no event. The state stays ready, and
-    /// [`Change::Ready`] comes when it ends.
+    /// [`Change::Ready`] comes when every part has its answer. What fails is asked again.
     pub fn refresh(&mut self) {
-        self.is_refresh = true;
+        self.state.want();
         self.ask_at = Some(Instant::now());
     }
 
@@ -278,9 +278,10 @@ impl<S: Stream<Item = Update> + Unpin> Live<S> {
     fn read(&mut self, update: Update) {
         match update {
             Update::Message(message) => {
-                self.state.apply(&message, &mut self.changes);
+                let ask_again = self.state.apply(&message, &mut self.changes);
                 // What it refused while it was starting may exist now.
-                if message.name() == "FullyBooted" && !self.state.unknown().is_empty() {
+                let is_booted = message.name() == "FullyBooted";
+                if ask_again || is_booted && !self.state.to_ask().is_empty() {
                     self.ask_at = Some(Instant::now());
                 }
             }
@@ -291,6 +292,7 @@ impl<S: Stream<Item = Update> + Unpin> Live<S> {
             }
             Update::Disconnected { .. } => {
                 self.state.lose(&mut self.changes);
+                self.state.forget_ended();
                 self.ask_at = None;
             }
             Update::GaveUp { reason } => self.changes.push_back(Change::GaveUp { reason }),
@@ -308,11 +310,7 @@ impl<S: Stream<Item = Update> + Unpin> Live<S> {
     fn ask(&mut self) {
         self.ask_at = None;
         self.asked_at = Some(Instant::now());
-        let parts = match std::mem::take(&mut self.is_refresh) {
-            true => self.state.parts(),
-            false => self.state.unknown(),
-        };
-        for part in parts {
+        for part in self.state.to_ask() {
             let id = Uuid::new_v4().to_string();
             let request = part.request().header("ActionID", &id);
             self.state.expect(part, id.clone());
@@ -344,7 +342,9 @@ impl<S: Stream<Item = Update> + Unpin> Live<S> {
             SendError::Refused(response) => {
                 let message = response.message.unwrap_or_default();
                 if part == Part::Phones && is_empty_list(&message) {
-                    self.state.complete(part, &mut self.changes);
+                    if self.state.complete(part, &mut self.changes) {
+                        self.ask_at = Some(Instant::now());
+                    }
                 } else {
                     self.state.refuse(part, message, &mut self.changes);
                     self.ask_again_after(REFUSED_PAUSE);

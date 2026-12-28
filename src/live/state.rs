@@ -130,7 +130,8 @@ pub struct Contact {
     /// The address, such as `sip:100@10.0.0.5:5060`.
     pub uri: String,
     /// `Reachable`, `Unreachable`, `NonQualified` if the server does not check it, or
-    /// `Unknown`. `None` until it changes, because the answer of the server does not have it.
+    /// `Unknown`. `None` until it changes, also after a loss, because the answer of the
+    /// server does not have it.
     pub status: Option<String>,
     /// How long the phone took to answer, if the server measured it.
     pub round_trip: Option<Duration>,
@@ -140,6 +141,8 @@ pub struct Contact {
 #[derive(Debug, Default)]
 struct Known {
     is_ready: bool,
+    /// Whether to ask also if it is ready.
+    is_wanted: bool,
     /// The `ActionID` of the question, while its answer arrives.
     asked: Option<String>,
     /// What arrived since the question. The rest does not exist anymore when the answer ends.
@@ -168,6 +171,12 @@ struct Ended {
 }
 
 impl Ended {
+    fn remove(&mut self, uniqueid: &str) {
+        if self.uniqueids.remove(uniqueid) {
+            self.order.retain(|ended| ended != uniqueid);
+        }
+    }
+
     fn add(&mut self, uniqueid: String) {
         if self.uniqueids.insert(uniqueid.clone()) {
             self.order.push_back(uniqueid);
@@ -185,6 +194,12 @@ impl State {
     /// between a loss and the next answer.
     pub fn is_ready(&self) -> bool {
         !self.parts.is_empty() && self.parts.iter().all(|(_, known)| known.is_ready)
+    }
+
+    /// Whether this part is known, also when the server refuses another one.
+    pub fn is_known(&self, part: Part) -> bool {
+        let mut parts = self.parts.iter();
+        parts.any(|(kept, known)| *kept == part && known.is_ready)
     }
 
     /// The queues, by name.
@@ -236,15 +251,25 @@ impl State {
         self.tenant = Some(tenant);
     }
 
-    pub(super) fn parts(&self) -> Vec<Part> {
-        self.parts.iter().map(|(part, _)| *part).collect()
+    /// The parts that have to be asked, and are not yet.
+    pub(super) fn to_ask(&self) -> Vec<Part> {
+        let needs = |known: &Known| !known.is_ready || known.is_wanted;
+        let parts = self.parts.iter();
+        let parts = parts.filter(|(_, known)| known.asked.is_none() && needs(known));
+        parts.map(|(part, _)| *part).collect()
     }
 
-    /// The parts that have to be asked, and are not yet.
-    pub(super) fn unknown(&self) -> Vec<Part> {
-        let parts = self.parts.iter();
-        let unknown = parts.filter(|(_, known)| !known.is_ready && known.asked.is_none());
-        unknown.map(|(part, _)| *part).collect()
+    /// Asks for everything again. What is being asked is asked once more after its answer,
+    /// which may be from before what the caller wants to see.
+    pub(super) fn want(&mut self) {
+        for (_, known) in &mut self.parts {
+            known.is_wanted = true;
+        }
+    }
+
+    /// Without a connection, the event of a new channel with the same ID is lost.
+    pub(super) fn forget_ended(&mut self) {
+        self.ended = Ended::default();
     }
 
     fn known(&mut self, part: Part) -> Option<&mut Known> {
@@ -265,6 +290,19 @@ impl State {
         for (_, known) in &mut self.parts {
             *known = Known::default();
         }
+        // The next answer does not have these, so they would stay as they were.
+        for contact in self
+            .phones
+            .values_mut()
+            .flat_map(|phone| &mut phone.contacts)
+        {
+            contact.status = None;
+            contact.round_trip = None;
+        }
+        let queues = self.queues.values_mut();
+        for member in queues.flat_map(|queue| queue.members.values_mut()) {
+            member.ring_in_use = None;
+        }
         changes.push_back(Change::NotReady);
     }
 
@@ -272,6 +310,7 @@ impl State {
     pub(super) fn expect(&mut self, part: Part, id: String) {
         if let Some(known) = self.known(part) {
             known.asked = Some(id);
+            known.is_wanted = false;
             known.seen.clear();
         }
     }
@@ -285,6 +324,7 @@ impl State {
     pub(super) fn give_up(&mut self, part: Part) {
         if let Some(known) = self.known(part) {
             known.asked = None;
+            known.is_wanted = true;
             known.seen.clear();
         }
     }
@@ -299,14 +339,17 @@ impl State {
         }
     }
 
-    /// Removes what the answer does not have.
-    pub(super) fn complete(&mut self, part: Part, changes: &mut VecDeque<Change>) {
+    /// Removes what the answer does not have. Returns whether to ask again.
+    pub(super) fn complete(&mut self, part: Part, changes: &mut VecDeque<Change>) -> bool {
+        let was_ready = self.is_ready();
         let Some(known) = self.known(part) else {
-            return;
+            return false;
         };
+        let is_wanted = known.is_wanted;
         let seen = std::mem::take(&mut known.seen);
         *known = Known {
             is_ready: true,
+            is_wanted,
             ..Known::default()
         };
         let is_seen = |name: &str, item: &str| seen.contains(&(name.to_string(), item.to_string()));
@@ -336,19 +379,25 @@ impl State {
                 .phones
                 .retain(|endpoint, _| keep(endpoint, false, |endpoint| Change::Phone { endpoint })),
         }
-        let is_over = |(_, known): &(Part, Known)| known.is_ready && known.asked.is_none();
-        if self.parts.iter().all(is_over) {
+        let is_over = |(_, known): &(Part, Known)| known.asked.is_none() && !known.is_wanted;
+        if self.is_ready() && (!was_ready || self.parts.iter().all(is_over)) {
             changes.push_back(Change::Ready);
         }
+        is_wanted
     }
 
-    pub(super) fn apply(&mut self, message: &AmiMessage, changes: &mut VecDeque<Change>) {
-        if message.name().ends_with("Complete") {
-            let id = message.get("ActionID").unwrap_or_default();
-            for part in self.parts() {
-                if self.expects(part, id) {
-                    self.complete(part, changes);
+    /// Returns whether to ask again.
+    pub(super) fn apply(&mut self, message: &AmiMessage, changes: &mut VecDeque<Change>) -> bool {
+        if let Some(id) = message.get("ActionID") {
+            let mut parts = self.parts.iter();
+            let part = parts.find(|(_, known)| known.asked.as_deref() == Some(id));
+            match part {
+                Some((part, _)) if message.name().ends_with("Complete") => {
+                    return self.complete(*part, changes);
                 }
+                Some(_) => {}
+                // A question of the application, or an old one.
+                None => return false,
             }
         }
         let event = Event::from(message);
@@ -380,6 +429,7 @@ impl State {
                 }
             }
         }
+        false
     }
 
     /// Changes a queue. `change` tells whether it is not the same after that.
@@ -508,8 +558,12 @@ impl State {
                 let is_in = live.bridge_uniqueid.as_ref() == Some(&event.bridge.uniqueid);
                 is_in && replace(&mut live.bridge_uniqueid, None)
             }),
-            Event::Newchannel(event)
-            | Event::Newstate(event)
+            Event::Newchannel(event) => {
+                // The application can choose the ID, and use it again.
+                self.ended.remove(&event.channel.uniqueid);
+                self.change_channel(event.channel, changes, |_| false);
+            }
+            Event::Newstate(event)
             | Event::NewConnectedLine(event)
             | Event::Hold(event)
             | Event::Unhold(event) => self.change_channel(event.channel, changes, |_| false),
