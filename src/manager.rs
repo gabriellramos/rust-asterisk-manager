@@ -131,6 +131,8 @@ impl Manager {
     /// when it connects again. If the server does not accept it, the login fails: the
     /// password is never sent.
     ///
+    /// It is for all the clones of this manager, from the next connection on.
+    ///
     /// The rest of the connection can still be read by others, and MD5 is a weak
     /// algorithm: someone who sees the login can try passwords until one fits. Use it with
     /// a long password, and only when you cannot use TLS, which protects everything.
@@ -348,7 +350,9 @@ impl Manager {
         let md5_login = self.settings.lock().unwrap().md5_login;
         let login = if md5_login {
             let challenge = self.challenge(connection_id).await?;
-            let key = md5::compute(challenge + &options.password);
+            // The server ignores what comes before a value, also in its configuration.
+            let password = options.password.trim_start_matches(|c| c <= ' ');
+            let key = md5::compute(challenge + password);
             ActionRequest::new("Login")
                 .header("Username", options.username)
                 .header("AuthType", "MD5")

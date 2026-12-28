@@ -1,4 +1,5 @@
 use super::*;
+use crate::resilient::{Backoff, ResilientBuilder, ResilientOptions};
 
 #[tokio::test]
 async fn test_manager_is_authenticated_only_while_connected() {
@@ -244,4 +245,35 @@ async fn test_md5_login_never_falls_back_to_the_password() {
         }
         assert_eq!(actions, ["Action: Challenge|AuthType: MD5|"]);
     }
+}
+
+#[tokio::test]
+async fn test_md5_login_is_used_in_each_reconnection() {
+    let (listener, mut options) = fake_server().await;
+    // The server also ignores the spaces before a password.
+    options.password = " secret-pass".to_string();
+    let builder = ResilientBuilder::new(ResilientOptions {
+        manager_options: options,
+        ..Default::default()
+    });
+    let delay = Duration::from_millis(1);
+    let builder = builder.md5_login().backoff(Backoff::new(delay, delay));
+    let respond = |action: &str| match action.starts_with("Action: Challenge") {
+        true => "Success\r\nChallenge: 10040254",
+        false => "Success",
+    };
+    let (connected, (first, server)) = tokio::join!(
+        builder.connect_with_messages(),
+        serve_actions(&listener, 2, respond)
+    );
+    let _connected = connected.unwrap();
+    drop(server);
+    let again = timeout(Duration::from_secs(5), serve_actions(&listener, 2, respond));
+    let (second, _server) = again.await.expect("did not connect again");
+    assert_eq!(first, second);
+    assert_eq!(first[0], "Action: Challenge|AuthType: MD5|");
+    assert!(
+        first[1].contains("|Key: c2cc1bd6ab3da890ea151900e45cbca2|"),
+        "{first:?}"
+    );
 }

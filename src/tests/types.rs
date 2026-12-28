@@ -254,3 +254,11 @@ fn test_debug_of_a_custom_action_hides_the_secrets() {
     assert!(!debug.contains("test-value"), "{debug}");
     assert!(debug.contains("ana"), "{debug}");
 }
+
+#[test]
+fn test_debug_hides_the_key_of_a_login() {
+    let login = ActionRequest::new("Login").header("Key", "0123abcd");
+    assert!(!format!("{login:?}").contains("0123abcd"));
+    let read = ActionRequest::new("DBGet").header("Key", "0123abcd");
+    assert!(format!("{read:?}").contains("0123abcd"));
+}

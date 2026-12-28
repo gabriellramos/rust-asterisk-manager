@@ -4,7 +4,8 @@ use super::is_empty;
 use crate::{ActionRequest, AmiResponse};
 
 action! {
-    /// Loads or unloads a module. The server says in the response if it could not.
+    /// Loads or unloads a module. The server says in the response if it could not. The user
+    /// needs the `system` class in the `write` option of `manager.conf`.
     ///
     /// To load the configuration of a module again, use [`Reload`](super::Reload).
     ModuleLoad
@@ -21,7 +22,8 @@ impl ModuleLoad {
         Self::new(module, "unload")
     }
 
-    /// Unloads a module and loads it again, such as after an update of its file.
+    /// Unloads a module and loads it again, such as after an update of its file. If it
+    /// cannot be loaded again, it stays unloaded.
     pub fn refresh(module: impl Into<String>) -> Self {
         Self::new(module, "refresh")
     }
@@ -41,7 +43,11 @@ impl ModuleLoad {
 action! {
     /// Checks whether a module is loaded. If it is not, the server refuses the action, so
     /// [`send`](crate::Manager::send) returns
-    /// [`SendError::Refused`](crate::SendError::Refused).
+    /// [`SendError::Refused`](crate::SendError::Refused). The user needs the `system` class
+    /// in the `write` option of `manager.conf`.
+    ///
+    /// A module that is loaded may not run, if it could not start. See
+    /// [`Module::is_running`].
     ModuleCheck
 }
 

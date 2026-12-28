@@ -178,9 +178,9 @@ pub enum Event {
     FullyBooted(FullyBooted),
     /// The server is stopping.
     Shutdown(Shutdown),
-    /// The server loaded a module, or could not.
+    /// The server loaded a module, or tried to: see [`ModuleChange::status`].
     Load(ModuleChange),
-    /// The server unloaded a module, or could not.
+    /// The server unloaded a module.
     Unload(ModuleChange),
     /// An event of an application or of the dialplan.
     UserEvent(UserEvent),
