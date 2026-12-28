@@ -1890,7 +1890,7 @@ mod actions {
 
 mod typed_events {
     use super::*;
-    use asterisk_manager::actions::{Hangup, Originate, QueueAdd, QueuePause, QueueRemove};
+    use asterisk_manager::actions::{Hangup, Originate, QueueAdd, QueuePause, QueueRemove, Setvar};
     use asterisk_manager::events::{Channel, Event};
     use std::time::SystemTime;
 
@@ -1981,6 +1981,7 @@ mod typed_events {
         let dialed = dialed.unwrap();
         assert_eq!(dialed.status.as_deref(), Some("ANSWER"));
         assert!(dialed.destination.name.starts_with("PJSIP/sipp-answer-"));
+        assert_eq!(dialed.destination.tenant_id.as_deref(), Some("acme"));
         let (entered, left) = (entered.unwrap().bridge, left.unwrap().bridge);
         assert_eq!(entered.uniqueid, left.uniqueid);
         assert!(entered.channel_count > left.channel_count);
@@ -2345,6 +2346,213 @@ mod typed_events {
             (steps.len() == 10).then_some(())
         });
         search.await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn queue_status_has_the_queue_its_members_and_its_callers() {
+        let manager = connect().await;
+        let mut updates = manager.messages_stream().await;
+        let id = &unique_id();
+        let call = Originate::to_application("Local/queue-listed@ami-test/n", "Wait", "6")
+            .channel_id(id)
+            .caller_id("O'Brien <200>");
+        manager.send(call).await.unwrap();
+        let caller = &format!("{id};2");
+        wait_for_event(&mut updates, |event| match event {
+            Event::QueueCallerJoin(event) if event.caller.uniqueid == *caller => Some(()),
+            _ => None,
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+
+        for action in ["QueueStatus", "QueueSummary"] {
+            let request = ActionRequest::new(action).header("Queue", "listed");
+            manager.send(request).await.unwrap();
+        }
+        let (mut queue, mut member, mut entry) = (None, None, None);
+        let summary = wait_for_event(&mut updates, |event| match event {
+            Event::QueueParams(event) => {
+                queue = Some(event);
+                None
+            }
+            Event::QueueMember(event) => {
+                member = Some(event);
+                None
+            }
+            Event::QueueEntry(event) => {
+                entry = Some(event);
+                None
+            }
+            Event::QueueSummary(event) => Some(event),
+            _ => None,
+        })
+        .await;
+
+        let queue = queue.unwrap();
+        assert_eq!((queue.queue.as_str(), queue.calls), ("listed", Some(1)));
+        assert_eq!(queue.strategy.as_deref(), Some("ringall"));
+        assert_eq!((queue.max_callers, queue.weight), (None, Some(3)));
+        assert_eq!(queue.service_level, Some(Duration::from_secs(60)));
+        assert_eq!(queue.service_level_performance.unwrap().value(), 0.0);
+        let member = member.unwrap();
+        assert_eq!(member.interface, "Local/ringing@ami-test/n");
+        assert_eq!(member.member_name.as_deref(), Some("Ana"));
+        assert_eq!((member.penalty, member.paused), (Some(2), Some(false)));
+        assert_eq!(member.membership.as_deref(), Some("static"));
+        let entry = entry.unwrap();
+        assert_eq!((&entry.uniqueid, entry.position), (caller, Some(1)));
+        let wait = entry.wait.unwrap();
+        assert!((1..5).contains(&wait.as_secs()), "{wait:?}");
+        assert_eq!((summary.logged_in, summary.callers), (Some(1), Some(1)));
+        assert!(summary.longest_hold_time >= Some(wait));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn channel_has_its_steps_and_its_variables() {
+        let manager = connect().await;
+        let mut updates = manager.messages_stream().await;
+        let id = &unique_id();
+        let call = Originate::to_application("Local/answer@ami-test/n", "Wait", "9");
+        manager.send(call.channel_id(id)).await.unwrap();
+        let step = wait_for_event(&mut updates, |event| match event {
+            // The dialplan runs in the other half of the channel.
+            Event::Newexten(event) if event.channel.uniqueid == format!("{id};2") => {
+                Some(event).filter(|event| event.channel.priority == Some(2))
+            }
+            _ => None,
+        })
+        .await;
+        assert_eq!(step.application.as_deref(), Some("Wait"));
+        assert_eq!(step.application_data.as_deref(), Some("3"));
+        assert_eq!(step.channel.extension.as_deref(), Some("answer"));
+
+        let value = r#"{"a":"O'Brien"}"#;
+        let (name, global) = ("CUSTOMER", &unique_id());
+        manager
+            .send(Setvar::of_channel(id, name, value))
+            .await
+            .unwrap();
+        manager.send(Setvar::global(global, value)).await.unwrap();
+        let mut set = None;
+        let set_global = wait_for_event(&mut updates, |event| match event {
+            Event::VarSet(event) if event.name == name && is(&event.channel, id) => {
+                set = Some(event);
+                None
+            }
+            Event::VarSet(event) if event.name == *global => Some(event),
+            _ => None,
+        })
+        .await;
+        assert_eq!(set.unwrap().value, value);
+        assert_eq!(
+            (set_global.channel, set_global.value.as_str()),
+            (None, value)
+        );
+
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        manager
+            .send(ActionRequest::new("CoreShowChannels"))
+            .await
+            .unwrap();
+        let listed = wait_for_event(&mut updates, |event| match event {
+            Event::CoreShowChannel(event) if event.channel.uniqueid == *id => Some(event),
+            _ => None,
+        })
+        .await;
+        assert_eq!(listed.application.as_deref(), Some("Wait"));
+        let duration = listed.duration.unwrap();
+        assert!((1..9).contains(&duration.as_secs()), "{duration:?}");
+
+        manager.send(Hangup::new(id).cause(17)).await.unwrap();
+        let request = wait_for_event(&mut updates, |event| match event {
+            Event::HangupRequest(event) if event.channel.uniqueid == format!("{id};2") => {
+                Some(event)
+            }
+            _ => None,
+        })
+        .await;
+        assert_eq!(request.cause, Some(17));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn devices_and_keys_have_their_state() {
+        let manager = connect().await;
+        let mut updates = manager.messages_stream().await;
+        // A phone registers and another one calls every two seconds, and sends a key.
+        let (mut peer, mut contact, mut key) = (None, None, None);
+        wait_for_event(&mut updates, |event| {
+            match event {
+                Event::PeerStatus(event) => peer = Some(event),
+                Event::ContactStatus(event) => contact = Some(event),
+                Event::DTMFEnd(event) => key = Some(event),
+                _ => {}
+            }
+            (peer.is_some() && contact.is_some() && key.is_some()).then_some(())
+        })
+        .await;
+        let (peer, contact, key) = (peer.unwrap(), contact.unwrap(), key.unwrap());
+        assert_eq!(peer.peer, "PJSIP/sipp-register");
+        assert_eq!(peer.channel_type.as_deref(), Some("PJSIP"));
+        assert!(peer.status.is_some());
+        assert_eq!(contact.aor, "sipp-register");
+        assert_eq!(contact.endpoint.as_deref(), Some("sipp-register"));
+        assert!(contact.uri.unwrap().starts_with("sip:"));
+        assert!(contact.status.is_some());
+        assert!(key.digit.is_some() && key.duration.is_some());
+        assert_eq!(key.direction.as_deref(), Some("Received"));
+
+        // A call changes the state of the phone, and of the extension with its hint.
+        let call = Originate::to_application("PJSIP/sipp-answer", "Wait", "1");
+        manager.send(call).await.unwrap();
+        // They have no order between them.
+        let (mut device, mut extension) = (None, None);
+        wait_for_event(&mut updates, |event| {
+            match event {
+                Event::DeviceStateChange(event) if event.device == "PJSIP/sipp-answer" => {
+                    device = Some(event);
+                }
+                Event::ExtensionStatus(event) if event.extension == "hinted" => {
+                    extension = Some(event);
+                }
+                _ => {}
+            }
+            (device.is_some() && extension.is_some()).then_some(())
+        })
+        .await;
+        let extension = extension.unwrap();
+        assert!(device.unwrap().state.is_some());
+        assert_eq!(extension.context.as_deref(), Some("ami-test"));
+        assert_eq!(extension.hint.as_deref(), Some("PJSIP/sipp-answer"));
+        assert!(extension.status.is_some() && extension.status_description.is_some());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn login_is_followed_by_the_uptime_of_the_server() {
+        let mut manager = Manager::new();
+        let mut updates = manager.messages_stream().await;
+        manager.connect_and_login(options()).await.unwrap();
+        let ready = wait_for_event(&mut updates, |event| match event {
+            Event::FullyBooted(event) => Some(event),
+            _ => None,
+        })
+        .await;
+        assert!(ready.uptime.is_some() && ready.last_reload.is_some());
+
+        let name = &unique_id();
+        let request = ActionRequest::new("UserEvent")
+            .header("UserEvent", name)
+            .header("Ticket", "7");
+        manager.send(request).await.unwrap();
+        let sent = wait_for_event(&mut updates, |event| match event {
+            Event::UserEvent(event) if event.name == *name => Some(event),
+            _ => None,
+        })
+        .await;
+        assert_eq!(sent.channel, None);
     }
 }
 

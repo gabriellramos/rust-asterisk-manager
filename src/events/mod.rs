@@ -1,4 +1,4 @@
-//! Types for the events of queues, calls, bridges and transfers.
+//! Types for the events of queues, calls, bridges, transfers and devices.
 //!
 //! They are made from an [`AmiMessage`], which comes from
 //! [`Manager::messages_stream`](crate::Manager::messages_stream) and still has every
@@ -25,6 +25,21 @@
 //! ```
 
 #![warn(missing_docs)]
+
+mod channels;
+mod devices;
+#[cfg(test)]
+mod more_tests;
+mod queues;
+
+pub use channels::{
+    ChannelTalkingStop, CoreShowChannel, Dtmf, HangupRequest, MusicOnHoldStart, NewAccountCode,
+    Newexten, Pickup, Rename, VarSet,
+};
+pub use devices::{
+    ContactStatus, DeviceStateChange, ExtensionStatus, FullyBooted, PeerStatus, Shutdown, UserEvent,
+};
+pub use queues::{AgentLogin, AgentLogoff, Percentage, QueueEntry, QueueParams, QueueSummary};
 
 use crate::AmiMessage;
 use std::str::FromStr;
@@ -104,6 +119,64 @@ pub enum Event {
     QueueMemberRinginuse(QueueMember),
     /// The state of the device of a member changed, or its counters did.
     QueueMemberStatus(QueueMember),
+    /// The state of a queue, in the answer of `QueueStatus`.
+    QueueParams(QueueParams),
+    /// A member of a queue, in the answer of `QueueStatus`. It has no `ring_in_use`.
+    QueueMember(QueueMember),
+    /// A caller in a queue, in the answer of `QueueStatus`.
+    QueueEntry(QueueEntry),
+    /// The totals of a queue, in the answer of `QueueSummary`.
+    QueueSummary(QueueSummary),
+    /// An agent of `agents.conf` logged in.
+    AgentLogin(AgentLogin),
+    /// An agent of `agents.conf` logged off.
+    AgentLogoff(AgentLogoff),
+    /// A channel started a step of the dialplan.
+    Newexten(Newexten),
+    /// The number or the name of a channel changed.
+    NewCallerid(ChannelEvent),
+    /// The account code of a channel changed.
+    NewAccountCode(NewAccountCode),
+    /// The device or the network asked a channel to end.
+    HangupRequest(HangupRequest),
+    /// The server asked a channel to end.
+    SoftHangupRequest(HangupRequest),
+    /// The name of a channel changed, as in some transfers.
+    Rename(Rename),
+    /// A variable changed. A busy server sends many of these.
+    VarSet(VarSet),
+    /// A key was pressed.
+    DTMFBegin(Dtmf),
+    /// A key was released.
+    DTMFEnd(Dtmf),
+    /// A channel started to listen to music on hold.
+    MusicOnHoldStart(MusicOnHoldStart),
+    /// The music on hold of a channel stopped.
+    MusicOnHoldStop(ChannelEvent),
+    /// Someone started to talk. Only if the dialplan uses `TALK_DETECT`.
+    ChannelTalkingStart(ChannelEvent),
+    /// Someone stopped talking. Only if the dialplan uses `TALK_DETECT`.
+    ChannelTalkingStop(ChannelTalkingStop),
+    /// A channel answered the call of another one.
+    Pickup(Box<Pickup>),
+    /// A channel, in the answer of `CoreShowChannels`.
+    CoreShowChannel(CoreShowChannel),
+    /// A device registered, or its availability changed.
+    PeerStatus(PeerStatus),
+    /// The status of an address of a PJSIP device changed.
+    ContactStatus(ContactStatus),
+    /// The state of a device changed. The server only sends it with the module
+    /// `res_manager_devicestate`.
+    DeviceStateChange(DeviceStateChange),
+    /// The state of an extension that has a hint changed.
+    ExtensionStatus(ExtensionStatus),
+    /// The server is ready. It also comes after a login, if the server is ready then and
+    /// the user can read the `system` events.
+    FullyBooted(FullyBooted),
+    /// The server is stopping.
+    Shutdown(Shutdown),
+    /// An event of an application or of the dialplan.
+    UserEvent(UserEvent),
     /// An event without a type in this version, or without a header that its type
     /// needs. Later versions can add types, so do not depend on an event being here:
     /// use [`AmiMessage::name`].
@@ -143,6 +216,10 @@ pub struct Channel {
     pub extension: Option<String>,
     /// The priority in the dialplan.
     pub priority: Option<i32>,
+    /// The tenant of the channel, for a server that several customers share. It is the
+    /// `tenantid` of the PJSIP endpoint, or `CHANNEL(tenantid)` in the dialplan. Needs
+    /// Asterisk 20.10, 21.5 or 22.
+    pub tenant_id: Option<String>,
     /// The names and the values of the variables of `channelvars`, in `manager.conf`.
     pub variables: Vec<(String, String)>,
 }
@@ -411,7 +488,8 @@ pub struct QueueMember {
     /// The device whose state says if the member is available. The server sends the
     /// interface if there is no other.
     pub state_interface: Option<String>,
-    /// `dynamic`, `realtime` or `static`.
+    /// `dynamic`, `realtime` or `static`. The answer of `QueueStatus` says `static` for
+    /// a `realtime` member.
     pub membership: Option<String>,
     /// The queue calls the members with a lower penalty first.
     pub penalty: Option<u32>,
@@ -557,6 +635,34 @@ impl Event {
             "QueueMemberPenalty" => Self::QueueMemberPenalty(QueueMember::parse(message)?),
             "QueueMemberRinginuse" => Self::QueueMemberRinginuse(QueueMember::parse(message)?),
             "QueueMemberStatus" => Self::QueueMemberStatus(QueueMember::parse(message)?),
+            "QueueParams" => Self::QueueParams(QueueParams::parse(message)?),
+            "QueueSummary" => Self::QueueSummary(QueueSummary::parse(message)?),
+            "QueueEntry" => Self::QueueEntry(QueueEntry::parse(message)?),
+            "AgentLogin" => Self::AgentLogin(AgentLogin::parse(message)?),
+            "AgentLogoff" => Self::AgentLogoff(AgentLogoff::parse(message)?),
+            "Newexten" => Self::Newexten(Newexten::parse(message)?),
+            "NewAccountCode" => Self::NewAccountCode(NewAccountCode::parse(message)?),
+            "HangupRequest" => Self::HangupRequest(HangupRequest::parse(message)?),
+            "Rename" => Self::Rename(Rename::parse(message)?),
+            "VarSet" => Self::VarSet(VarSet::parse(message)?),
+            "MusicOnHoldStart" => Self::MusicOnHoldStart(MusicOnHoldStart::parse(message)?),
+            "ChannelTalkingStop" => Self::ChannelTalkingStop(ChannelTalkingStop::parse(message)?),
+            "CoreShowChannel" => Self::CoreShowChannel(CoreShowChannel::parse(message)?),
+            "PeerStatus" => Self::PeerStatus(PeerStatus::parse(message)?),
+            "ContactStatus" => Self::ContactStatus(ContactStatus::parse(message)?),
+            "DeviceStateChange" => Self::DeviceStateChange(DeviceStateChange::parse(message)?),
+            "ExtensionStatus" => Self::ExtensionStatus(ExtensionStatus::parse(message)?),
+            "UserEvent" => Self::UserEvent(UserEvent::parse(message)?),
+            "NewCallerid" => Self::NewCallerid(ChannelEvent::parse(message)?),
+            "MusicOnHoldStop" => Self::MusicOnHoldStop(ChannelEvent::parse(message)?),
+            "ChannelTalkingStart" => Self::ChannelTalkingStart(ChannelEvent::parse(message)?),
+            "QueueMember" => Self::QueueMember(QueueMember::parse_listed(message)?),
+            "SoftHangupRequest" => Self::SoftHangupRequest(HangupRequest::parse(message)?),
+            "DTMFBegin" => Self::DTMFBegin(Dtmf::parse(message)?),
+            "DTMFEnd" => Self::DTMFEnd(Dtmf::parse(message)?),
+            "Pickup" => Self::Pickup(Box::new(Pickup::parse(message)?)),
+            "FullyBooted" => Self::FullyBooted(FullyBooted::parse(message)),
+            "Shutdown" => Self::Shutdown(Shutdown::parse(message)),
             _ => return None,
         };
         Some(event)
@@ -587,6 +693,7 @@ impl Channel {
             context: text("Context"),
             extension: text("Exten"),
             priority: get("Priority").and_then(|value| value.parse().ok()),
+            tenant_id: text("Tenantid"),
             variables: message
                 .get_all_prefixed(prefix, "ChanVariable")
                 .filter_map(variable)
@@ -665,6 +772,15 @@ impl AgentCall {
 
 impl QueueMember {
     fn parse(message: &AmiMessage) -> Option<Self> {
+        Self::parse_with(message, "Interface", "MemberName")
+    }
+
+    /// In the answer of `QueueStatus`, which has two other headers.
+    fn parse_listed(message: &AmiMessage) -> Option<Self> {
+        Self::parse_with(message, "Location", "Name")
+    }
+
+    fn parse_with(message: &AmiMessage, interface: &str, member_name: &str) -> Option<Self> {
         let time = |name| {
             let seconds = number(message, name).filter(|seconds| *seconds != 0)?;
             SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(seconds))
@@ -676,8 +792,8 @@ impl QueueMember {
         };
         Some(Self {
             queue: text(message, "Queue")?,
-            interface: text(message, "Interface")?,
-            member_name: text(message, "MemberName"),
+            interface: text(message, interface)?,
+            member_name: text(message, member_name),
             state_interface: text(message, "StateInterface"),
             membership: text(message, "Membership"),
             penalty: number(message, "Penalty"),
@@ -740,12 +856,12 @@ fn number<T: FromStr>(message: &AmiMessage, name: &str) -> Option<T> {
 mod tests {
     use super::*;
 
-    fn event(text: &str) -> Event {
+    pub(super) fn event(text: &str) -> Event {
         Event::from(&AmiMessage::parse(&text.replace('\n', "\r\n")))
     }
 
     /// The headers of a channel, as the server sends them.
-    fn channel(prefix: &str, id: &str) -> String {
+    pub(super) fn channel(prefix: &str, id: &str) -> String {
         [
             format!("Channel: PJSIP/{id}").as_str(),
             "ChannelState: 6",
@@ -761,6 +877,7 @@ mod tests {
             "Priority: 1",
             format!("Uniqueid: {id}").as_str(),
             "Linkedid: 1.0",
+            "Tenantid: acme",
             "ChanVariable: A=1=2",
             "ChanVariable: B=",
         ]
@@ -791,6 +908,7 @@ mod tests {
             context: some("default"),
             extension: some("200"),
             priority: Some(1),
+            tenant_id: some("acme"),
             variables: vec![pair("A", "1=2"), pair("B", "")],
         };
         assert_eq!(event.channel, expected);
@@ -975,7 +1093,8 @@ ChanVariable: FOO={\"a\":\"b\\c\"}
     #[test]
     fn test_each_event_has_the_variant_with_its_name() {
         let text = format!(
-            "{}{}{}{}{}{}Queue: a\nInterface: b\nBridgeUniqueid: c\nToBridgeUniqueid: d\n\
+            "{}{}{}{}{}{}Newname: c\nVariable: d\nAgent: 1\nPeer: e\nAOR: f\nDevice: g\n\
+             UserEvent: h\nLocation: i\nQueue: a\nInterface: b\nBridgeUniqueid: c\nToBridgeUniqueid: d\n\
              FromBridgeUniqueid: e\nResponse: Success\n\n",
             channel("", "1"),
             channel("Dest", "2"),
@@ -989,7 +1108,11 @@ ChanVariable: FOO={\"a\":\"b\\c\"}
              BridgeLeave BlindTransfer AttendedTransfer QueueCallerJoin QueueCallerLeave \
              QueueCallerAbandon AgentCalled AgentConnect AgentComplete AgentRingNoAnswer AgentDump \
              QueueMemberAdded QueueMemberRemoved QueueMemberPause QueueMemberPenalty \
-             QueueMemberRinginuse QueueMemberStatus";
+             QueueMemberRinginuse QueueMemberStatus QueueParams QueueMember QueueEntry QueueSummary \
+             AgentLogin AgentLogoff Newexten NewCallerid NewAccountCode HangupRequest \
+             SoftHangupRequest Rename VarSet DTMFBegin DTMFEnd MusicOnHoldStart MusicOnHoldStop \
+             ChannelTalkingStart ChannelTalkingStop Pickup CoreShowChannel PeerStatus ContactStatus \
+             DeviceStateChange ExtensionStatus FullyBooted Shutdown UserEvent";
         for name in names.split_whitespace() {
             let debug = format!("{:?}", event(&format!("Event: {name}\n{text}")));
             assert_eq!(debug.split('(').next(), Some(name));
@@ -1091,7 +1214,7 @@ ChanVariable: FOO={\"a\":\"b\\c\"}
     fn test_event_without_a_type_or_a_needed_header_is_other() {
         for text in [
             "\n",
-            "Event: FullyBooted\nStatus: Fully Booted\n\n",
+            "Event: LocalBridge\nLocalOptimization: No\n\n",
             "Event: Hangup\nChannel: PJSIP/1\n\n",
             "Event: AgentConnect\nQueue: sales\n\n",
             "Event: OriginateResponse\nResponse: Success\n\n",
