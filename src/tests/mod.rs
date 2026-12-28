@@ -3,6 +3,7 @@
 use crate::connection::*;
 use crate::manager::LOGIN_ID;
 use crate::*;
+use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -21,6 +22,11 @@ mod login;
 mod streams;
 mod tasks;
 mod types;
+
+/// What the parser finds in a message.
+fn fields(block: &str) -> Value {
+    Value::Object(AmiMessage::parse(block).fields())
+}
 
 fn serialize_ami_action(action: &AmiAction) -> Result<String, AmiError> {
     let (message, _) = ActionRequest::from(action.clone()).serialize()?;
@@ -135,4 +141,25 @@ pub(crate) async fn serve_actions(
     let mut server = BufReader::new(listener.accept().await.unwrap().0);
     let actions = answer_actions(&mut server, count, respond).await;
     (actions, server)
+}
+
+#[test]
+fn test_every_log_call_has_a_fixed_target() {
+    fn check(folder: &std::path::Path) {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                check(&path);
+            } else if !path.ends_with("resilient.rs") {
+                let code = std::fs::read_to_string(&path).unwrap();
+                for level in ["trace", "debug", "info", "warn", "error"] {
+                    for call in code.split(&format!("log::{level}!(")).skip(1) {
+                        let has_target = call.trim_start().starts_with("target: LOG_TARGET");
+                        assert!(has_target, "{level} in {path:?}");
+                    }
+                }
+            }
+        }
+    }
+    check(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
 }

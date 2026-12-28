@@ -31,8 +31,8 @@ fn test_serialize_command_action() {
 #[test]
 fn test_deserialize_ami_response() {
     let raw = "Response: Success\r\nActionID: 123\r\nMessage: Authentication accepted\r\n\r\n";
-    let parsed = parse_ami_protocol_message(raw).unwrap();
-    let resp: AmiResponse = serde_json::from_value(parsed[0].clone()).unwrap();
+    let parsed = fields(raw);
+    let resp: AmiResponse = serde_json::from_value(parsed).unwrap();
     assert_eq!(resp.response, "Success");
     assert_eq!(resp.action_id.as_deref(), Some("123"));
     assert_eq!(resp.message.as_deref(), Some("Authentication accepted"));
@@ -41,10 +41,9 @@ fn test_deserialize_ami_response() {
 #[test]
 fn test_parse_command_response_multi_output() {
     let raw = "Response: Success\r\nActionID: cmd-1\r\nOutput: Context:  demo\r\nOutput:   => 1.   NoOp(Test)\r\nOutput:   => 2.   Goto(default,s,1)\r\nOutput: -= 2 extensions (2 priorities) in 1 context. =-\r\n\r\n";
-    let parsed = parse_ami_protocol_message(raw).unwrap();
-    assert_eq!(parsed.len(), 1);
+    let parsed = fields(raw);
 
-    let resp: AmiResponse = serde_json::from_value(parsed[0].clone()).unwrap();
+    let resp: AmiResponse = serde_json::from_value(parsed).unwrap();
     assert_eq!(resp.response, "Success");
     assert_eq!(resp.action_id.as_deref(), Some("cmd-1"));
     assert!(resp.command_output.is_some());
@@ -60,8 +59,8 @@ fn test_parse_command_response_multi_output() {
 #[test]
 fn test_parse_command_response_single_output() {
     let raw = "Response: Success\r\nActionID: cmd-2\r\nOutput: Channel\r\n\r\n";
-    let parsed = parse_ami_protocol_message(raw).unwrap();
-    let resp: AmiResponse = serde_json::from_value(parsed[0].clone()).unwrap();
+    let parsed = fields(raw);
+    let resp: AmiResponse = serde_json::from_value(parsed).unwrap();
 
     let output = resp.command_output.unwrap();
     assert_eq!(output.len(), 1);
@@ -71,8 +70,8 @@ fn test_parse_command_response_single_output() {
 #[test]
 fn test_fields_output_backwards_compat() {
     let raw = "Response: Success\r\nActionID: cmd-3\r\nOutput: Line 1\r\nOutput: Line 2\r\nOutput: Line 3\r\n\r\n";
-    let parsed = parse_ami_protocol_message(raw).unwrap();
-    let resp: AmiResponse = serde_json::from_value(parsed[0].clone()).unwrap();
+    let parsed = fields(raw);
+    let resp: AmiResponse = serde_json::from_value(parsed).unwrap();
 
     // command_output has all lines
     assert_eq!(resp.command_output.as_ref().unwrap().len(), 3);
@@ -86,8 +85,8 @@ fn test_fields_output_backwards_compat() {
 #[test]
 fn test_deserialize_newchannel_event() {
     let raw = "Event: Newchannel\r\nChannel: SIP/100-00000001\r\nUniqueid: 1234\r\nChannelState: 4\r\nChannelStateDesc: Ring\r\nCallerIDNum: 100\r\nCallerIDName: Alice\r\n\r\n";
-    let parsed = parse_ami_protocol_message(raw).unwrap();
-    let event: AmiEvent = serde_json::from_value(parsed[0].clone()).unwrap();
+    let parsed = fields(raw);
+    let event: AmiEvent = serde_json::from_value(parsed).unwrap();
     match event {
         AmiEvent::Newchannel(data) => {
             assert_eq!(data.channel, "SIP/100-00000001");
@@ -104,8 +103,8 @@ fn test_deserialize_newchannel_event() {
 #[test]
 fn test_deserialize_hangup_event() {
     let raw = "Event: Hangup\r\nChannel: SIP/100-00000001\r\nUniqueid: 1234\r\nCause: 16\r\nCause-txt: Normal Clearing\r\n\r\n";
-    let parsed = parse_ami_protocol_message(raw).unwrap();
-    let event: AmiEvent = serde_json::from_value(parsed[0].clone()).unwrap();
+    let parsed = fields(raw);
+    let event: AmiEvent = serde_json::from_value(parsed).unwrap();
     match event {
         AmiEvent::Hangup(data) => {
             assert_eq!(data.channel, "SIP/100-00000001");
@@ -120,8 +119,8 @@ fn test_deserialize_hangup_event() {
 #[test]
 fn test_deserialize_peerstatus_event() {
     let raw = "Event: PeerStatus\r\nPeer: SIP/100\r\nPeerStatus: Registered\r\n\r\n";
-    let parsed = parse_ami_protocol_message(raw).unwrap();
-    let event: AmiEvent = serde_json::from_value(parsed[0].clone()).unwrap();
+    let parsed = fields(raw);
+    let event: AmiEvent = serde_json::from_value(parsed).unwrap();
     match event {
         AmiEvent::PeerStatus(data) => {
             assert_eq!(data.peer, "SIP/100");
@@ -134,8 +133,8 @@ fn test_deserialize_peerstatus_event() {
 #[test]
 fn test_deserialize_unknown_event() {
     let raw = "Event: FooBar\r\nSomeField: Value\r\n\r\n";
-    let parsed = parse_ami_protocol_message(raw).unwrap();
-    let event: AmiEvent = serde_json::from_value(parsed[0].clone()).unwrap();
+    let parsed = fields(raw);
+    let event: AmiEvent = serde_json::from_value(parsed).unwrap();
     match event {
         AmiEvent::UnknownEvent { event_type, fields } => {
             assert_eq!(event_type, "FooBar");
@@ -143,35 +142,6 @@ fn test_deserialize_unknown_event() {
         }
         _ => panic!("Expected AmiEvent::UnknownEvent"),
     }
-}
-
-#[tokio::test]
-async fn test_manager_options_clone() {
-    let opts = ManagerOptions {
-        port: 5038,
-        host: "localhost".to_string(),
-        username: "admin".to_string(),
-        password: "pwd".to_string(),
-        events: true,
-    };
-    let opts2 = opts.clone();
-    assert_eq!(opts.port, opts2.port);
-    assert_eq!(opts.host, opts2.host);
-    assert_eq!(opts.username, opts2.username);
-    assert_eq!(opts.password, opts2.password);
-    assert_eq!(opts.events, opts2.events);
-}
-
-#[tokio::test]
-async fn test_manager_options_default() {
-    let opts = ManagerOptions {
-        port: 5038,
-        host: "localhost".to_string(),
-        username: "admin".to_string(),
-        password: "pwd".to_string(),
-        events: true,
-    };
-    assert!(opts.events);
 }
 
 #[test]
@@ -216,64 +186,6 @@ fn test_unknown_event_serialization_roundtrip() {
         }
         _ => panic!(
             "Expected AmiEvent::UnknownEvent after deserialization, got {:?}",
-            deserialized
-        ),
-    }
-}
-
-#[test]
-fn test_unknown_event_kafka_scenario() {
-    // Simulate the exact scenario from the bug report:
-    // Library creates UnknownEvent -> Serialize to Kafka -> Deserialize from Kafka
-
-    // 1. Library creates UnknownEvent when receiving an event from Asterisk
-    let mut fields = HashMap::new();
-    fields.insert("Event".to_string(), "ContactStatus".to_string());
-    fields.insert("AOR".to_string(), "1000021005".to_string());
-    fields.insert("ContactStatus".to_string(), "Removed".to_string());
-    fields.insert(
-        "URI".to_string(),
-        "sip:1000021005@10.0.0.1:5060".to_string(),
-    );
-
-    let original = AmiEvent::UnknownEvent {
-        event_type: "ContactStatus".to_string(),
-        fields: fields.clone(),
-    };
-
-    // 2. Serialize (e.g., to send via Kafka)
-    let json = serde_json::to_string(&original).unwrap();
-
-    // 3. Deserialize (e.g., consumer receives from Kafka)
-    let deserialized: AmiEvent = serde_json::from_str(&json).unwrap();
-
-    // 4. Verify all data is preserved
-    match deserialized {
-        AmiEvent::UnknownEvent {
-            event_type,
-            fields: deserialized_fields,
-        } => {
-            assert_eq!(event_type, "ContactStatus");
-            assert_eq!(
-                deserialized_fields.get("AOR"),
-                Some(&"1000021005".to_string())
-            );
-            assert_eq!(
-                deserialized_fields.get("ContactStatus"),
-                Some(&"Removed".to_string())
-            );
-            assert_eq!(
-                deserialized_fields.get("URI"),
-                Some(&"sip:1000021005@10.0.0.1:5060".to_string())
-            );
-            // The Event field should also be preserved in fields
-            assert_eq!(
-                deserialized_fields.get("Event"),
-                Some(&"ContactStatus".to_string())
-            );
-        }
-        _ => panic!(
-            "Expected UnknownEvent with ContactStatus, got {:?}",
             deserialized
         ),
     }

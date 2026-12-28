@@ -1,5 +1,6 @@
 use crate::{AmiError, AmiEvent};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 #[cfg(feature = "docs")]
 use utoipa::ToSchema;
 
@@ -72,17 +73,44 @@ impl AmiMessage {
     /// [`events::Event`](crate::events::Event) has types for more events, and its
     /// conversion never fails.
     pub fn event(&self) -> Result<AmiEvent, AmiError> {
-        // The current events do not have an empty header at the end.
+        Ok(AmiEvent::from_fields(self.fields())?)
+    }
+
+    /// The headers as [`AmiEvent`] and [`AmiResponse`](crate::AmiResponse) have them:
+    /// without the spaces around, with the values of a repeated one in an array, and
+    /// without an empty one at the end.
+    pub(crate) fn fields(&self) -> Map<String, Value> {
         let headers = match self.0.split_last() {
             Some(((_, value), rest)) if value.trim().is_empty() => rest,
             _ => &self.0,
         };
-        let fields = headers
-            .iter()
-            .map(|(name, value)| (name.trim().to_string(), value.trim().into()));
-        // Keeps the last value of the repeated ones.
-        let fields = serde_json::Value::Object(fields.collect());
-        Ok(AmiEvent::deserialize(fields)?)
+        Self::group(headers)
+    }
+
+    /// The [`fields`](Self::fields) of a message that was read from `block`. An empty
+    /// header stays if another line follows it, which only the block tells.
+    pub(crate) fn fields_of(&self, block: &str) -> Map<String, Value> {
+        let last_line = block.lines().rev().find(|line| !line.trim().is_empty());
+        if last_line.is_some_and(|line| line.contains(": ")) {
+            self.fields()
+        } else {
+            Self::group(&self.0)
+        }
+    }
+
+    fn group(headers: &[(String, String)]) -> Map<String, Value> {
+        let mut fields = Map::new();
+        for (name, value) in headers {
+            let value = Value::from(value.trim());
+            match fields.get_mut(name.trim()) {
+                None => {
+                    fields.insert(name.trim().to_string(), value);
+                }
+                Some(Value::Array(values)) => values.push(value),
+                Some(first) => *first = Value::Array(vec![first.take(), value]),
+            }
+        }
+        fields
     }
 }
 
@@ -128,7 +156,6 @@ pub enum Update {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::connection::parse_ami_protocol_message;
     use serde_json::json;
 
     const BLOCK: &str = "Event: Newchannel\r\nChannel: PJSIP/1\r\nChanVariable: A=1: x\r\n\
@@ -171,30 +198,38 @@ mod tests {
     }
 
     #[test]
-    fn test_message_converts_to_the_same_event() {
-        for block in [
-            "Event: Newchannel\r\nChannel: 1\r\nCallerIDName: \r\nUniqueid: 1\r\n\r\n",
-            "Event: Hangup\r\nChannel: PJSIP/1\r\nUniqueid: 1\r\nCause: 16\r\n\r\n",
-            "Event: QueueParams\r\nX: 1\r\nX: 2\r\nY:  spaces  \r\n\r\n",
-            // An empty value at the end, and lines that are not a header.
-            "Event: Hangup\r\nChannel: 1\r\nUniqueid: 1\r\nCause: \r\n\r\n",
-            "Event: E\r\nV: a\r\nhttp://b\r\nV:2\r\n K : v\r\nX: \r\nX: \r\n\r\n",
+    fn test_fields_have_the_values_that_events_and_responses_use() {
+        for (block, expected) in [
+            // Only the empty one at the end is left out.
+            (
+                BLOCK,
+                json!({"Event": "Newchannel", "Channel": "PJSIP/1", "Uniqueid": "1.1",
+                "ChanVariable": ["A=1: x", "B= 2"], "CallerIDName": ""}),
+            ),
+            ("X: \r\nX: \r\n\r\n", json!({"X": ""})),
+            (
+                "X: 1\r\nX: 2\r\nX: 3\r\n\r\n",
+                json!({"X": ["1", "2", "3"]}),
+            ),
+            // Lines that are not a header, and spaces around a name.
+            (
+                "V: a\r\nhttp://b\r\nV:2\r\n K : v\r\n\r\n",
+                json!({"V": "a", "K": "v"}),
+            ),
+            ("\r\n", json!({})),
         ] {
-            let value = parse_ami_protocol_message(block).unwrap().remove(0);
-            let expected: AmiEvent = serde_json::from_value(value).unwrap();
-            let event = AmiMessage::parse(block).event().unwrap();
-            assert_eq!(
-                serde_json::to_value(event).unwrap(),
-                serde_json::to_value(expected).unwrap()
-            );
+            let fields = Value::Object(AmiMessage::parse(block).fields());
+            assert_eq!(fields, expected, "{block:?}");
         }
-        for block in [
-            "Event: Hangup\r\n\r\n",
-            "Event: Hangup\r\nChannel: 1\r\nUniqueid:1\r\n\r\n",
-        ] {
-            let incomplete = AmiMessage::parse(block).event();
-            assert!(matches!(incomplete, Err(AmiError::SerdeJson(_))));
-        }
+    }
+
+    #[test]
+    fn test_message_converts_to_an_event() {
+        let event = AmiMessage::parse(BLOCK).event().unwrap();
+        assert!(matches!(event, AmiEvent::Newchannel(data)
+            if data.other["ChanVariable"] == "B= 2" && !data.other.contains_key("AppData")));
+        let incomplete = AmiMessage::parse("Event: Hangup\r\nChannel: 1\r\n\r\n").event();
+        assert!(matches!(incomplete, Err(AmiError::SerdeJson(_))));
     }
 
     #[test]

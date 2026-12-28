@@ -43,68 +43,57 @@ async fn test_heartbeat_and_watchdog_tokens() {
     }
 }
 
-#[tokio::test]
-async fn test_heartbeat_interval_respected() {
-    // Use tokio time control to test heartbeat scheduling
-    tokio::time::pause();
-
-    let manager = Manager::new();
-
-    // Start heartbeat with a short interval
-    let _ = manager.start_heartbeat_with_interval(2).await;
-
-    // Advance time less than interval: no ticks yet
-    tokio::time::advance(Duration::from_secs(1)).await;
-    {
-        let inner = manager.inner.lock().await;
-        // Token should be set
-        assert!(inner.heartbeat_token.is_some());
-    }
-
-    // Advance time to trigger at least one tick
-    tokio::time::advance(Duration::from_secs(2)).await;
-
-    // There's no direct public hook for verifying pings were sent without mocking
-    // but we can assert that the heartbeat task remains active and didn't panic.
-    // Ensure token still exists
-    {
-        let inner = manager.inner.lock().await;
-        assert!(inner.heartbeat_token.is_some());
-    }
-
-    // Clean up
-    let _ = manager.disconnect().await;
+/// Counts the pings that a server gets in 2.5 seconds.
+async fn count_pings(manager: &Manager, server: TcpStream) -> usize {
+    let mut server = BufReader::new(server);
+    let mut pings = 0;
+    let answer = async {
+        let mut id = String::new();
+        let mut line = String::new();
+        while server.read_line(&mut line).await.unwrap() > 0 {
+            if let Some(value) = line.strip_prefix("ActionID: ") {
+                id = value.trim().to_string();
+            } else if line == "\r\n" {
+                pings += 1;
+                let pong = format!("Response: Success\r\nActionID: {id}\r\n\r\n");
+                server.write_all(pong.as_bytes()).await.unwrap();
+            }
+            line.clear();
+        }
+    };
+    let _ = timeout(Duration::from_millis(2500), answer).await;
+    assert!(manager.is_authenticated().await);
+    pings
 }
 
 #[tokio::test]
-async fn test_watchdog_interval_configuration() {
-    // Test that watchdog can be started with different intervals
+async fn test_heartbeat_pings_at_its_interval() {
+    let (manager, server) = connect_to_fake_server().await;
+    manager.start_heartbeat_with_interval(1).await.unwrap();
+    // At once, and after one and two seconds, but a slow machine may miss the last.
+    let pings = count_pings(&manager, server).await;
+    assert!((2..=3).contains(&pings), "{pings}");
+}
+
+#[tokio::test]
+async fn test_second_heartbeat_replaces_the_first() {
+    let (manager, server) = connect_to_fake_server().await;
+    manager.start_heartbeat_with_interval(1).await.unwrap();
+    manager.start_heartbeat_with_interval(60).await.unwrap();
+    assert_eq!(count_pings(&manager, server).await, 1);
+}
+
+#[tokio::test]
+async fn test_second_watchdog_replaces_the_first() {
     let manager = Manager::new();
-
-    let opts = ManagerOptions {
-        port: 5038,
-        host: "127.0.0.1".to_string(),
-        username: "test".to_string(),
-        password: "test".to_string(),
-        events: true,
-    };
-
-    // Test default interval (backward compatibility)
-    let _ = manager.start_watchdog(opts.clone()).await;
-    {
-        let inner = manager.inner.lock().await;
-        assert!(inner.watchdog_token.is_some());
-    }
-
-    // Test custom interval
-    let _ = manager.start_watchdog_with_interval(opts.clone(), 5).await;
-    {
-        let inner = manager.inner.lock().await;
-        assert!(inner.watchdog_token.is_some());
-    }
-
-    // Clean up
-    let _ = manager.disconnect().await;
+    let (first, first_options) = fake_server().await;
+    let (second, second_options) = fake_server().await;
+    manager.start_watchdog(first_options).await.unwrap();
+    manager.start_watchdog(second_options).await.unwrap();
+    let login = timeout(Duration::from_secs(5), accept_login(&second)).await;
+    let _server = login.unwrap();
+    let other = timeout(Duration::from_millis(1500), first.accept()).await;
+    assert!(other.is_err(), "the first watchdog still connects");
 }
 
 #[tokio::test]

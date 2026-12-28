@@ -1,5 +1,6 @@
+use serde::de::Error;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::Value;
+use serde_json::{from_value, Map, Value};
 use std::collections::HashMap;
 #[cfg(feature = "docs")]
 use utoipa::ToSchema;
@@ -81,62 +82,42 @@ impl<'de> Deserialize<'de> for AmiEvent {
     where
         D: Deserializer<'de>,
     {
-        let mut value = serde_json::Value::deserialize(deserializer)?;
+        match Value::deserialize(deserializer)? {
+            Value::Object(fields) => Self::from_fields(fields).map_err(D::Error::custom),
+            _ => Err(D::Error::custom("AmiEvent: Expected a JSON object/map")),
+        }
+    }
+}
 
-        // The parser collects repeated headers in an array, but event fields hold
-        // a single string: keep the last value.
-        for field in value
-            .as_object_mut()
-            .into_iter()
-            .flat_map(|m| m.values_mut())
-        {
+impl AmiEvent {
+    pub(crate) fn from_fields(mut fields: Map<String, Value>) -> Result<Self, serde_json::Error> {
+        // An event holds a single string for each header: keep the last value.
+        for field in fields.values_mut() {
             if let Value::Array(values) = field {
                 *field = values.pop().unwrap_or_default();
             }
         }
 
-        let map_obj = value
-            .as_object()
-            .ok_or_else(|| serde::de::Error::custom("AmiEvent: Expected a JSON object/map"))?;
-
-        if let Some(event_type_val) = map_obj.get("Event") {
-            let event_type_str = event_type_val.as_str().ok_or_else(|| {
-                serde::de::Error::custom("AmiEvent: 'Event' field is not a string")
-            })?;
-
-            match event_type_str {
-                "Newchannel" => Ok(AmiEvent::Newchannel(
-                    NewchannelEventData::deserialize(value.clone())
-                        .map_err(serde::de::Error::custom)?,
-                )),
-                "Hangup" => Ok(AmiEvent::Hangup(
-                    HangupEventData::deserialize(value.clone())
-                        .map_err(serde::de::Error::custom)?,
-                )),
-                "PeerStatus" => Ok(AmiEvent::PeerStatus(
-                    PeerStatusEventData::deserialize(value.clone())
-                        .map_err(serde::de::Error::custom)?,
-                )),
-                _ => {
-                    let fields: HashMap<String, String> = map_obj
-                        .iter()
-                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                        .collect();
-                    Ok(AmiEvent::UnknownEvent {
-                        event_type: event_type_str.to_string(),
-                        fields,
-                    })
-                }
+        let event_type = match fields.get("Event") {
+            Some(Value::String(event_type)) => event_type.clone(),
+            Some(_) => {
+                let reason = "AmiEvent: 'Event' field is not a string";
+                return Err(serde_json::Error::custom(reason));
             }
-        } else {
-            let fields: HashMap<String, String> = map_obj
-                .iter()
-                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                .collect();
-            Ok(AmiEvent::UnknownEvent {
-                event_type: "UnknownOrMalformed".to_string(),
-                fields,
-            })
+            None => "UnknownOrMalformed".to_string(),
+        };
+        match event_type.as_str() {
+            "Newchannel" => from_value(Value::Object(fields)).map(Self::Newchannel),
+            "Hangup" => from_value(Value::Object(fields)).map(Self::Hangup),
+            "PeerStatus" => from_value(Value::Object(fields)).map(Self::PeerStatus),
+            _ => {
+                let text = |(name, value)| match value {
+                    Value::String(value) => Some((name, value)),
+                    _ => None,
+                };
+                let fields = fields.into_iter().filter_map(text).collect();
+                Ok(Self::UnknownEvent { event_type, fields })
+            }
         }
     }
 }

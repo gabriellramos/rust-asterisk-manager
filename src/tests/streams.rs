@@ -1,61 +1,6 @@
 use super::*;
 
 #[tokio::test]
-async fn test_event_internal_connection_lost() {
-    // 1. Cria um manager vazio, como no teste anterior.
-    let manager = Manager::new();
-
-    // 2. Get the event stream BEFORE sending the event.
-    let mut stream = manager.all_events_stream().await;
-
-    // 3. Send the event internally to simulate a disconnection.
-    //    This part works again because of `pub(crate)`.
-    {
-        let inner = manager.inner.lock().await;
-        let _ = inner
-            .event_broadcaster
-            .send(AmiEvent::InternalConnectionLost {
-                error: "simulated".to_string(),
-            });
-    }
-
-    // 4. Verifica se o evento foi recebido corretamente pelo stream.
-    let ev = stream.next().await.unwrap().unwrap();
-    match ev {
-        AmiEvent::InternalConnectionLost { error } => {
-            assert_eq!(error, "simulated");
-        }
-        _ => panic!("Expected InternalConnectionLost"),
-    }
-}
-
-#[tokio::test]
-async fn test_connection_lost_event_emission() {
-    // Test that synthetic connection lost events are properly emitted
-    let manager = Manager::new();
-    let mut stream = manager.all_events_stream().await;
-
-    // Manually emit a connection lost event
-    {
-        let inner = manager.inner.lock().await;
-        let _ = inner
-            .event_broadcaster
-            .send(AmiEvent::InternalConnectionLost {
-                error: "test connection lost".to_string(),
-            });
-    }
-
-    // Verify the event is received
-    let event = stream.next().await.unwrap().unwrap();
-    match event {
-        AmiEvent::InternalConnectionLost { error } => {
-            assert_eq!(error, "test connection lost");
-        }
-        _ => panic!("Expected InternalConnectionLost event"),
-    }
-}
-
-#[tokio::test]
 async fn test_connection_loss_is_reported_once_and_ignores_older_connections() {
     let manager = Manager::new();
     let (write_tx, _write_rx) = mpsc::channel(1);

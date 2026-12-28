@@ -1,19 +1,16 @@
 use super::*;
 
 #[tokio::test]
-async fn test_manager_new_and_auth_flag() {
-    // A criação de `opts` não é mais necessária para este teste.
-    let manager = Manager::new(); // Manager::new() agora não tem argumentos.
+async fn test_manager_is_authenticated_only_while_connected() {
+    let (listener, options) = fake_server().await;
+    let mut manager = Manager::new();
     assert!(!manager.is_authenticated().await);
-}
-
-#[tokio::test]
-async fn test_manager_new_with_buffer() {
-    let manager = Manager::new_with_buffer(512);
+    let (login, _server) =
+        tokio::join!(manager.connect_and_login(options), accept_login(&listener));
+    login.unwrap();
+    assert!(manager.is_authenticated().await);
+    manager.disconnect().await.unwrap();
     assert!(!manager.is_authenticated().await);
-
-    // Test that the buffer size is respected by checking we can create the stream
-    let _stream = manager.all_events_stream().await;
 }
 
 #[tokio::test]
