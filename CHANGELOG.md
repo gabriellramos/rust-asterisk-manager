@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
--   Types in `events` for the state of the queues (`QueueParams`, `QueueMember`, `QueueEntry` and `QueueSummary`), and for 23 more events of channels, agents, devices and the server. An event that was `Other` can now have its own type. ([#79](https://github.com/gabriellramos/rust-asterisk-manager/issues/79))
+-   Types in `events` for the state of the queues (`QueueParams`, `QueueMember`, `QueueEntry` and `QueueSummary`), and for 24 more events of channels, agents, devices and the server. An event that was `Other` can now have its own type. ([#79](https://github.com/gabriellramos/rust-asterisk-manager/issues/79))
 -   `events::Channel` has the `tenant_id` of the channel, for a server that several customers share. ([#79](https://github.com/gabriellramos/rust-asterisk-manager/issues/79))
 
 ### Changed
