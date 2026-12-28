@@ -32,7 +32,7 @@ pub struct ContactStatus {
     pub status: Option<String>,
     /// The PJSIP endpoint.
     pub endpoint: Option<String>,
-    /// How long the device took to answer.
+    /// How long the device took to answer, if the server measured it.
     pub round_trip: Option<Duration>,
 }
 
@@ -56,7 +56,8 @@ pub struct ExtensionStatus {
     pub context: Option<String>,
     /// The devices that it depends on, such as `PJSIP/100`.
     pub hint: Option<String>,
-    /// The number of the state: 0 is idle, 1 is in use, 8 is ringing, -1 is removed.
+    /// The number of the state: 0 is idle, 1 is in use, 8 is ringing. It is
+    /// negative if the extension or its hint was removed.
     pub status: Option<i32>,
     /// Such as `Idle`, `InUse` or `Ringing`.
     pub status_description: Option<String>,
@@ -112,7 +113,10 @@ impl ContactStatus {
             uri: text(message, "URI"),
             status: text(message, "ContactStatus"),
             endpoint: text(message, "EndpointName"),
-            round_trip: number(message, "RoundtripUsec").map(Duration::from_micros),
+            // The server sends 0 if it did not measure.
+            round_trip: number(message, "RoundtripUsec")
+                .filter(|time| *time > 0)
+                .map(Duration::from_micros),
         })
     }
 }

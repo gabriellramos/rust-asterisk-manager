@@ -159,7 +159,9 @@ fn test_channel_events_have_their_headers() {
     assert_eq!(account.old_account_code, some("acme"));
     let request = parse!(HangupRequest, format!("{caller}Cause: 16\n"));
     assert_eq!(request.cause, Some(16));
-    assert_eq!(parse!(SoftHangupRequest, caller).cause, None);
+    // Here the server sends its own flag, which is not a Q.850 cause.
+    let soft = parse!(SoftHangupRequest, format!("{caller}Cause: 32\n"));
+    assert_eq!(soft.cause, None);
 
     let renamed = parse!(
         Rename,
@@ -263,6 +265,11 @@ fn test_agent_and_device_events_have_their_headers() {
         (some("Reachable"), some("one"))
     );
     assert_eq!(contact.round_trip, Some(Duration::from_micros(1500)));
+    let removed = parse!(
+        ContactStatus,
+        "ContactStatus: Removed\nAOR: 1\nRoundtripUsec: 0\n"
+    );
+    assert_eq!(removed.round_trip, None);
 
     let device = parse!(DeviceStateChange, "Device: PJSIP/1\nState: INUSE\n");
     assert_eq!(

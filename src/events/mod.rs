@@ -170,7 +170,8 @@ pub enum Event {
     DeviceStateChange(DeviceStateChange),
     /// The state of an extension that has a hint changed.
     ExtensionStatus(ExtensionStatus),
-    /// The server is ready. It is the first event after a login.
+    /// The server is ready. It also comes after a login, if the server is ready then and
+    /// the user can read the `system` events.
     FullyBooted(FullyBooted),
     /// The server is stopping.
     Shutdown(Shutdown),
@@ -487,7 +488,8 @@ pub struct QueueMember {
     /// The device whose state says if the member is available. The server sends the
     /// interface if there is no other.
     pub state_interface: Option<String>,
-    /// `dynamic`, `realtime` or `static`.
+    /// `dynamic`, `realtime` or `static`. The answer of `QueueStatus` says `static` for
+    /// a `realtime` member.
     pub membership: Option<String>,
     /// The queue calls the members with a lower penalty first.
     pub penalty: Option<u32>,

@@ -62,9 +62,10 @@ pub struct QueueParams {
 pub struct QueueSummary {
     /// The name of the queue.
     pub queue: String,
-    /// How many members can receive calls or are paused.
+    /// How many members have a device that works, also if they are paused or busy.
     pub logged_in: Option<u32>,
-    /// How many members can receive a call now.
+    /// How many members have an idle device and are not paused. Some may still be in
+    /// their wrap-up time.
     pub available: Option<u32>,
     /// How many callers are waiting.
     pub callers: Option<u32>,

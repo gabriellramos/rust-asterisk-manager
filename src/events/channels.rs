@@ -32,7 +32,8 @@ pub struct NewAccountCode {
 pub struct HangupRequest {
     /// The channel that will end.
     pub channel: Channel,
-    /// The Q.850 cause, if the request has one.
+    /// The Q.850 cause, if the request has one. A `SoftHangupRequest` never has it: the
+    /// server sends an internal flag there.
     pub cause: Option<u32>,
 }
 
@@ -143,7 +144,7 @@ impl HangupRequest {
     pub(super) fn parse(message: &AmiMessage) -> Option<Self> {
         Some(Self {
             channel: Channel::parse(message, "")?,
-            cause: number(message, "Cause"),
+            cause: number(message, "Cause").filter(|_| message.name() == "HangupRequest"),
         })
     }
 }
