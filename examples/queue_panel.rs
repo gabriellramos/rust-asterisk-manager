@@ -5,130 +5,50 @@
 //!     cargo run --example queue_panel
 //! ```
 //!
-//! It asks for the whole state only after a connection, or when it lost events. The
-//! events keep it correct after that, so it does not have to ask every few seconds. The
-//! exception is `QueueChangePriorityCaller`, which has no event: an application that
-//! sends it has to ask for the queue again.
+//! It does not ask for the state every few seconds: `Live` keeps it from the events, and
+//! asks again only after a connection or a loss.
 //!
 //! The user needs the `agent` class in the `read` option of `manager.conf`.
 
-use asterisk_manager::actions::QueueStatus;
-use asterisk_manager::events::{Event, QueueMember};
+use asterisk_manager::events::QueueMember;
+use asterisk_manager::live::{Change, DeviceState, Live, State};
 use asterisk_manager::resilient::{ResilientBuilder, ResilientOptions};
-use asterisk_manager::{ManagerOptions, Update};
-use std::collections::BTreeMap;
+use asterisk_manager::ManagerOptions;
 use std::env;
 use std::error::Error;
-use std::time::{Duration, Instant};
-use tokio_stream::StreamExt;
+use std::time::Duration;
 
-struct Caller {
-    uniqueid: String,
-    number: Option<String>,
-    since: Instant,
-}
-
-#[derive(Default)]
-struct Queue {
-    /// In the order of the queue.
-    callers: Vec<Caller>,
-    /// By interface, such as `PJSIP/100`.
-    members: BTreeMap<String, QueueMember>,
-}
-
-#[derive(Default)]
-struct Panel {
-    queues: BTreeMap<String, Queue>,
-}
-
-impl Panel {
-    /// An event from just before the answer of `QueueStatus` can arrive after it, so
-    /// each one replaces or removes what it is about, instead of counting.
-    fn apply(&mut self, event: Event) {
-        match event {
-            // The state of a queue starts here, and its members and callers follow.
-            Event::QueueParams(queue) => {
-                self.queues.insert(queue.queue, Queue::default());
-            }
-            Event::QueueEntry(entry) => {
-                let since = Instant::now().checked_sub(entry.wait.unwrap_or_default());
-                let caller = Caller {
-                    uniqueid: entry.uniqueid,
-                    number: entry.caller_id_number,
-                    since: since.unwrap_or_else(Instant::now),
-                };
-                self.enter(entry.queue, entry.position, caller);
-            }
-            Event::QueueCallerJoin(join) => {
-                let caller = Caller {
-                    uniqueid: join.caller.uniqueid,
-                    number: join.caller.caller_id_number,
-                    since: Instant::now(),
-                };
-                self.enter(join.queue, join.position, caller);
-            }
-            // Also comes after an agent answers, and after the caller gives up.
-            Event::QueueCallerLeave(leave) => {
-                let queue = self.queues.entry(leave.queue).or_default();
-                let uniqueid = leave.caller.uniqueid;
-                queue.callers.retain(|caller| caller.uniqueid != uniqueid);
-            }
-            Event::QueueMember(member)
-            | Event::QueueMemberAdded(member)
-            | Event::QueueMemberPause(member)
-            | Event::QueueMemberPenalty(member)
-            | Event::QueueMemberRinginuse(member)
-            | Event::QueueMemberStatus(member) => {
-                let queue = self.queues.entry(member.queue.clone()).or_default();
-                queue.members.insert(member.interface.clone(), member);
-            }
-            Event::QueueMemberRemoved(member) => {
-                let queue = self.queues.entry(member.queue).or_default();
-                queue.members.remove(&member.interface);
-            }
-            _ => {}
-        }
+fn print(state: &State) {
+    // Clears the terminal.
+    print!("\x1b[2J\x1b[H");
+    if !state.is_ready() {
+        println!("(what was known before the connection was lost)");
     }
-
-    fn enter(&mut self, queue: String, position: Option<u32>, mut caller: Caller) {
-        let callers = &mut self.queues.entry(queue).or_default().callers;
-        if let Some(known) = callers.iter().find(|c| c.uniqueid == caller.uniqueid) {
-            caller.since = caller.since.min(known.since);
+    for queue in state.queues() {
+        println!("{}: {} waiting", queue.name, queue.callers.len());
+        for (caller, position) in queue.callers.iter().zip(1..) {
+            let number = caller.caller_id_number.as_deref().unwrap_or("unknown");
+            let wait = caller.since.elapsed().as_secs();
+            println!("  {position}. {number}, for {wait} s");
         }
-        callers.retain(|other| other.uniqueid != caller.uniqueid);
-        let index = position.map_or(callers.len(), |position| position as usize);
-        callers.insert(index.saturating_sub(1).min(callers.len()), caller);
-    }
-
-    fn print(&self) {
-        // Clears the terminal.
-        print!("\x1b[2J\x1b[H");
-        for (name, queue) in &self.queues {
-            println!("{name}: {} waiting", queue.callers.len());
-            for (caller, position) in queue.callers.iter().zip(1..) {
-                let number = caller.number.as_deref().unwrap_or("unknown");
-                let wait = caller.since.elapsed().as_secs();
-                println!("  {position}. {number}, for {wait} s");
-            }
-            for (interface, member) in &queue.members {
-                let name = member.member_name.as_ref().unwrap_or(interface);
-                println!("  - {name}: {}", state(member));
-            }
+        for (interface, member) in &queue.members {
+            let name = member.member_name.as_ref().unwrap_or(interface);
+            println!("  - {name}: {}", describe(member));
         }
     }
 }
 
-fn state(member: &QueueMember) -> String {
+fn describe(member: &QueueMember) -> String {
     if member.paused == Some(true) {
         let reason = member.paused_reason.as_deref().unwrap_or("no reason");
         return format!("paused ({reason})");
     }
-    let state = match member.status {
-        Some(1) => "available",
-        Some(2 | 3 | 7) => "busy",
-        Some(4 | 5) => "unavailable",
-        Some(6) => "ringing",
-        Some(8) => "on hold",
+    let state = match DeviceState::from_number(member.status.unwrap_or_default()) {
+        DeviceState::NotInUse => "available",
+        DeviceState::InUse | DeviceState::Busy | DeviceState::RingInUse => "busy",
+        DeviceState::Unavailable | DeviceState::Invalid => "unavailable",
+        DeviceState::Ringing => "ringing",
+        DeviceState::OnHold => "on hold",
         _ => "unknown",
     };
     state.to_string()
@@ -148,37 +68,20 @@ async fn main() -> Result<(), Box<dyn Error>> {
         ..Default::default()
     };
     let builder = ResilientBuilder::new(options);
-    let (manager, mut updates) = builder.connect_with_messages().await?;
+    let (manager, updates) = builder.connect_with_messages().await?;
+    let mut live = Live::new(manager, updates).queues();
 
-    let mut panel = Panel::default();
-    // Instead of after each event: a busy server has hundreds in a second.
+    // Instead of after each change: a busy server has hundreds in a second.
     let mut refresh = tokio::time::interval(Duration::from_millis(500));
     loop {
-        let update = tokio::select! {
-            _ = refresh.tick() => {
-                panel.print();
-                continue;
-            }
-            Some(update) = updates.next() => update,
-        };
-        match update {
-            Update::Connected | Update::Missed(_) => {
-                panel = Panel::default();
-                // The answer arrives in `updates`, in order with the other events. In
-                // another task, to not stop reading them.
-                let manager = manager.clone();
-                tokio::spawn(async move {
-                    if let Err(error) = manager.send(QueueStatus::new()).await {
-                        eprintln!("cannot read the queues: {error}");
-                    }
-                });
-            }
-            Update::Message(message) => {
-                panel.apply(Event::from(&message));
-            }
-            Update::Disconnected { reason, .. } => eprintln!("disconnected: {reason}"),
-            Update::GaveUp { reason, .. } => return Err(reason.into()),
-            _ => {}
+        tokio::select! {
+            _ = refresh.tick() => print(live.state()),
+            change = live.next() => match change {
+                Some(Change::GaveUp { reason, .. }) => return Err(reason.into()),
+                Some(Change::Refused { message, .. }) => return Err(message.into()),
+                Some(_) => {}
+                None => return Ok(()),
+            },
         }
     }
 }

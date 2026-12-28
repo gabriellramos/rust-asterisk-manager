@@ -122,7 +122,7 @@ pub use dialplan::{
     ShowDialPlan,
 };
 pub use modules::{Module, ModuleCheck, ModuleLoad, ModuleShow};
-pub(crate) use phones::is_digit;
+pub(crate) use phones::{is_digit, is_empty_list};
 pub use phones::{
     Atxfer, BlindTransfer, CancelAtxfer, MuteAudio, MutedAudio, PJSIPShowContacts,
     PJSIPShowEndpoints, PlayDTMF,

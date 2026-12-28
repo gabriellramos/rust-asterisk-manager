@@ -61,6 +61,9 @@ fixes to the documentation do not need it.
 - The author checks each finding before acting on it, and writes a failing test for each
   defect.
 - Review again after a fix that changes the public API or shared code.
+- Another reading looks for what can be simpler: at the end of each issue, and before each
+  version on everything since the last one. After a version is published, the names of its
+  API cannot change.
 - A finding that can happen again becomes a check in CI. If that is not possible, it
   becomes a rule above.
 

@@ -1,4 +1,5 @@
 use crate::actions::{escape, is_digit, SpyMode, RECORDING_ID, TENANT_VARIABLE};
+use crate::events::Channel;
 use crate::{ActionRequest, AmiMessage, EventFilter};
 
 /// One of the customers of a server that several share, each as if it had its own PBX.
@@ -226,12 +227,18 @@ impl Tenant {
             if value.is_empty() || !(is_tenant || is_name || is_channel) {
                 continue;
             }
-            if (is_tenant && value == self.id) || (!is_tenant && self.has_name(value)) {
+            if (is_tenant && value == self.id) || (!is_tenant && self.owns_name(value)) {
                 return Some(true);
             }
             of_others |= is_tenant || NOT_SHARED.contains(&header);
         }
         of_others.then_some(false)
+    }
+
+    /// Whether a channel is of this customer, by its tenant or by its name. The channel of a
+    /// line that the customers share is not, unless it has the tenant.
+    pub fn owns_channel(&self, channel: &Channel) -> bool {
+        channel.tenant_id.as_ref() == Some(&self.id) || self.owns_name(&channel.name)
     }
 
     /// The events of this customer, also its registrations and the pauses of its agents. An
@@ -385,10 +392,14 @@ impl Tenant {
         (!needs_context || name.contains('@')) && self.has_place(name)
     }
 
-    /// Whether a name in an event is of this customer, such as `acme-sales`,
-    /// `PJSIP/acme-100-00000001`, `Local/100@acme-internal-00000001;1` or
-    /// `Queue:acme-sales_avail`. [`EventFilter::with_names`] does the same in the server.
-    fn has_name(&self, name: &str) -> bool {
+    /// Whether a name is of this customer, such as the one of a queue, `acme-sales`, of a
+    /// channel, `PJSIP/acme-100-00000001`, or of the halves of a `Local`,
+    /// `Local/100@acme-internal-00000001;1`.
+    ///
+    /// To keep only its part of a [`State`](crate::live::State), use it with the names of the
+    /// queues and of the phones, and [`owns_channel`](Self::owns_channel) with the channels.
+    // `EventFilter::with_names` does the same in the server.
+    pub fn owns_name(&self, name: &str) -> bool {
         let name = match name.split_once(['/', ':']) {
             Some((kind, rest)) if kind.chars().all(|c| c.is_ascii_alphanumeric()) => rest,
             _ => name,
@@ -431,6 +442,7 @@ fn ends_with_ignore_case(text: &str, end: &str) -> bool {
 mod tests {
     use super::*;
     use crate::actions::*;
+    use crate::events::Event;
     use std::time::Duration;
 
     fn message(headers: &str) -> AmiMessage {
@@ -800,5 +812,24 @@ mod tests {
             let is_owned = acme.owns(&message(headers)) == Some(true);
             assert_eq!(is_received, is_owned, "{headers}");
         }
+    }
+
+    #[test]
+    fn test_channel_is_of_its_tenant_or_of_its_name() {
+        let acme = Tenant::new("acme");
+        for (headers, expected) in [
+            ("Channel: PJSIP/acme-1-01", true),
+            ("Channel: PJSIP/line-01|Tenantid: acme", true),
+            ("Channel: PJSIP/line-01", false),
+            ("Channel: PJSIP/beta-1-01|Tenantid: beta", false),
+        ] {
+            let text = format!("Event: Newchannel\r\n{headers}\r\nUniqueid: 1\r\n\r\n");
+            let event = AmiMessage::parse(&text.replace('|', "\r\n"));
+            let Event::Newchannel(event) = Event::from(&event) else {
+                panic!("no type");
+            };
+            assert_eq!(acme.owns_channel(&event.channel), expected, "{headers}");
+        }
+        assert!(acme.owns_name("acme-sales") && !acme.owns_name("beta-sales"));
     }
 }
