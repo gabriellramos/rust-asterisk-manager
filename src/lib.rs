@@ -97,8 +97,7 @@
 
 #![allow(clippy::result_large_err)]
 
-use serde::de::Deserializer;
-use serde::{Deserialize, Serialize, Serializer};
+use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -106,7 +105,6 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::task::{Context, Poll};
-use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex};
@@ -116,8 +114,6 @@ use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::Stream;
 use tokio_util::sync::CancellationToken;
-#[cfg(feature = "docs")]
-use utoipa::ToSchema;
 use uuid::Uuid;
 
 /// Compiles the complete examples of the README.
@@ -136,6 +132,7 @@ mod request;
 pub mod resilient;
 #[cfg(feature = "tls")]
 mod tls;
+mod types;
 
 pub use filter::EventFilter;
 pub use message::{AmiMessage, Update};
@@ -143,356 +140,10 @@ pub use request::{ActionRequest, SendError};
 use resilient::Backoff;
 #[cfg(feature = "tls")]
 pub use tls::TlsOptions;
-
-#[cfg_attr(feature = "docs", derive(ToSchema))]
-#[derive(Debug, Clone, Serialize)]
-pub struct AmiResponse {
-    #[serde(rename = "Response")]
-    pub response: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[serde(rename = "ActionID")]
-    pub action_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[serde(rename = "Message")]
-    pub message: Option<String>,
-    #[serde(default)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub command_output: Option<Vec<String>>,
-    #[serde(flatten)]
-    #[cfg_attr(feature = "docs", schema(additional_properties = true))]
-    pub fields: HashMap<String, Value>,
-}
-
-impl AmiResponse {
-    fn is_success(&self) -> bool {
-        self.response.eq_ignore_ascii_case("Success")
-    }
-}
-
-impl<'de> Deserialize<'de> for AmiResponse {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let mut map: HashMap<String, Value> = HashMap::deserialize(deserializer)?;
-
-        let response = map
-            .get("Response")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-
-        let action_id = map
-            .get("ActionID")
-            .and_then(|v| v.as_str())
-            .map(String::from);
-
-        let message = map
-            .get("Message")
-            .and_then(|v| v.as_str())
-            .map(String::from);
-
-        let command_output = map.get("Output").and_then(|v| match v {
-            Value::Array(arr) => Some(
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect(),
-            ),
-            Value::String(s) => Some(vec![s.clone()]),
-            _ => None,
-        });
-
-        // Backwards compatibility: keep "Output" as last value String in fields
-        if let Some(Value::Array(arr)) = map.get("Output") {
-            if let Some(last) = arr.last() {
-                map.insert("Output".to_string(), last.clone());
-            }
-        }
-
-        let skip_keys: &[&str] = &["Response", "ActionID", "Message"];
-        let fields: HashMap<String, Value> = map
-            .into_iter()
-            .filter(|(k, _)| !skip_keys.contains(&k.as_str()))
-            .collect();
-
-        Ok(AmiResponse {
-            response,
-            action_id,
-            message,
-            command_output,
-            fields,
-        })
-    }
-}
-
-#[cfg_attr(feature = "docs", derive(ToSchema))]
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(tag = "Action", rename_all = "PascalCase")]
-pub enum AmiAction {
-    Login {
-        username: String,
-        secret: String,
-        #[serde(rename = "Events")]
-        events: Option<String>,
-        #[serde(rename = "ActionID")]
-        action_id: Option<String>,
-    },
-    Logoff {
-        #[serde(rename = "ActionID")]
-        action_id: Option<String>,
-    },
-    Ping {
-        #[serde(rename = "ActionID")]
-        action_id: Option<String>,
-    },
-    Command {
-        command: String,
-        #[serde(rename = "ActionID")]
-        action_id: Option<String>,
-    },
-    Custom {
-        action: String,
-        #[serde(flatten)]
-        params: HashMap<String, String>,
-        #[serde(rename = "ActionID")]
-        action_id: Option<String>,
-    },
-}
-
-impl std::fmt::Debug for AmiAction {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            AmiAction::Login {
-                username,
-                secret: _,
-                events,
-                action_id,
-            } => f
-                .debug_struct("Login")
-                .field("username", username)
-                .field("secret", &"[hidden]")
-                .field("events", events)
-                .field("action_id", action_id)
-                .finish(),
-            AmiAction::Logoff { action_id } => f
-                .debug_struct("Logoff")
-                .field("action_id", action_id)
-                .finish(),
-            AmiAction::Ping { action_id } => f
-                .debug_struct("Ping")
-                .field("action_id", action_id)
-                .finish(),
-            AmiAction::Command { command, action_id } => f
-                .debug_struct("Command")
-                .field("command", command)
-                .field("action_id", action_id)
-                .finish(),
-            AmiAction::Custom {
-                action,
-                params,
-                action_id,
-            } => f
-                .debug_struct("Custom")
-                .field("action", action)
-                .field("params", &request::HideSecrets(params))
-                .field("action_id", action_id)
-                .finish(),
-        }
-    }
-}
-
-#[cfg_attr(feature = "docs", derive(ToSchema))]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NewchannelEventData {
-    #[serde(rename = "Channel")]
-    pub channel: String,
-    #[serde(rename = "Uniqueid")]
-    pub uniqueid: String,
-    #[serde(rename = "ChannelState")]
-    pub channel_state: Option<String>,
-    #[serde(rename = "ChannelStateDesc")]
-    pub channel_state_desc: Option<String>,
-    #[serde(rename = "CallerIDNum")]
-    pub caller_id_num: Option<String>,
-    #[serde(rename = "CallerIDName")]
-    pub caller_id_name: Option<String>,
-    #[serde(flatten)]
-    pub other: HashMap<String, String>,
-}
-
-#[cfg_attr(feature = "docs", derive(ToSchema))]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HangupEventData {
-    #[serde(rename = "Channel")]
-    pub channel: String,
-    #[serde(rename = "Uniqueid")]
-    pub uniqueid: String,
-    #[serde(rename = "Cause")]
-    pub cause: Option<String>,
-    #[serde(rename = "Cause-txt")]
-    pub cause_txt: Option<String>,
-    #[serde(flatten)]
-    pub other: HashMap<String, String>,
-}
-
-#[cfg_attr(feature = "docs", derive(ToSchema))]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PeerStatusEventData {
-    #[serde(rename = "Peer")]
-    pub peer: String,
-    #[serde(rename = "PeerStatus")]
-    pub peer_status: String,
-    #[serde(flatten)]
-    pub other: HashMap<String, String>,
-}
-
-#[cfg_attr(feature = "docs", derive(ToSchema))]
-#[derive(Debug, Clone, Serialize)]
-#[serde(untagged)]
-pub enum AmiEvent {
-    Newchannel(NewchannelEventData),
-    Hangup(HangupEventData),
-    PeerStatus(PeerStatusEventData),
-    UnknownEvent {
-        #[serde(rename = "Event")]
-        event_type: String,
-        /// Every header, also the `Event`.
-        #[serde(flatten, serialize_with = "serialize_without_event")]
-        fields: HashMap<String, String>,
-    },
-    InternalConnectionLost {
-        error: String,
-    },
-}
-
-/// The name of the event is already in its own field.
-fn serialize_without_event<S: Serializer>(
-    fields: &HashMap<String, String>,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    serializer.collect_map(fields.iter().filter(|(name, _)| *name != "Event"))
-}
-
-impl<'de> Deserialize<'de> for AmiEvent {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let mut value = serde_json::Value::deserialize(deserializer)?;
-
-        // The parser collects repeated headers in an array, but event fields hold
-        // a single string: keep the last value.
-        for field in value
-            .as_object_mut()
-            .into_iter()
-            .flat_map(|m| m.values_mut())
-        {
-            if let Value::Array(values) = field {
-                *field = values.pop().unwrap_or_default();
-            }
-        }
-
-        let map_obj = value
-            .as_object()
-            .ok_or_else(|| serde::de::Error::custom("AmiEvent: Expected a JSON object/map"))?;
-
-        if let Some(event_type_val) = map_obj.get("Event") {
-            let event_type_str = event_type_val.as_str().ok_or_else(|| {
-                serde::de::Error::custom("AmiEvent: 'Event' field is not a string")
-            })?;
-
-            match event_type_str {
-                "Newchannel" => Ok(AmiEvent::Newchannel(
-                    NewchannelEventData::deserialize(value.clone())
-                        .map_err(serde::de::Error::custom)?,
-                )),
-                "Hangup" => Ok(AmiEvent::Hangup(
-                    HangupEventData::deserialize(value.clone())
-                        .map_err(serde::de::Error::custom)?,
-                )),
-                "PeerStatus" => Ok(AmiEvent::PeerStatus(
-                    PeerStatusEventData::deserialize(value.clone())
-                        .map_err(serde::de::Error::custom)?,
-                )),
-                _ => {
-                    let fields: HashMap<String, String> = map_obj
-                        .iter()
-                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                        .collect();
-                    Ok(AmiEvent::UnknownEvent {
-                        event_type: event_type_str.to_string(),
-                        fields,
-                    })
-                }
-            }
-        } else {
-            let fields: HashMap<String, String> = map_obj
-                .iter()
-                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                .collect();
-            Ok(AmiEvent::UnknownEvent {
-                event_type: "UnknownOrMalformed".to_string(),
-                fields,
-            })
-        }
-    }
-}
-
-#[derive(Debug, Error)]
-pub enum AmiError {
-    #[error("IO error: {0}")]
-    Io(#[from] std::io::Error),
-    /// Not used by this version.
-    #[error("Parse error: {0}")]
-    ParseError(String),
-    #[error("Serialize error: {0}")]
-    SerializeError(String),
-    #[error("JSON error: {0}")]
-    SerdeJson(#[from] serde_json::Error),
-    #[error("Authentication failed: {0}")]
-    AuthenticationFailed(String),
-    #[error("Action failed: {response:?}")]
-    ActionFailed { response: AmiResponse },
-    #[error("Connection closed")]
-    ConnectionClosed,
-    #[error("Operation timed out")]
-    Timeout,
-    /// Not used by this version.
-    #[error("Login required")]
-    LoginRequired,
-    #[error("Internal channel error: {0}")]
-    ChannelError(String),
-    #[error("Event stream lagged: {0}")]
-    EventStreamLagged(#[from] tokio::sync::broadcast::error::RecvError),
-    #[error("Not connected to AMI server")]
-    NotConnected,
-    /// Not used by this version. For applications.
-    #[error("Other error: {0}")]
-    Other(String),
-}
-
-#[derive(Serialize, Deserialize, Clone)]
-pub struct ManagerOptions {
-    pub port: u16,
-    pub host: String,
-    pub username: String,
-    pub password: String,
-    /// Has no effect: the login always asks for events. To receive none, or only
-    /// some of them, use [`EventFilter`].
-    pub events: bool,
-}
-
-impl std::fmt::Debug for ManagerOptions {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ManagerOptions")
-            .field("port", &self.port)
-            .field("host", &self.host)
-            .field("username", &self.username)
-            .field("password", &"[hidden]")
-            .field("events", &self.events)
-            .finish()
-    }
-}
+pub use types::{
+    AmiAction, AmiError, AmiEvent, AmiResponse, HangupEventData, ManagerOptions,
+    NewchannelEventData, PeerStatusEventData,
+};
 
 /// How to connect, besides `ManagerOptions`.
 #[derive(Default)]
