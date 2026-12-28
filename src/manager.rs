@@ -6,8 +6,8 @@ use crate::stream::{Broadcast, Subscription};
 #[cfg(feature = "tls")]
 use crate::TlsOptions;
 use crate::{
-    ActionRequest, AmiAction, AmiError, AmiEvent, AmiResponse, EventFilter, ManagerOptions,
-    SendError, Update, LOG_TARGET,
+    ActionRequest, AmiAction, AmiError, AmiEvent, AmiMessage, AmiResponse, EventFilter,
+    ManagerOptions, SendError, Update, LOG_TARGET,
 };
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -245,12 +245,12 @@ impl Manager {
     }
 
     /// Collects the events of a list until the one that completes it.
-    async fn collect_events(
+    async fn collect_events<T: Broadcast>(
         &self,
-        stream: &mut (impl Stream<Item = Result<AmiEvent, BroadcastStreamRecvError>> + Unpin),
+        stream: &mut Subscription<T>,
         connection_id: u64,
         action_id: &str,
-    ) -> Result<Vec<AmiEvent>, AmiError> {
+    ) -> Result<Vec<T>, AmiError> {
         use tokio_stream::StreamExt;
         let (tx, mut lost) = oneshot::channel::<Infallible>();
         {
@@ -276,14 +276,14 @@ impl Manager {
                 }
                 None => return Err(AmiError::ConnectionClosed),
             };
-            if let AmiEvent::UnknownEvent { event_type, fields } = &event {
-                if fields.get("ActionID").map(String::as_str) == Some(action_id) {
-                    if event_type.ends_with("Complete") {
-                        return Ok(collected);
-                    }
-                    collected.push(event);
-                }
+            let is_last = match event.list_item() {
+                Some((name, id)) if id == action_id => name.ends_with("Complete"),
+                _ => continue,
+            };
+            if is_last {
+                return Ok(collected);
             }
+            collected.push(event);
         }
     }
 
@@ -393,9 +393,60 @@ impl Manager {
     ///
     /// See [`ActionRequest`] for an example.
     pub async fn send(&self, request: impl Into<ActionRequest>) -> Result<AmiResponse, SendError> {
-        let request = request.into();
+        let (response, events) = self.send_and_collect::<AmiEvent>(request.into()).await?;
+        let Some(events) = events else {
+            return Ok(response);
+        };
+        let events = serde_json::to_value(events).map_err(|e| SendError::NoResponse(e.into()))?;
+        let mut fields = response.fields;
+        fields.insert("CollectedEvents".to_string(), events);
+        Ok(AmiResponse {
+            response: response.response,
+            action_id: response.action_id,
+            message: Some("Successfully collected events.".to_string()),
+            command_output: None,
+            fields,
+        })
+    }
+
+    /// Sends an action that asks for a list, and returns the messages of the list,
+    /// without the one that ends it.
+    ///
+    /// Use [`events::Event`](crate::events::Event) to read them. The errors are the ones
+    /// of [`send`](Self::send). It is empty if the answer is not a list.
+    ///
+    /// ```rust,no_run
+    /// # async fn example(manager: asterisk_manager::Manager) -> Result<(), asterisk_manager::SendError> {
+    /// use asterisk_manager::{actions::QueueStatus, events::Event};
+    ///
+    /// for message in manager.list(QueueStatus::new().queue("sales")).await? {
+    ///     if let Event::QueueEntry(caller) = Event::from(&message) {
+    ///         println!("{:?} has waited {:?}", caller.caller_id_number, caller.wait);
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn list(
+        &self,
+        request: impl Into<ActionRequest>,
+    ) -> Result<Vec<AmiMessage>, SendError> {
+        let (_, updates) = self.send_and_collect::<Update>(request.into()).await?;
+        let messages = updates.unwrap_or_default().into_iter();
+        let messages = messages.filter_map(|update| match update {
+            Update::Message(message) => Some(message),
+            _ => None,
+        });
+        Ok(messages.collect())
+    }
+
+    /// Also returns the events of the list, if the response starts one.
+    async fn send_and_collect<T: Broadcast>(
+        &self,
+        request: ActionRequest,
+    ) -> Result<(AmiResponse, Option<Vec<T>>), SendError> {
         let (message, action_id) = request.serialize().map_err(SendError::NotSent)?;
-        let mut stream = self.all_events_stream().await;
+        let mut stream = self.subscribe::<T>().await;
 
         let (response, connection_id) = self
             .send_message(
@@ -410,7 +461,7 @@ impl Manager {
             return Err(SendError::Refused(response));
         }
         if response.fields.get("EventList").and_then(|v| v.as_str()) != Some("start") {
-            return Ok(response);
+            return Ok((response, None));
         }
 
         let events = timeout(
@@ -419,17 +470,8 @@ impl Manager {
         )
         .await
         .unwrap_or(Err(AmiError::Timeout))
-        .and_then(|events| Ok(serde_json::to_value(events)?))
         .map_err(SendError::NoResponse)?;
-        let mut fields = response.fields;
-        fields.insert("CollectedEvents".to_string(), events);
-        Ok(AmiResponse {
-            response: response.response,
-            action_id: response.action_id,
-            message: Some("Successfully collected events.".to_string()),
-            command_output: None,
-            fields,
-        })
+        Ok((response, Some(events)))
     }
 
     /// Sends a serialized action and waits for its response.

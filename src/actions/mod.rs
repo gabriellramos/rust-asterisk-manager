@@ -51,14 +51,19 @@ fn escape(value: &str) -> String {
 
 macro_rules! action {
     ($(#[$doc:meta])* $name:ident) => {
+        action! { $(#[$doc])* $name = stringify!($name) }
+    };
+    ($(#[$doc:meta])* $name:ident = $action:expr) => {
         $(#[$doc])*
         #[derive(Debug, Clone)]
         #[must_use = "an action does nothing until it is sent"]
         pub struct $name(ActionRequest);
 
+        // Not every action has headers.
+        #[allow(dead_code)]
         impl $name {
             fn action() -> Self {
-                Self(ActionRequest::new(stringify!($name)))
+                Self(ActionRequest::new($action))
             }
 
             fn with(mut self, header: &str, value: impl Into<String>) -> Self {
@@ -70,7 +75,7 @@ macro_rules! action {
             /// missing header, and could act on something else.
             fn with_required(mut self, header: &str, value: impl Into<String>) -> Self {
                 let value = value.into();
-                if is_empty(&value) {
+                if $crate::actions::is_empty(&value) {
                     self.0.refuse(format!("header '{header}' is empty"));
                 }
                 self.with(header, value)
@@ -89,6 +94,20 @@ macro_rules! into_request {
         })*
     };
 }
+
+mod calls;
+mod dialplan;
+mod queues;
+
+pub use calls::{CoreShowChannels, MixMonitor, SpyMode, StopMixMonitor};
+pub use dialplan::{
+    DialplanExtensionAdd, DialplanExtensionRemove, DialplanReload, ExtensionState,
+    ExtensionStateList, Reload, ShowDialPlan,
+};
+pub use queues::{
+    QueueChangePriorityCaller, QueueMemberRingInUse, QueuePenalty, QueueReset, QueueStatus,
+    QueueSummary, QueueWithdrawCaller,
+};
 
 into_request!(
     Hangup,
@@ -132,6 +151,25 @@ impl Originate {
         Self::call(channel)
             .with_required("Application", application)
             .with("Data", data)
+    }
+
+    /// Calls a supervisor, who then hears the call of the channel `spied`.
+    ///
+    /// `spied` is its unique ID or its whole name. In [`SpyMode::Whisper`], this is who
+    /// hears the supervisor, so use the channel of the agent, as in
+    /// [`AgentConnect::agent`](crate::events::AgentConnect::agent). It ends when the
+    /// channel hangs up. The server needs the module `app_chanspy`.
+    ///
+    /// The law of many places requires that someone knows about it: there is no beep.
+    pub fn to_spy(supervisor: impl Into<String>, spied: impl AsRef<str>, mode: SpyMode) -> Self {
+        let spied = spied.as_ref();
+        let mut call = Self::to_application(supervisor, "ChanSpy", mode.arguments(spied));
+        // Without a channel, or with this name, the supervisor would hear every call.
+        if is_empty(spied) || spied.trim().eq_ignore_ascii_case("all") {
+            call.0
+                .refuse("channel to spy on is empty or 'all'".to_string());
+        }
+        call
     }
 
     fn call(channel: impl Into<String>) -> Self {
@@ -551,7 +589,7 @@ mod tests {
     fn test_every_required_value_is_checked() {
         type Build = fn([&str; 4]) -> ActionRequest;
         // How many values each one requires.
-        let actions: [(usize, Build); 14] = [
+        let actions: [(usize, Build); 30] = [
             (3, |v| Originate::to_extension(v[0], v[1], v[2]).into()),
             (2, |v| Originate::to_application(v[0], v[1], "").into()),
             (1, |v| {
@@ -571,6 +609,32 @@ mod tests {
             (1, |v| Getvar::global(v[0]).into()),
             (2, |v| Getvar::of_channel(v[0], v[1]).into()),
             (2, |v| Setvar::of_channel(v[0], v[1], "").into()),
+            (1, |v| QueueStatus::new().queue(v[0]).into()),
+            (1, |v| QueueStatus::new().member(v[0]).into()),
+            (1, |v| QueueSummary::new().queue(v[0]).into()),
+            (2, |v| QueuePenalty::new(v[0], 1).queue(v[1]).into()),
+            (2, |v| {
+                QueueMemberRingInUse::new(v[0], true).queue(v[1]).into()
+            }),
+            (1, |v| QueueReset::of_queue(v[0]).into()),
+            (2, |v| QueueWithdrawCaller::new(v[0], v[1]).into()),
+            (2, |v| QueueChangePriorityCaller::new(v[0], v[1], 1).into()),
+            (2, |v| MixMonitor::new(v[0], v[1]).into()),
+            (2, |v| StopMixMonitor::new(v[0]).recording(v[1]).into()),
+            (1, |v| Reload::module(v[0]).into()),
+            (2, |v| {
+                ShowDialPlan::new().context(v[0]).extension(v[1]).into()
+            }),
+            (3, |v| {
+                DialplanExtensionAdd::new(v[0], v[1], 1, v[2], "").into()
+            }),
+            (3, |v| DialplanExtensionAdd::hint(v[0], v[1], v[2]).into()),
+            (3, |v| {
+                DialplanExtensionRemove::new(v[0], v[1])
+                    .priority(v[2])
+                    .into()
+            }),
+            (2, |v| ExtensionState::new(v[0], v[1]).into()),
         ];
         for (index, (required, build)) in actions.into_iter().enumerate() {
             let valid = ["1", "2", "3", "4"];
@@ -612,5 +676,132 @@ mod tests {
         optional(member.into(), &["Paused: true", "Reason: lunch"]);
         let member = headers(QueueAdd::new("a", "b").paused());
         assert!(!member.iter().any(|header| header.starts_with("Reason")));
+    }
+
+    #[test]
+    fn test_supervisor_hears_only_one_channel() {
+        let data = |spied: &str, mode| {
+            let call = headers(Originate::to_spy("PJSIP/9", spied, mode));
+            assert!(call.contains(&"Application: ChanSpy".to_string()));
+            let data = call.iter().find_map(|header| header.strip_prefix("Data: "));
+            data.unwrap().to_string()
+        };
+        assert_eq!(data("1.1", SpyMode::Listen), "1.1,uqE");
+        assert_eq!(data("1.1", SpyMode::Whisper), "1.1,uqEw");
+        assert_eq!(data("1.1", SpyMode::Barge), "1.1,uqEB");
+        // It cannot add options.
+        assert_eq!(data("1.1,B", SpyMode::Listen), r"1.1\,B,uqE");
+        // These would be every call.
+        for spied in ["", " ", "all", "ALL ", "\u{1}"] {
+            let call = Originate::to_spy("PJSIP/9", spied, SpyMode::Listen);
+            assert!(ActionRequest::from(call).serialize().is_err(), "{spied:?}");
+        }
+    }
+
+    #[test]
+    fn test_name_of_a_recording_cannot_run_a_command() {
+        let record = |file: &str| MixMonitor::new("PJSIP/1-1", file);
+        let expected = [
+            "Action: MixMonitor",
+            "Channel: PJSIP/1-1",
+            r"File: a.wav\,\,touch /tmp/x",
+            "Options: i(MIXMONITOR_ID)",
+        ];
+        assert_eq!(headers(record("a.wav,,touch /tmp/x")), expected);
+        let options = |action: MixMonitor| headers(action).pop().unwrap();
+        let both = "Options: i(MIXMONITOR_ID)ab";
+        assert_eq!(options(record("a").append().only_bridged()), both);
+        assert_eq!(options(record("a").append().only_bridged().append()), both);
+        assert!(ActionRequest::from(record("")).serialize().is_err());
+    }
+
+    #[test]
+    fn test_queue_actions_have_the_headers_of_the_server() {
+        let lines = |action: ActionRequest| headers(action).join("|");
+        assert_eq!(lines(QueueStatus::new().into()), "Action: QueueStatus");
+        assert_eq!(
+            lines(QueueStatus::new().queue("a").member("b").into()),
+            "Action: QueueStatus|Queue: a|Member: b"
+        );
+        assert_eq!(
+            lines(QueueSummary::new().queue("a").into()),
+            "Action: QueueSummary|Queue: a"
+        );
+        assert_eq!(
+            lines(QueuePenalty::new("a", u32::MAX).queue("b").into()),
+            "Action: QueuePenalty|Interface: a|Penalty: 2147483647|Queue: b"
+        );
+        assert_eq!(
+            lines(QueueMemberRingInUse::new("a", false).queue("b").into()),
+            "Action: QueueMemberRingInUse|Interface: a|RingInUse: no|Queue: b"
+        );
+        assert_eq!(
+            lines(QueueReset::of_every_queue().into()),
+            "Action: QueueReset"
+        );
+        assert_eq!(
+            lines(QueueReset::of_queue("a").into()),
+            "Action: QueueReset|Queue: a"
+        );
+        assert_eq!(
+            lines(QueueWithdrawCaller::new("a", "b").info("c").into()),
+            "Action: QueueWithdrawCaller|Queue: a|Caller: b|WithdrawInfo: c"
+        );
+        assert_eq!(
+            lines(
+                QueueChangePriorityCaller::new("a", "b", -1)
+                    .immediately()
+                    .into()
+            ),
+            "Action: QueueChangePriorityCaller|Queue: a|Caller: b|Priority: -1|Immediate: yes"
+        );
+        assert_eq!(
+            lines(StopMixMonitor::new("a").recording("0x1").into()),
+            "Action: StopMixMonitor|Channel: a|MixMonitorID: 0x1"
+        );
+        assert_eq!(
+            lines(CoreShowChannels::new().into()),
+            "Action: CoreShowChannels"
+        );
+    }
+
+    #[test]
+    fn test_dialplan_actions_have_the_headers_of_the_server() {
+        let lines = |action: ActionRequest| headers(action).join("|");
+        assert_eq!(
+            lines(DialplanReload::new().into()),
+            "Action: Reload|Module: pbx_config"
+        );
+        assert_eq!(lines(Reload::every_module().into()), "Action: Reload");
+        assert_eq!(
+            lines(ShowDialPlan::new().context("a").extension("1").into()),
+            "Action: ShowDialPlan|Context: a|Extension: 1"
+        );
+        assert_eq!(
+            lines(
+                DialplanExtensionAdd::new("a", "1", 2, "Dial", "x,30")
+                    .replace()
+                    .into()
+            ),
+            "Action: DialplanExtensionAdd|Context: a|Extension: 1|Priority: 2|\
+             Application: Dial|ApplicationData: x,30|Replace: yes"
+        );
+        assert_eq!(
+            lines(DialplanExtensionAdd::hint("a", "1", "PJSIP/1").into()),
+            "Action: DialplanExtensionAdd|Context: a|Extension: 1|Priority: hint|\
+             Application: PJSIP/1"
+        );
+        assert_eq!(
+            lines(DialplanExtensionRemove::new("a", "1").priority("2").into()),
+            "Action: DialplanExtensionRemove|Context: a|Extension: 1|Priority: 2"
+        );
+        assert_eq!(
+            lines(ExtensionState::new("a", "1").into()),
+            "Action: ExtensionState|Context: a|Exten: 1"
+        );
+        assert_eq!(
+            lines(ExtensionStateList::new().into()),
+            "Action: ExtensionStateList"
+        );
     }
 }

@@ -104,6 +104,13 @@ impl ActionRequest {
         self.headers.push((name.to_string(), value.into()));
     }
 
+    /// The value of the header with this exact name.
+    pub(crate) fn header_value(&self, name: &str) -> Option<&str> {
+        let mut headers = self.headers.iter();
+        let found = headers.find(|(header, _)| header == name);
+        found.map(|(_, value)| &**value)
+    }
+
     /// Adds a header before the others with the same name.
     pub(crate) fn header_before(&mut self, name: &str, value: String) {
         let mut headers = self.headers.iter();

@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 -   Types in `events` for the state of the queues (`QueueParams`, `QueueMember`, `QueueEntry` and `QueueSummary`), and for 24 more events of channels, agents, devices and the server. An event that was `Other` can now have its own type. ([#79](https://github.com/gabriellramos/rust-asterisk-manager/issues/79))
 -   `events::Channel` has the `tenant_id` of the channel, for a server that several customers share. ([#79](https://github.com/gabriellramos/rust-asterisk-manager/issues/79))
+-   `Manager::list` returns the messages of a list, to read with `events::Event`. ([#81](https://github.com/gabriellramos/rust-asterisk-manager/issues/81))
+-   Types in `actions` for the queues: `QueueStatus`, `QueueSummary`, `QueuePenalty`, `QueueMemberRingInUse`, `QueueReset`, `QueueWithdrawCaller` and `QueueChangePriorityCaller`. ([#81](https://github.com/gabriellramos/rust-asterisk-manager/issues/81))
+-   Types in `actions` for the calls: `CoreShowChannels`, `MixMonitor` and `StopMixMonitor`, and `Originate::to_spy` for a supervisor to hear, whisper or join a call. ([#81](https://github.com/gabriellramos/rust-asterisk-manager/issues/81))
+-   Types in `actions` for the dialplan: `DialplanReload`, `Reload`, `ShowDialPlan`, `DialplanExtensionAdd`, `DialplanExtensionRemove`, `ExtensionState` and `ExtensionStateList`. ([#81](https://github.com/gabriellramos/rust-asterisk-manager/issues/81))
 
 ### Changed
 
