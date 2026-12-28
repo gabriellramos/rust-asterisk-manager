@@ -1,4 +1,4 @@
-use super::calls::*;
+use super::calls::Tracer;
 use super::*;
 use crate::events::Event;
 use crate::AmiMessage;
@@ -31,9 +31,8 @@ fn channel_headers(prefix: &str, id: &str) -> String {
 
 impl Calls {
     fn new() -> Self {
-        let mut tracer = Tracer::default();
         let trunks = ["PJSIP/trunk-a", "PJSIP/trunk-b"];
-        tracer.add_trunks(trunks.map(str::to_string));
+        let tracer = Tracer::new(trunks.map(str::to_string).to_vec());
         Self {
             tracer,
             changes: VecDeque::new(),
@@ -96,22 +95,29 @@ fn steps(call: &Call) -> Vec<String> {
             } => {
                 format!("menu {extension}@{context} [{digits}] {}", text(choice))
             }
-            Activity::Queue { name, outcome, .. } => format!("queue {name} {outcome:?}"),
+            Activity::Queue { queue, outcome, .. } => format!("queue {queue} {outcome:?}"),
             Activity::Ring {
                 to,
                 queue,
-                member,
-                result,
+                member_name,
+                status,
                 ..
             } => {
+                let status = status.as_ref().map(|status| format!("{status:?}"));
                 format!(
                     "ring {to} {} {} {}",
                     text(queue),
-                    text(member),
-                    text(result)
+                    text(member_name),
+                    text(&status)
                 )
             }
-            Activity::Talk { channels, .. } => format!("talk {}", channels.join("+")),
+            Activity::Talk { participants, .. } => {
+                let ids: Vec<_> = participants
+                    .iter()
+                    .map(|who| who.uniqueid.as_str())
+                    .collect();
+                format!("talk {}", ids.join("+"))
+            }
             Activity::Transfer {
                 is_attended,
                 extension,
@@ -125,7 +131,8 @@ fn steps(call: &Call) -> Vec<String> {
             }
             Activity::Pickup { target, .. } => format!("pickup {}", text(target)),
             Activity::Spied { by, .. } => format!("spied {by}"),
-            other => format!("{other:?}").to_lowercase(),
+            Activity::Hold { .. } => "hold".to_string(),
+            Activity::Recording { .. } => "recording".to_string(),
         };
         format!("{} {activity} {took}", step.channel)
     };
@@ -160,7 +167,7 @@ async fn test_answered_call_has_its_steps_and_its_times() {
     let call = calls.tracer.call("1.1").unwrap();
     assert_eq!(
         steps(call),
-        ["1.1 ring 1.2 - - ANSWER 2", "1.2 talk 1.2+1.1 ?"]
+        ["1.1 ring 1.2 - - Answered 2", "1.2 talk 1.2+1.1 ?"]
     );
     assert!(call.ended.is_none() && calls.tracer.finish_at().is_none());
     assert_eq!(
@@ -173,7 +180,7 @@ async fn test_answered_call_has_its_steps_and_its_times() {
     let call = calls.read(&END).end().await;
     assert_eq!(
         steps(&call),
-        ["1.1 ring 1.2 - - ANSWER 2", "1.2 talk 1.2+1.1 1"]
+        ["1.1 ring 1.2 - - Answered 2", "1.2 talk 1.2+1.1 1"]
     );
     let seconds = |time: SystemTime| {
         time.duration_since(SystemTime::UNIX_EPOCH)
@@ -189,7 +196,7 @@ async fn test_answered_call_has_its_steps_and_its_times() {
     assert_eq!(seconds(caller.answered.unwrap()), 106);
     assert_eq!(caller.caller_id_number.as_deref(), Some("100"));
     assert_eq!(caller.extension.as_deref(), Some("200"));
-    assert_eq!((caller.cause, caller.kind), (Some(16), ChannelKind::Phone));
+    assert_eq!((caller.cause, caller.kind), (Some(16), ChannelKind::Device));
     assert_eq!(call.talked(), Duration::from_secs(1));
     assert!(call.is_complete && call.waited().is_zero());
     assert_eq!(calls.tracer.calls().count(), 0);
@@ -204,7 +211,7 @@ async fn test_late_events_do_not_change_the_trace() {
     let call = calls.end().await;
     assert_eq!(
         steps(&call),
-        ["1.1 ring 1.2 - - ANSWER 2", "1.2 talk 1.2+1.1 1"]
+        ["1.1 ring 1.2 - - Answered 2", "1.2 talk 1.2+1.1 1"]
     );
     // After it ended, they do not start another one.
     calls.read(&[END[0], TALK[0]]);
@@ -229,13 +236,13 @@ async fn test_first_trunk_fails_and_another_one_is_used() {
         ])
         .end()
         .await;
-    let expected = ["1.1 ring 1.8 - - BUSY 1", "1.1 ring 1.9 - - ANSWER 1"];
+    let expected = ["1.1 ring 1.8 - - Busy 1", "1.1 ring 1.9 - - Answered 1"];
     assert_eq!(steps(&call), expected);
-    assert_eq!(call.direction(), Direction::Outbound);
+    assert_eq!(call.direction(), Some(Direction::Outbound));
     let kinds: Vec<_> = call.channels.iter().map(|channel| channel.kind).collect();
     assert_eq!(
         kinds,
-        [ChannelKind::Phone, ChannelKind::Trunk, ChannelKind::Trunk]
+        [ChannelKind::Device, ChannelKind::Trunk, ChannelKind::Trunk]
     );
 }
 
@@ -270,11 +277,11 @@ async fn test_menus_have_the_digits_and_the_choice() {
     let expected = [
         "9.9 menu s@main [9] i 4",
         "9.9 menu s@main [2] 2 2",
-        "9.9 menu s@sub [34] - 4",
+        "9.9 menu s@sub [34] - 3",
         "9.9 menu s@last [] - 1",
     ];
     assert_eq!(steps(&call), expected);
-    assert_eq!(call.direction(), Direction::Inbound);
+    assert_eq!(call.direction(), Some(Direction::Inbound));
 }
 
 const QUEUE: [&str; 3] = [
@@ -308,28 +315,27 @@ async fn test_queue_has_each_agent_and_the_one_that_answered() {
     let call = calls.end().await;
     let expected = [
         "1.1 queue a Some(Answered) 12",
-        "1.1 ring 1.2 a Ana NOANSWER 5",
-        "1.1 ring 1.3 a Bia ANSWER 6",
+        "1.1 ring 1.2 a Ana NoAnswer 5",
+        "1.1 ring 1.3 a Bia Answered 6",
     ];
     assert_eq!(steps(&call), expected);
     assert_eq!(call.waited(), Duration::from_secs(12));
 }
 
 #[tokio::test(start_paused = true)]
-async fn test_queue_tells_who_gave_up_from_who_went_on() {
+async fn test_queue_tells_who_gave_up_from_who_waited_too_long() {
     let abandon = "QueueCallerAbandon|C 1.1|Queue: a";
     let leave = "QueueCallerLeave|C 1.1|Queue: a";
-    let next = "Newexten|C 1.1|Context: a|Exten: q|Priority: 2|Application: VoiceMail";
-    let after = "Newexten|C 1.1|Context: a|Exten: h|Priority: 1|Application: NoOp";
     let hangup = "Hangup|C 1.1|Cause: 16";
+    let (request, soft) = ("HangupRequest|C 1.1", "SoftHangupRequest|C 1.1");
     for (events, outcome) in [
-        // The server also says that the caller gave up when the queue has a timeout.
-        (vec![abandon, leave, next, hangup], "Left"),
-        (vec![next, abandon, leave, hangup], "Left"),
-        (vec![leave, next, hangup], "Left"),
-        (vec![abandon, leave, hangup], "Abandoned"),
-        (vec![abandon, leave, after, hangup], "Abandoned"),
+        // The server says that both gave up.
+        (vec![request, abandon, leave, soft, hangup], "Abandoned"),
+        (vec![soft, abandon, leave, hangup], "Abandoned"),
         (vec![hangup, abandon, leave], "Abandoned"),
+        (vec![abandon, leave, soft, hangup], "Left"),
+        // By a key.
+        (vec![leave, hangup], "Left"),
     ] {
         let mut calls = Calls::new();
         let call = calls.read(&QUEUE).read(&events).end().await;
@@ -363,11 +369,11 @@ async fn test_transfer_goes_on_without_the_one_who_transferred() {
         .end()
         .await;
     let expected = [
-        "1.1 ring 1.2 - - ANSWER 2",
+        "1.1 ring 1.2 - - Answered 2",
         "1.2 talk 1.2+1.1 4",
         "1.2 hold 1",
         "1.2 blind 1.1 to 300 Success 0",
-        "1.1 ring 1.3 - - BUSY 1",
+        "1.1 ring 1.3 - - Busy 1",
     ];
     assert_eq!(steps(&call), expected);
 }
@@ -402,7 +408,7 @@ async fn test_joined_calls_become_one() {
     let steps = steps(&call);
     assert!(steps.contains(&"9.1 pickup 1.2 0".to_string()), "{steps:?}");
     assert!(
-        steps.contains(&"9.1 talk 9.1+1.1 2".to_string()),
+        steps.contains(&"1.1 talk 1.1+9.1 2".to_string()),
         "{steps:?}"
     );
 }
@@ -465,7 +471,7 @@ async fn test_call_does_not_grow_without_limit() {
     }
     let call = calls.tracer.call("1.1").unwrap();
     assert!(call.steps.len() <= 1_000 && call.channels.len() <= 1_001);
-    assert_eq!(call.steps.len() + call.omitted, 3_001);
+    assert_eq!(call.steps.len() + call.omitted_steps, 3_001);
     // What matters is still there.
     assert_eq!(call.caller().unwrap().uniqueid, "1.1");
     assert!(steps(call)[0].starts_with("1.1 queue a"));
@@ -520,7 +526,7 @@ async fn test_direction_is_the_one_of_the_trunk() {
         let mut calls = Calls::new();
         calls.read(&events);
         let call = calls.tracer.calls().next().unwrap();
-        assert_eq!(call.direction(), expected, "{events:?}");
+        assert_eq!(call.direction(), Some(expected), "{events:?}");
     }
 }
 
@@ -627,27 +633,15 @@ async fn test_who_only_waits_in_a_bridge_does_not_talk() {
 #[tokio::test(start_paused = true)]
 async fn test_menu_ends_when_the_call_goes_on_in_its_extension() {
     let menu = "Newexten|C 1.1|Context: a|Exten: s|Priority: 2|Application: Read";
-    let queue = "Newexten|C 1.1|Context: a|Exten: s|Priority: 3|Application: Queue";
     let join = "QueueCallerJoin|C 1.1|Context: a|Exten: s|Priority: 3|Queue: a";
     let mut calls = Calls::new();
-    calls.read(&["Newchannel|C 1.1", menu, queue, join]);
+    calls.read(&["Newchannel|C 1.1", menu, join]);
     let call = calls.tracer.call("1.1").unwrap();
-    assert_eq!(steps(call), ["1.1 menu s@a [] - 2", "1.1 queue a None ?"]);
+    assert_eq!(steps(call), ["1.1 menu s@a [] - 1", "1.1 queue a None ?"]);
     let mut calls = Calls::new();
     calls.read(&["Newchannel|C 1.1", menu, "DialBegin|C 1.1|D 1.2"]);
     let call = calls.tracer.call("1.1").unwrap();
     assert_eq!(steps(call)[0], "1.1 menu s@a [] - 1");
-    // The events can come in the other order.
-    let mut calls = Calls::new();
-    let next = "Newexten|C 1.1|Context: a|Exten: s|Priority: 4|Application: Playback";
-    calls.read(&[
-        "Newchannel|C 1.1",
-        join,
-        next,
-        "QueueCallerLeave|C 1.1|Queue: a",
-    ]);
-    let call = calls.tracer.call("1.1").unwrap();
-    assert_eq!(steps(call), ["1.1 queue a Some(Left) 2"]);
 }
 
 fn update(headers: &str) -> Update {
@@ -741,4 +735,109 @@ async fn test_transfer_comes_before_what_it_causes() {
             assert_eq!(steps[2..], [line, "1.1 queue a None ?"], "{events:?}");
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_caller_that_went_on_can_wait_in_another_queue() {
+    let abandon = "QueueCallerAbandon|C 1.1|Queue: a";
+    let mut calls = Calls::new();
+    calls
+        .read(&QUEUE)
+        .read(&["SoftHangupRequest|C 1.1", QUEUE[2], abandon]);
+    let steps = steps(calls.tracer.call("1.1").unwrap());
+    assert!(steps[1].starts_with("1.1 queue a Some(Left)"), "{steps:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_calls_in_a_conference_are_not_joined() {
+    let mut calls = Calls::new();
+    calls.read(&["Newchannel|C 9.1", "Newchannel|C 9.2", "Newchannel|C 9.3"]);
+    let enter = |id: u32| format!("BridgeEnter|C 9.{id}|BridgeUniqueid: b|BridgeType: base");
+    let leave = |id: u32| format!("BridgeLeave|C 9.{id}|BridgeUniqueid: b|BridgeType: base");
+    calls.read(&[&enter(1)]);
+    calls.changes.clear();
+    let changed = |calls: &mut Calls| {
+        let mut ids: Vec<_> = calls.changes.drain(..).collect();
+        ids.sort_by_key(|change| format!("{change:?}"));
+        let id = |change| match change {
+            Change::Call { id } => id,
+            other => panic!("{other:?}"),
+        };
+        ids.into_iter().map(id).collect::<Vec<_>>()
+    };
+    calls.read(&[&enter(2)]);
+    // The one that was alone talks too.
+    assert_eq!(changed(&mut calls), ["9.1", "9.2"]);
+    calls.read(&[&enter(3), &leave(1)]);
+    assert_eq!(changed(&mut calls), ["9.1", "9.3"]);
+    calls.read(&[&leave(2)]);
+    assert_eq!(changed(&mut calls), ["9.2", "9.3"]);
+    for (id, took) in [("9.1", 2), ("9.2", 3), ("9.3", 2)] {
+        let call = calls.tracer.call(id).unwrap();
+        assert_eq!(steps(call), [format!("{id} talk {id} {took}")]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_calls_that_are_parked_in_the_same_place_do_not_talk() {
+    let mut calls = Calls::new();
+    calls.read(&[
+        "CoreShowChannel|C 9.1|BridgeId: b",
+        "CoreShowChannel|C 9.2|BridgeId: b",
+    ]);
+    assert_eq!(calls.tracer.calls().count(), 2);
+    assert!(calls.tracer.calls().all(|call| call.steps.is_empty()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_menu_does_not_have_the_digits_of_another_application() {
+    let run = |application: &str| {
+        format!("Newexten|C 1.1|Context: a|Exten: 8|Priority: 1|Application: {application}")
+    };
+    let digit = |digit: u32| format!("DTMFEnd|C 1.1|Digit: {digit}|Direction: Received");
+    let next = "Newexten|C 1.1|Context: a|Exten: 9|Priority: 1|Application: NoOp";
+    for (application, choice) in [("VoiceMailMain", "-"), ("Playback", "9")] {
+        let mut calls = Calls::new();
+        calls.read(&[
+            "Newchannel|C 1.1",
+            &run("Read"),
+            &digit(2),
+            &run(application),
+        ]);
+        calls.read(&[&digit(7), &digit(7), next]);
+        let steps = steps(calls.tracer.call("1.1").unwrap());
+        assert_eq!(steps, [format!("1.1 menu 8@a [2] {choice} 2")]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_direction_is_not_known_without_the_trunks() {
+    let mut calls = Calls::new();
+    calls.tracer = Tracer::new(Vec::new());
+    calls.read(&["Newchannel|C 1.8"]);
+    assert_eq!(calls.tracer.call("1.1").unwrap().direction(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_calls_that_are_over_come_before_the_end_of_the_updates() {
+    let channel = "|Channel: PJSIP/1-01|Uniqueid: 1|Linkedid: 1";
+    let events = ["Newchannel", "Hangup"].map(|name| update(&format!("Event: {name}{channel}")));
+    let updates = tokio_stream::iter(events);
+    // The trunks do not depend on the order.
+    let mut live = Live::new(Manager::new(), updates)
+        .trunks(["PJSIP/1"])
+        .calls();
+    let mut last = None;
+    while let Some(change) = live.next().await {
+        last = Some(change);
+    }
+    let Some(Change::CallEnded { call }) = last else {
+        panic!("no call: {last:?}");
+    };
+    assert_eq!(call.direction(), Some(Direction::Inbound));
+    assert_eq!(live.next().await, None);
+    // Without `calls`, the trunks do not follow them.
+    let mut live = Live::new(Manager::new(), tokio_stream::pending::<Update>()).trunks(["a"]);
+    live.read(update(&format!("Event: Newchannel{channel}")));
+    assert_eq!(live.state().calls().count(), 0);
 }

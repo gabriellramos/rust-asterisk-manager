@@ -1,8 +1,11 @@
-//! What happens to each call.
+//! Follows the calls from the events.
 
+use super::call::*;
 use super::state::Ended;
 use super::Change;
-use crate::events::{Bridge, Channel, ChannelHangup, CoreShowChannel, Event, Newexten, Rename};
+use crate::events::{
+    Bridge, Channel, ChannelHangup, CoreShowChannel, Dial, Event, Newexten, Rename,
+};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, SystemTime};
 use tokio::time::Instant;
@@ -13,258 +16,24 @@ const GRACE: Duration = Duration::from_secs(1);
 /// The most steps, and the most channels, of a call. A queue can ring its agents for hours.
 const LIMIT: usize = 1_000;
 
-/// A call, with every channel that took part and what happened to it.
-///
-/// It goes on until its last channel ends, also if the first one ends before, as in a
-/// transfer. Calls that are joined become one.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct Call {
-    /// The `linkedid` of its channels, which is the unique ID of the first one.
-    pub id: String,
-    /// The IDs of the calls that were joined to this one, for example by a transfer.
-    pub joined: Vec<String>,
-    /// When the first channel was created. If it is not complete, when it was seen.
-    pub started: SystemTime,
-    /// When the last channel ended. `None` if it goes on, or if it is not known.
-    pub ended: Option<SystemTime>,
-    /// Whether it has everything. It does not if it started before the connection, or if
-    /// events were lost during it.
-    pub is_complete: bool,
-    /// The channels, in the order of their creation.
-    pub channels: Vec<CallChannel>,
-    /// What happened, in the order of the start of each step. Several can go on at once.
-    pub steps: Vec<Step>,
-    /// How many steps were left out, because it had too many: first the oldest agents that did
-    /// not answer.
-    pub omitted: usize,
-}
+/// The applications that read a menu. Any other one ends it, so that it does not have the digits
+/// of another application, such as the password of a voicemail.
+const MENUS: [&str; 3] = ["Background", "WaitExten", "Read"];
 
-/// A channel of a [`Call`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct CallChannel {
-    /// The ID of the channel, which does not change.
-    pub uniqueid: String,
-    /// Its last name, such as `PJSIP/100-00000001`.
-    pub name: String,
-    /// What it is.
-    pub kind: ChannelKind,
-    /// Its number.
-    pub caller_id_number: Option<String>,
-    /// Its name for the other side.
-    pub caller_id_name: Option<String>,
-    /// The extension where it started. For the one that calls, it is what was dialed.
-    pub extension: Option<String>,
-    /// The tenant, for a server that several customers share.
-    pub tenant_id: Option<String>,
-    /// When it was created.
-    pub started: SystemTime,
-    /// When it was answered.
-    pub answered: Option<SystemTime>,
-    /// When it ended.
-    pub ended: Option<SystemTime>,
-    /// The Q.850 cause of its end. 16 is a normal end, 17 busy, and 19 no answer.
-    pub cause: Option<u32>,
-}
-
-/// What a channel of a [`Call`] is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum ChannelKind {
-    /// Of a device of the server.
-    Phone,
-    /// Of a line to other servers. See [`Live::trunks`](super::Live::trunks).
-    Trunk,
-    /// One of the two halves of a `Local`, which only joins two parts of the dialplan.
-    Local,
-}
-
-/// Where a [`Call`] comes from and goes to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum Direction {
-    /// It came in by a trunk.
-    Inbound,
-    /// It went out by a trunk.
-    Outbound,
-    /// It has no trunk.
-    Internal,
-}
-
-/// A part of a [`Call`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct Step {
-    /// When it started.
-    pub started: SystemTime,
-    /// When it ended. `None` if it goes on, or if it is not known.
-    pub ended: Option<SystemTime>,
-    /// The `uniqueid` of the channel that does it.
-    pub channel: String,
-    /// What it does.
-    pub activity: Activity,
-}
-
-/// What happens in a [`Step`]. The channels are their `uniqueid`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Activity {
-    /// A menu (IVR) waits for digits, with `Background`, `WaitExten` or `Read`.
-    #[non_exhaustive]
-    Menu {
-        /// Where it is in the dialplan.
-        context: String,
-        /// Where it is in the dialplan.
-        extension: String,
-        /// What the caller pressed.
-        digits: String,
-        /// The extension where the call went in the same context: the option, `i` for a wrong
-        /// one, or `t` for none. `None` if it went to another context or ended.
-        choice: Option<String>,
-    },
-    /// Waits in a queue.
-    #[non_exhaustive]
-    Queue {
-        /// The name of the queue.
-        name: String,
-        /// How it ended. `None` while it waits, or if it is not known.
-        outcome: Option<QueueOutcome>,
-    },
-    /// Calls another channel, which rings.
-    #[non_exhaustive]
-    Ring {
-        /// The channel that rings.
-        to: String,
-        /// The queue that calls it, if it is an agent.
-        queue: Option<String>,
-        /// The name of the agent in the queue.
-        member: Option<String>,
-        /// Such as `ANSWER`, `BUSY`, `NOANSWER`, `CANCEL`, `CONGESTION` or `CHANUNAVAIL`.
-        /// An agent has `CANCEL` if another one answered.
-        result: Option<String>,
-    },
-    /// Two channels or more are connected.
-    #[non_exhaustive]
-    Talk {
-        /// The ID of the bridge.
-        bridge: String,
-        /// Every channel that was in it.
-        channels: Vec<String>,
-    },
-    /// Put the other side on hold.
-    Hold,
-    /// Transferred the call.
-    #[non_exhaustive]
-    Transfer {
-        /// Whether it talked to the target before.
-        is_attended: bool,
-        /// The context of the target. An attended one does not have it.
-        context: Option<String>,
-        /// The extension of the target. An attended one does not have it.
-        extension: Option<String>,
-        /// The channel that was transferred.
-        transferee: Option<String>,
-        /// The channel of the target. A blind one does not have it.
-        target: Option<String>,
-        /// `Success`, or why it failed. A blind one succeeds also if the target does not exist,
-        /// and the call ends then.
-        result: Option<String>,
-    },
-    /// Answered the call of another channel.
-    #[non_exhaustive]
-    Pickup {
-        /// The channel that was ringing.
-        target: Option<String>,
-    },
-    /// Is recorded.
-    Recording,
-    /// Is heard by a supervisor.
-    #[non_exhaustive]
-    Spied {
-        /// The channel of the supervisor, which is in another call.
-        by: String,
-    },
-}
-
-/// How the wait in a queue ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum QueueOutcome {
-    /// An agent answered.
-    Answered,
-    /// The caller hung up.
-    Abandoned,
-    /// The caller went on in the dialplan: by the timeout of the queue, because it had no
-    /// agents, or by a key.
-    Left,
-}
-
-impl Call {
-    /// The channel that started the call.
-    pub fn caller(&self) -> Option<&CallChannel> {
-        self.channels.first()
-    }
-
-    /// A channel, by its `uniqueid`.
-    pub fn channel(&self, uniqueid: &str) -> Option<&CallChannel> {
-        self.channels
-            .iter()
-            .find(|channel| channel.uniqueid == uniqueid)
-    }
-
-    /// Needs the trunks: see [`Live::trunks`](super::Live::trunks).
-    pub fn direction(&self) -> Direction {
-        let mut channels = self.channels.iter();
-        let first = channels.find(|channel| channel.kind != ChannelKind::Local);
-        let mut trunks = first.into_iter().chain(channels);
-        let is_called = |uniqueid: &str| {
-            let mut steps = self.steps.iter();
-            steps.any(|step| matches!(&step.activity, Activity::Ring { to, .. } if to == uniqueid))
-        };
-        match first {
-            Some(first) if first.kind == ChannelKind::Trunk && !is_called(&first.uniqueid) => {
-                Direction::Inbound
-            }
-            _ if trunks.any(|channel| channel.kind == ChannelKind::Trunk) => Direction::Outbound,
-            _ => Direction::Internal,
-        }
-    }
-
-    /// How long it waited in queues, until the end of the call or of what is known.
-    pub fn waited(&self) -> Duration {
-        self.time(|activity| matches!(activity, Activity::Queue { .. }))
-    }
-
-    /// How long someone talked, which includes the time on hold.
-    pub fn talked(&self) -> Duration {
-        self.time(|activity| matches!(activity, Activity::Talk { .. }))
-    }
-
-    /// The time with one of these steps or more. Those that go on do not count.
-    fn time(&self, is_counted: impl Fn(&Activity) -> bool) -> Duration {
-        let steps = self.steps.iter().filter(|step| is_counted(&step.activity));
-        let mut total = Duration::ZERO;
-        let mut counted_until = SystemTime::UNIX_EPOCH;
-        for step in steps {
-            let started = step.started.max(counted_until);
-            if let Some(ended) = step.ended.filter(|ended| *ended > started) {
-                total += ended.duration_since(started).unwrap_or_default();
-                counted_until = ended;
-            }
-        }
-        total
-    }
-}
-
-/// Where the last wait in a queue of a channel is.
-#[derive(Debug, Default)]
-struct Wait {
-    /// The step of the dialplan that runs the queue.
-    place: (Option<String>, Option<String>, Option<i32>),
-    is_abandoned: bool,
-    has_gone_on: bool,
-}
+/// The applications that can come between a menu and the extension that was chosen.
+const BETWEEN: [&str; 11] = [
+    "Answer",
+    "ExecIf",
+    "Goto",
+    "GotoIf",
+    "GotoIfTime",
+    "Log",
+    "MSet",
+    "NoOp",
+    "Playback",
+    "Set",
+    "Verbose",
+];
 
 #[derive(Debug)]
 struct Tracked {
@@ -274,9 +43,10 @@ struct Tracked {
     without_start: HashSet<String>,
     /// The channels that do not exist, and whose end was not seen.
     gone: HashSet<String>,
-    /// The channels that were left out.
-    dropped: Vec<String>,
-    waits: HashMap<String, Wait>,
+    /// The channels that hung up, or that something asked to end.
+    hung_up: HashSet<String>,
+    /// The channels whose last menu may still have a choice.
+    choosing: HashSet<String>,
     /// When it was over, plus [`GRACE`].
     finish_at: Option<Instant>,
 }
@@ -292,18 +62,23 @@ pub(super) struct Tracer {
     call_of: HashMap<String, String>,
     /// The channels in each bridge.
     bridges: HashMap<String, Vec<String>>,
-    trunks: Vec<String>,
-    /// The calls that were joined to another one by the last event.
-    joined: Vec<String>,
+    pub(super) trunks: Vec<String>,
+    /// The other calls that the last event changed, or joined to another one.
+    others: Vec<String>,
     /// The channels of the calls that finished.
     ended: Ended,
+    /// The time of the last event.
+    now: Option<SystemTime>,
     /// When to finish each call, in order. It may go on again before.
     to_finish: VecDeque<(Instant, String)>,
 }
 
 impl Tracer {
-    pub(super) fn add_trunks(&mut self, trunks: impl IntoIterator<Item = String>) {
-        self.trunks.extend(trunks);
+    pub(super) fn new(trunks: Vec<String>) -> Self {
+        Self {
+            trunks,
+            ..Self::default()
+        }
     }
 
     pub(super) fn calls(&self) -> impl Iterator<Item = &Call> {
@@ -319,13 +94,13 @@ impl Tracer {
         // The next answer of the server has the bridge of each channel.
         self.bridges.clear();
         for tracked in self.calls.values_mut() {
-            tracked.has_loss = true;
-            tracked.call.is_complete = false;
+            tracked.lose();
         }
     }
 
     /// Ends the channels that do not exist anymore, whose end was lost.
     pub(super) fn retain(&mut self, exists: impl Fn(&str) -> bool) {
+        let now = self.now.unwrap_or_else(SystemTime::now);
         let mut over = Vec::new();
         for (id, tracked) in &mut self.calls {
             let channels = tracked.call.channels.iter();
@@ -336,21 +111,28 @@ impl Tracer {
                 .gone
                 .extend(gone.map(|channel| channel.uniqueid.clone()));
             if tracked.gone.len() > count {
-                tracked.has_loss = true;
-                tracked.call.is_complete = false;
+                tracked.lose();
                 over.push(id.clone());
             }
-            for step in &mut tracked.call.steps {
-                if let Activity::Talk { bridge, .. } = &step.activity {
-                    let count = self.bridges.get(bridge).map_or(0, Vec::len);
-                    if tracked.has_loss && step.ended.is_none() && count < 2 {
-                        step.ended = Some(SystemTime::now());
-                    }
-                }
+            if tracked.has_loss {
+                let bridges = &self.bridges;
+                tracked.close_talks(|bridge| bridges.get(bridge).map_or(0, Vec::len) < 2, now);
             }
         }
         for id in over {
             self.check_end(&id);
+        }
+    }
+
+    /// Does not wait for the last events of the calls that are over.
+    pub(super) fn hurry(&mut self) {
+        let now = Instant::now();
+        for (at, id) in &mut self.to_finish {
+            let tracked = self.calls.get_mut(id);
+            if let Some(tracked) = tracked.filter(|tracked| tracked.finish_at == Some(*at)) {
+                tracked.finish_at = Some(now);
+                *at = now;
+            }
         }
     }
 
@@ -384,6 +166,7 @@ impl Tracer {
     }
 
     pub(super) fn apply(&mut self, event: &Event, at: SystemTime, changes: &mut VecDeque<Change>) {
+        self.now = Some(at);
         let id = match event {
             Event::Newchannel(event) => self.create(&event.channel, at),
             Event::Newstate(event) if event.channel.state == Some(6) => {
@@ -395,102 +178,86 @@ impl Tracer {
             Event::CoreShowChannel(show) => self.show(show, at),
             Event::Rename(event) => self.rename(event),
             Event::Hangup(event) => self.hang_up(event, at),
+            Event::HangupRequest(event) | Event::SoftHangupRequest(event) => {
+                self.change(&event.channel, at, |tracked, uniqueid| {
+                    tracked.hung_up.insert(uniqueid.to_string());
+                    None
+                })
+            }
             Event::Newexten(step) => self.change(&step.channel, at, |tracked, _| {
                 tracked.follow_dialplan(step, at)
             }),
             Event::DTMFEnd(key) if key.direction.as_deref() == Some("Received") => {
                 self.change(&key.channel, at, |tracked, uniqueid| {
                     let digit = key.digit.as_deref()?;
-                    let step = tracked.open(|step| {
-                        step.channel == uniqueid && matches!(step.activity, Activity::Menu { .. })
-                    })?;
+                    let step = tracked.open(|step| step.is_menu_of(uniqueid))?;
                     if let Activity::Menu { digits, .. } = &mut step.activity {
-                        digits.push_str(digit);
+                        if digits.len() < LIMIT {
+                            digits.push_str(digit);
+                        }
                     }
                     Some(())
                 })
             }
-            Event::DialBegin(dial) => {
-                self.ring(dial.caller.as_ref(), &dial.destination, at, |_| {})
-            }
-            Event::DialEnd(dial) => {
-                let status = dial.status.as_deref();
-                self.ring(dial.caller.as_ref(), &dial.destination, at, |step| {
-                    step.stop_ringing(status, at);
-                })
-            }
+            Event::DialBegin(dial) | Event::DialEnd(dial) => self.dial(dial, at),
             Event::AgentCalled(call) => {
-                let channels = (&call.caller, &call.agent);
-                self.ring_agent(channels, &call.queue, &call.member_name, at, None)
+                let (caller, agent) = (call.caller.as_ref(), call.agent.as_ref());
+                self.ring_agent(caller, agent, &call.queue, &call.member_name, at, None)
             }
             Event::AgentRingNoAnswer(call) => {
-                let (channels, status) = ((&call.caller, &call.agent), Some("NOANSWER"));
-                self.ring_agent(channels, &call.queue, &call.member_name, at, status)
+                let (caller, agent) = (call.caller.as_ref(), call.agent.as_ref());
+                let status = Some(RingStatus::NoAnswer);
+                self.ring_agent(caller, agent, &call.queue, &call.member_name, at, status)
             }
             Event::AgentConnect(call) => {
-                let (channels, status) = ((&call.caller, &call.agent), Some("ANSWER"));
-                let id = self.ring_agent(channels, &call.queue, &call.member_name, at, status);
+                let (caller, agent) = (call.caller.as_ref(), call.agent.as_ref());
+                let status = Some(RingStatus::Answered);
+                let id = self.ring_agent(caller, agent, &call.queue, &call.member_name, at, status);
                 let answer = |tracked: &mut Tracked, uniqueid: &str| {
-                    let step = tracked.last_queue(uniqueid)?;
-                    if let Activity::Queue { outcome, .. } = &mut step.activity {
-                        *outcome = Some(QueueOutcome::Answered);
-                    }
-                    Some(())
+                    tracked.end_queue(uniqueid, QueueOutcome::Answered)
                 };
-                let caller = call.caller.as_ref();
                 caller
                     .and_then(|caller| self.change(caller, at, answer))
                     .or(id)
             }
             Event::QueueCallerJoin(join) => self.change(&join.caller, at, |tracked, uniqueid| {
-                tracked.close_menu(uniqueid, None, at);
-                let wait = Wait {
-                    place: place(&join.caller),
-                    ..Wait::default()
-                };
-                tracked.waits.insert(uniqueid.to_string(), wait);
-                let (name, outcome) = (join.queue.clone(), None);
-                tracked.start(uniqueid, Activity::Queue { name, outcome }, at)
+                tracked.leave_menu(uniqueid, at);
+                // Some transfers also ask the channel to end, but it goes on.
+                tracked.hung_up.remove(uniqueid);
+                let (queue, outcome) = (join.queue.clone(), None);
+                tracked.start(uniqueid, Activity::Queue { queue, outcome }, at)
             }),
             Event::QueueCallerLeave(leave) => {
                 self.change(&leave.caller, at, |tracked, uniqueid| {
                     let step = tracked.last_queue(uniqueid)?;
                     step.ended = step.ended.or(Some(at));
-                    tracked.settle(uniqueid);
                     Some(())
                 })
             }
+            // It also comes when the queue ends the wait. But who gives up hangs up before it.
             Event::QueueCallerAbandon(abandon) => {
                 self.change(&abandon.caller, at, |tracked, uniqueid| {
-                    tracked.waits.get_mut(uniqueid)?.is_abandoned = true;
-                    tracked.settle(uniqueid)
+                    let outcome = match tracked.hung_up.contains(uniqueid) {
+                        true => QueueOutcome::Abandoned,
+                        false => QueueOutcome::Left,
+                    };
+                    tracked.end_queue(uniqueid, outcome)
                 })
             }
             Event::BridgeEnter(event) => self.enter(&event.bridge, &event.channel, at),
             Event::BridgeLeave(event) => self.leave(&event.bridge.uniqueid, &event.channel, at),
-            Event::Hold(event) => self.change(&event.channel, at, |tracked, uniqueid| {
-                tracked.start(uniqueid, Activity::Hold, at)
-            }),
+            Event::Hold(event) => self.begin(&event.channel, Activity::Hold {}, at),
             Event::Unhold(event) => self.stop(&event.channel, at, |activity| {
-                matches!(activity, Activity::Hold)
+                matches!(activity, Activity::Hold {})
             }),
-            Event::MixMonitorStart(event) => {
-                self.change(&event.channel, at, |tracked, uniqueid| {
-                    tracked.start(uniqueid, Activity::Recording, at)
-                })
-            }
+            Event::MixMonitorStart(event) => self.begin(&event.channel, Activity::Recording {}, at),
             Event::MixMonitorStop(event) => self.stop(&event.channel, at, |activity| {
-                matches!(activity, Activity::Recording)
+                matches!(activity, Activity::Recording {})
             }),
-            Event::ChanSpyStart(spy) => {
+            Event::ChanSpyStart(spy) => spy.spyee.as_ref().and_then(|spyee| {
                 let by = spy.spyer.uniqueid.clone();
-                let start = |tracked: &mut Tracked, uniqueid: &str| {
-                    tracked.start(uniqueid, Activity::Spied { by }, at)
-                };
-                spy.spyee
-                    .as_ref()
-                    .and_then(|spyee| self.change(spyee, at, start))
-            }
+                self.begin(spyee, Activity::Spied { by }, at)
+            }),
             Event::ChanSpyStop(spy) => {
                 let spyer = &spy.spyer.uniqueid;
                 spy.spyee.as_ref().and_then(|spyee| {
@@ -535,18 +302,7 @@ impl Tracer {
             }
             _ => None,
         };
-        let Some(id) = id else {
-            return;
-        };
-        let dropped = self
-            .calls
-            .get_mut(&id)
-            .map(|tracked| std::mem::take(&mut tracked.dropped));
-        for uniqueid in dropped.unwrap_or_default() {
-            self.call_of.remove(&uniqueid);
-            self.ended.add(uniqueid);
-        }
-        let ids = self.joined.drain(..).chain([id]);
+        let ids = self.others.drain(..).chain(id);
         changes.extend(ids.map(|id| Change::Call { id }));
     }
 
@@ -586,9 +342,9 @@ impl Tracer {
         let tracked = self
             .calls
             .entry(id.clone())
-            .or_insert_with(|| Tracked::new(&id, at));
+            .or_insert_with(|| Tracked::new(&id, at, !self.trunks.is_empty()));
         let kind = kind(&channel.name, &self.trunks);
-        tracked.add(CallChannel {
+        let dropped = tracked.add(CallChannel {
             uniqueid: uniqueid.clone(),
             name: channel.name.clone(),
             kind,
@@ -601,6 +357,10 @@ impl Tracer {
             ended: None,
             cause: None,
         });
+        if let Some(dropped) = dropped {
+            self.call_of.remove(&dropped);
+            self.ended.add(dropped);
+        }
         self.call_of.insert(uniqueid.clone(), id.clone());
         Some((id, true))
     }
@@ -625,7 +385,7 @@ impl Tracer {
             tracked.join(joined);
         }
         self.check_end(&to);
-        self.joined.push(from);
+        self.others.push(from);
         to
     }
 
@@ -654,7 +414,24 @@ impl Tracer {
         let Some(bridge) = &show.bridge_uniqueid else {
             return id;
         };
-        self.enter_bridge(bridge, &show.channel, at).or(id)
+        let call = self.call_of.get(&show.channel.uniqueid)?.clone();
+        let inside = self.bridges.entry(bridge.clone()).or_default();
+        // It does not say the type of the bridge. The channels of one call talk, but the ones of
+        // others may only be parked in the same place.
+        let call_of = &self.call_of;
+        let talks = inside.iter().any(|other| call_of.get(other) == Some(&call));
+        let others = inside.clone();
+        push_new(inside, &show.channel.uniqueid);
+        if !talks {
+            return id;
+        }
+        let tracked = self.calls.get_mut(&call)?;
+        for other in others.iter().chain([&show.channel.uniqueid]) {
+            if call_of.get(other) == Some(&call) {
+                tracked.talk(bridge, other, at);
+            }
+        }
+        Some(call)
     }
 
     fn rename(&mut self, event: &Rename) -> Option<String> {
@@ -672,6 +449,7 @@ impl Tracer {
             channel.ended = channel.ended.or(Some(at));
             channel.cause = channel.cause.or(event.cause);
             tracked.gone.remove(uniqueid);
+            tracked.hung_up.insert(uniqueid.to_string());
             bridges = tracked.close_steps_of(uniqueid, at);
             Some(())
         })?;
@@ -696,6 +474,44 @@ impl Tracer {
         }
     }
 
+    fn dial(&mut self, dial: &Dial, at: SystemTime) -> Option<String> {
+        // `DialBegin` does not have it.
+        let now = dial.status.as_deref().map(RingStatus::from_text);
+        self.ring(dial.caller.as_ref(), &dial.destination, at, |step| {
+            if let Activity::Ring { dial_string, .. } = &mut step.activity {
+                if dial.dial_string.is_some() {
+                    dial_string.clone_from(&dial.dial_string);
+                }
+            }
+            if now.is_some() {
+                step.stop_ringing(now, at);
+            }
+        })
+    }
+
+    fn ring_agent(
+        &mut self,
+        caller: Option<&Channel>,
+        agent: Option<&Channel>,
+        of: &str,
+        name: &Option<String>,
+        at: SystemTime,
+        now: Option<RingStatus>,
+    ) -> Option<String> {
+        self.ring(caller, agent?, at, |step| {
+            if let Activity::Ring {
+                queue, member_name, ..
+            } = &mut step.activity
+            {
+                *queue = Some(of.to_string());
+                member_name.clone_from(name);
+            }
+            if now.is_some() {
+                step.stop_ringing(now, at);
+            }
+        })
+    }
+
     /// Changes the last call to a channel, or adds it.
     fn ring(
         &mut self,
@@ -708,43 +524,31 @@ impl Tracer {
         // `Originate` calls without a caller.
         let caller = caller.unwrap_or(to);
         let id = self.change(caller, at, |tracked, uniqueid| {
-            let is_to = |step: &Step| matches!(&step.activity, Activity::Ring { to: id, .. } if *id == to.uniqueid);
-            tracked.close_menu(uniqueid, None, at);
-            if !tracked.call.steps.iter().any(is_to) {
-                let activity = Activity::Ring {
-                    to: to.uniqueid.clone(),
-                    queue: None,
-                    member: None,
-                    result: None,
-                };
-                tracked.start(uniqueid, activity, at);
-            }
-            change(tracked.call.steps.iter_mut().rev().find(|step| is_to(step))?);
+            tracked.leave_menu(uniqueid, at);
+            let is_known = |step: &Step| step.is_ring_to(&to.uniqueid);
+            let index = match tracked.call.steps.iter().rposition(is_known) {
+                Some(index) => index,
+                None => {
+                    let activity = Activity::Ring {
+                        to: to.uniqueid.clone(),
+                        queue: None,
+                        member_name: None,
+                        dial_string: None,
+                        status: None,
+                    };
+                    tracked.start(uniqueid, activity, at);
+                    tracked.call.steps.len() - 1
+                }
+            };
+            change(&mut tracked.call.steps[index]);
             Some(())
         });
         id.or(destination)
     }
 
-    fn ring_agent(
-        &mut self,
-        agent: (&Option<Channel>, &Option<Channel>),
-        queue: &str,
-        name: &Option<String>,
-        at: SystemTime,
-        status: Option<&str>,
-    ) -> Option<String> {
-        let (caller, agent) = (agent.0.as_ref(), agent.1.as_ref()?);
-        self.ring(caller, agent, at, |step| {
-            if let Activity::Ring {
-                queue: of, member, ..
-            } = &mut step.activity
-            {
-                *of = Some(queue.to_string());
-                member.clone_from(name);
-            }
-            if status.is_some() {
-                step.stop_ringing(status, at);
-            }
+    fn begin(&mut self, channel: &Channel, activity: Activity, at: SystemTime) -> Option<String> {
+        self.change(channel, at, |tracked, uniqueid| {
+            tracked.start(uniqueid, activity, at)
         })
     }
 
@@ -761,65 +565,67 @@ impl Tracer {
         })
     }
 
+    /// The calls of a bridge are not joined here. The server gives them one `linkedid` if they
+    /// are one call now, and does not in a conference.
     fn enter(&mut self, bridge: &Bridge, channel: &Channel, at: SystemTime) -> Option<String> {
+        let (id, is_new) = self.find(channel, at)?;
+        let unchanged = is_new.then(|| id.clone());
         // It only has channels that wait, such as the parked ones.
         if bridge.bridge_type.as_deref() == Some("holding") {
-            return self.change(channel, at, |_, _| None);
+            return unchanged;
         }
-        self.enter_bridge(&bridge.uniqueid, channel, at)
-    }
-
-    fn enter_bridge(&mut self, bridge: &str, channel: &Channel, at: SystemTime) -> Option<String> {
-        let (mut id, is_new) = self.find(channel, at)?;
-        let inside = self.bridges.entry(bridge.to_string()).or_default();
-        if !inside.contains(&channel.uniqueid) {
-            inside.push(channel.uniqueid.clone());
-        }
-        let inside = inside.clone();
-        for other in &inside {
-            if let Some(other) = self.call_of.get(other).cloned() {
-                id = self.join(id, other);
-            }
-        }
+        let inside = self.bridges.entry(bridge.uniqueid.clone()).or_default();
+        push_new(inside, &channel.uniqueid);
         if inside.len() < 2 {
-            return is_new.then_some(id);
+            return unchanged;
+        }
+        // The one that was alone starts to talk too.
+        if inside.len() == 2 {
+            let other = inside
+                .iter()
+                .find(|other| **other != channel.uniqueid)?
+                .clone();
+            if let Some(other_id) = self.call_of.get(&other).cloned() {
+                self.calls
+                    .get_mut(&other_id)?
+                    .talk(&bridge.uniqueid, &other, at);
+                self.others.extend((other_id != id).then_some(other_id));
+            }
         }
         let tracked = self.calls.get_mut(&id)?;
-        let is_it = |step: &Step| matches!(&step.activity, Activity::Talk { bridge: of, .. } if of == bridge);
-        if let Some(step) = tracked.open(is_it) {
-            if let Activity::Talk { channels, .. } = &mut step.activity {
-                if channels.contains(&channel.uniqueid) {
-                    return is_new.then_some(id);
-                }
-                push_limited(channels, channel.uniqueid.clone());
-            }
-        } else {
-            let (bridge, first) = (bridge.to_string(), inside[0].clone());
-            let channels = inside;
-            tracked.start(&first, Activity::Talk { bridge, channels }, at);
-        }
+        tracked.talk(&bridge.uniqueid, &channel.uniqueid, at)?;
         Some(id)
     }
 
     fn leave(&mut self, bridge: &str, channel: &Channel, at: SystemTime) -> Option<String> {
-        let mut count = 0;
+        let mut alone = None;
         if let Some(inside) = self.bridges.get_mut(bridge) {
             inside.retain(|uniqueid| *uniqueid != channel.uniqueid);
-            count = inside.len();
-            if count == 0 {
-                self.bridges.remove(bridge);
+            match inside.as_slice() {
+                [] => {
+                    self.bridges.remove(bridge);
+                }
+                [last] => alone = self.call_of.get(last).cloned(),
+                _ => {}
             }
         }
-        self.change(channel, at, |tracked, _| {
-            let is_it = |step: &Step| matches!(&step.activity, Activity::Talk { bridge: of, .. } if of == bridge);
-            tracked.open(is_it).filter(|_| count < 2)?.ended = Some(at);
-            Some(())
-        })
+        let id = self.change(channel, at, |tracked, uniqueid| {
+            tracked.stop_talking(bridge, uniqueid, at)
+        });
+        // The one that is alone does not talk anymore.
+        if let Some(alone) = alone {
+            if let Some(tracked) = self.calls.get_mut(&alone) {
+                tracked.close_talks(|of| of == bridge, at);
+            }
+            self.others
+                .extend((id.as_ref() != Some(&alone)).then_some(alone));
+        }
+        id
     }
 }
 
 impl Tracked {
-    fn new(id: &str, at: SystemTime) -> Self {
+    fn new(id: &str, at: SystemTime, has_trunks: bool) -> Self {
         Self {
             call: Call {
                 id: id.to_string(),
@@ -829,13 +635,14 @@ impl Tracked {
                 is_complete: true,
                 channels: Vec::new(),
                 steps: Vec::new(),
-                omitted: 0,
+                omitted_steps: 0,
+                has_trunks,
             },
             has_loss: false,
             without_start: HashSet::new(),
             gone: HashSet::new(),
-            dropped: Vec::new(),
-            waits: HashMap::new(),
+            hung_up: HashSet::new(),
+            choosing: HashSet::new(),
             finish_at: None,
         }
     }
@@ -844,19 +651,27 @@ impl Tracked {
         self.call.is_complete = !self.has_loss && self.without_start.is_empty();
     }
 
-    /// Adds a channel. Its creation is not seen, until [`Tracer::create`] says so.
-    fn add(&mut self, channel: CallChannel) {
+    fn lose(&mut self) {
+        self.has_loss = true;
+        self.check_complete();
+    }
+
+    /// Adds a channel, and returns the one that it leaves out. Its creation was not seen,
+    /// until [`Tracer::create`] says so.
+    fn add(&mut self, channel: CallChannel) -> Option<String> {
         self.finish_at = None;
         self.without_start.insert(channel.uniqueid.clone());
         self.check_complete();
         self.call.channels.push(channel);
-        if self.call.channels.len() > LIMIT {
-            let mut channels = self.call.channels.iter().skip(1);
-            if let Some(index) = channels.position(|channel| channel.ended.is_some()) {
-                let dropped = self.call.channels.remove(index + 1);
-                self.dropped.push(dropped.uniqueid);
-            }
+        if self.call.channels.len() <= LIMIT {
+            return None;
         }
+        let mut channels = self.call.channels.iter().skip(1);
+        let index = channels.position(|channel| channel.ended.is_some())?;
+        let dropped = self.call.channels.remove(index + 1).uniqueid;
+        self.hung_up.remove(&dropped);
+        self.choosing.remove(&dropped);
+        Some(dropped)
     }
 
     fn channel(&mut self, uniqueid: &str) -> Option<&mut CallChannel> {
@@ -888,16 +703,49 @@ impl Tracked {
         }
         self.call.channels.extend(other.call.channels);
         self.call.channels.sort_by_key(|channel| channel.started);
-        self.call.steps.extend(other.call.steps);
+        for step in other.call.steps {
+            self.add_joined(step);
+        }
         self.call.steps.sort_by_key(|step| step.started);
-        self.call.omitted += other.call.omitted;
+        self.call.omitted_steps += other.call.omitted_steps;
         self.has_loss |= other.has_loss;
         self.without_start.extend(other.without_start);
         self.gone.extend(other.gone);
-        self.dropped.extend(other.dropped);
-        self.waits.extend(other.waits);
+        self.hung_up.extend(other.hung_up);
+        self.choosing.extend(other.choosing);
         self.finish_at = None;
         self.check_complete();
+    }
+
+    /// Both calls have the same talk, if the server said late that they are one.
+    fn add_joined(&mut self, step: Step) {
+        if let Activity::Talk {
+            bridge,
+            participants,
+        } = &step.activity
+        {
+            let is_same = |known: &&mut Step| {
+                known.is_talk_of(bridge)
+                    && known.ended.map_or(true, |ended| step.started < ended)
+                    && step.ended.map_or(true, |ended| known.started < ended)
+            };
+            if let Some(known) = self.call.steps.iter_mut().find(is_same) {
+                known.started = known.started.min(step.started);
+                known.ended = known
+                    .ended
+                    .zip(step.ended)
+                    .map(|(one, other)| one.max(other));
+                if let Activity::Talk {
+                    participants: all, ..
+                } = &mut known.activity
+                {
+                    all.extend(participants.iter().cloned());
+                    all.sort_by_key(|participant| participant.entered);
+                }
+                return;
+            }
+        }
+        self.call.steps.push(step);
     }
 
     fn start(&mut self, channel: &str, activity: Activity, at: SystemTime) -> Option<()> {
@@ -909,8 +757,8 @@ impl Tracked {
         });
         if self.call.steps.len() > LIMIT {
             let is_unanswered = |step: &Step| match &step.activity {
-                Activity::Ring { result, .. } => {
-                    step.ended.is_some() && result.as_deref() != Some("ANSWER")
+                Activity::Ring { status, .. } => {
+                    step.ended.is_some() && *status != Some(RingStatus::Answered)
                 }
                 _ => false,
             };
@@ -921,7 +769,7 @@ impl Tracked {
                 steps.position(|step| step.ended.is_some())
             });
             self.call.steps.remove(index.unwrap_or_default());
-            self.call.omitted += 1;
+            self.call.omitted_steps += 1;
         }
         Some(())
     }
@@ -936,13 +784,15 @@ impl Tracked {
     /// It can come after what it causes. But who transfers does it before leaving the bridge.
     fn transfer(&mut self, channel: &str, activity: Activity, at: SystemTime) -> Option<()> {
         let mut steps = self.call.steps.iter().rev();
-        let last = steps.find(|step| match &step.activity {
-            Activity::Talk { channels, .. } => channels.iter().any(|inside| inside == channel),
-            _ => false,
+        let last = steps.find_map(|step| match &step.activity {
+            Activity::Talk { participants, .. } => {
+                let mut inside = participants.iter().rev();
+                inside.find(|inside| inside.uniqueid == channel)
+            }
+            _ => None,
         });
-        let at = last
-            .and_then(|step| step.ended)
-            .map_or(at, |ended| ended.min(at));
+        let left = last.and_then(|inside| inside.left);
+        let at = left.map_or(at, |left| left.min(at));
         self.happen(channel, activity, at)?;
         self.call.steps.sort_by_key(|step| step.started);
         Some(())
@@ -954,15 +804,81 @@ impl Tracked {
         steps.find(|step| step.ended.is_none() && is_it(step))
     }
 
-    fn close_menu(&mut self, channel: &str, chosen: Option<&str>, at: SystemTime) -> Option<()> {
-        let is_menu =
-            |step: &Step| step.channel == channel && matches!(step.activity, Activity::Menu { .. });
-        let step = self.open(is_menu)?;
-        step.ended = Some(at);
-        if let Activity::Menu { choice, .. } = &mut step.activity {
-            *choice = chosen.map(str::to_string);
+    fn talk(&mut self, bridge: &str, channel: &str, at: SystemTime) -> Option<()> {
+        let participant = Participant {
+            uniqueid: channel.to_string(),
+            entered: at,
+            left: None,
+        };
+        let Some(step) = self.open(|step| step.is_talk_of(bridge)) else {
+            let (bridge, participants) = (bridge.to_string(), vec![participant]);
+            return self.start(
+                channel,
+                Activity::Talk {
+                    bridge,
+                    participants,
+                },
+                at,
+            );
+        };
+        let Activity::Talk { participants, .. } = &mut step.activity else {
+            return None;
+        };
+        let is_inside = |inside: &Participant| inside.uniqueid == channel && inside.left.is_none();
+        if participants.iter().any(is_inside) {
+            return None;
+        }
+        if participants.len() < LIMIT {
+            participants.push(participant);
         }
         Some(())
+    }
+
+    fn stop_talking(&mut self, bridge: &str, channel: &str, at: SystemTime) -> Option<()> {
+        let step = self.open(|step| step.is_talk_of(bridge))?;
+        let Activity::Talk { participants, .. } = &mut step.activity else {
+            return None;
+        };
+        for inside in participants
+            .iter_mut()
+            .filter(|inside| inside.uniqueid == channel)
+        {
+            inside.left = inside.left.or(Some(at));
+        }
+        if participants.iter().all(|inside| inside.left.is_some()) {
+            step.ended = Some(at);
+        }
+        Some(())
+    }
+
+    fn close_talks(&mut self, is_over: impl Fn(&str) -> bool, at: SystemTime) {
+        for step in self
+            .call
+            .steps
+            .iter_mut()
+            .filter(|step| step.ended.is_none())
+        {
+            if let Activity::Talk {
+                bridge,
+                participants,
+            } = &mut step.activity
+            {
+                if is_over(bridge) {
+                    step.ended = Some(at);
+                    for inside in participants {
+                        inside.left = inside.left.or(Some(at));
+                    }
+                }
+            }
+        }
+    }
+
+    /// The call went on, without a choice.
+    fn leave_menu(&mut self, channel: &str, at: SystemTime) {
+        self.choosing.remove(channel);
+        if let Some(step) = self.open(|step| step.is_menu_of(channel)) {
+            step.ended = Some(at);
+        }
     }
 
     /// The end of a channel. Returns the bridges where it was.
@@ -971,8 +887,11 @@ impl Tracked {
         let steps = self.call.steps.iter_mut();
         for step in steps.filter(|step| step.ended.is_none()) {
             match &step.activity {
-                Activity::Talk { bridge, channels } => {
-                    if channels.iter().any(|uniqueid| uniqueid == channel) {
+                Activity::Talk {
+                    bridge,
+                    participants,
+                } => {
+                    if participants.iter().any(|inside| inside.uniqueid == channel) {
                         bridges.push(bridge.clone());
                     }
                 }
@@ -990,63 +909,58 @@ impl Tracked {
             .find(|step| step.channel == channel && matches!(step.activity, Activity::Queue { .. }))
     }
 
-    /// Decides between who gave up and who went on in the dialplan. The server says that both
-    /// gave up.
-    fn settle(&mut self, channel: &str) -> Option<()> {
-        let wait = self.waits.get(channel)?;
-        let (is_abandoned, has_gone_on) = (wait.is_abandoned, wait.has_gone_on);
-        let step = self.last_queue(channel)?;
-        let is_over = step.ended.is_some();
-        let Activity::Queue { outcome, .. } = &mut step.activity else {
-            return None;
-        };
-        let now = match outcome {
-            Some(QueueOutcome::Answered) => return None,
-            _ if has_gone_on && (is_over || is_abandoned) => Some(QueueOutcome::Left),
-            _ if is_abandoned => Some(QueueOutcome::Abandoned),
-            _ => return None,
-        };
-        (*outcome != now).then(|| *outcome = now)
+    /// The first outcome is the one that counts.
+    fn end_queue(&mut self, channel: &str, now: QueueOutcome) -> Option<()> {
+        match &mut self.last_queue(channel)?.activity {
+            Activity::Queue { outcome, .. } if outcome.is_none() => {
+                *outcome = Some(now);
+                Some(())
+            }
+            _ => None,
+        }
     }
 
-    fn follow_dialplan(&mut self, step: &Newexten, at: SystemTime) -> Option<()> {
-        let channel = &step.channel;
+    fn follow_dialplan(&mut self, now: &Newexten, at: SystemTime) -> Option<()> {
+        let channel = &now.channel;
         let uniqueid = &channel.uniqueid;
-        let mut changed = None;
-        // The extension that runs after a channel hung up.
-        let is_after = channel.extension.as_deref() == Some("h");
-        if let Some(wait) = self.waits.get_mut(uniqueid).filter(|_| !is_after) {
-            if wait.place != place(channel) {
-                wait.has_gone_on = true;
-                changed = self.settle(uniqueid);
-            }
-        }
-        let is_menu = |step: &Step| {
-            step.channel == *uniqueid && matches!(step.activity, Activity::Menu { .. })
+        let application = now.application.as_deref().unwrap_or_default();
+        let is_in = |list: &[&str]| {
+            list.iter()
+                .any(|name| name.eq_ignore_ascii_case(application))
         };
-        let (context, extension) = (channel.context.as_ref()?, channel.extension.as_ref()?);
-        if let Some(menu) = self.open(is_menu) {
-            if let Activity::Menu {
-                context: of,
+        let (here, extension) = (channel.context.as_ref()?, channel.extension.as_ref()?);
+        let mut changed = None;
+
+        let mut steps = self.call.steps.iter_mut().rev();
+        let menu = steps.find(|step| step.is_menu_of(uniqueid));
+        if let Some(menu) = menu.filter(|_| self.choosing.contains(uniqueid)) {
+            let Activity::Menu {
+                context,
                 extension: from,
+                choice,
                 ..
-            } = &menu.activity
-            {
-                if of == context && from == extension {
-                    return changed;
-                }
-                let chosen = (of == context && !is_after).then_some(extension.as_str());
-                changed = self.close_menu(uniqueid, chosen, at);
+            } = &mut menu.activity
+            else {
+                return None;
+            };
+            let is_here = context == here && from == extension;
+            if is_here && is_in(&MENUS) && menu.ended.is_none() {
+                return None;
             }
+            // The extension `h` runs after the channel hung up.
+            if !is_here && context == here && extension != "h" {
+                *choice = Some(extension.clone());
+            }
+            if !is_here || !is_in(&BETWEEN) {
+                self.choosing.remove(uniqueid);
+            }
+            changed = (!is_here || menu.ended.is_none()).then_some(());
+            menu.ended = menu.ended.or(Some(at));
         }
-        let application = step.application.as_deref().unwrap_or_default();
-        let menus = ["Background", "WaitExten", "Read"];
-        if menus
-            .iter()
-            .any(|menu| menu.eq_ignore_ascii_case(application))
-        {
+        if is_in(&MENUS) {
+            self.choosing.insert(uniqueid.clone());
             let activity = Activity::Menu {
-                context: context.clone(),
+                context: here.clone(),
                 extension: extension.clone(),
                 digits: String::new(),
                 choice: None,
@@ -1077,36 +991,24 @@ impl Tracked {
     }
 }
 
-impl Step {
-    /// The first result is the one that counts: an agent that did not answer in time also gets
-    /// a `CANCEL`.
-    fn stop_ringing(&mut self, status: Option<&str>, at: SystemTime) {
-        self.ended = self.ended.or(Some(at));
-        if let Activity::Ring { result, .. } = &mut self.activity {
-            if result.is_none() {
-                *result = status.map(str::to_string);
-            }
-        }
-    }
-}
-
-fn place(channel: &Channel) -> (Option<String>, Option<String>, Option<i32>) {
-    let (context, extension) = (channel.context.clone(), channel.extension.clone());
-    (context, extension, channel.priority)
-}
-
 fn kind(name: &str, trunks: &[String]) -> ChannelKind {
     // The server adds a dash and a number to the name of the device.
     let device = name.rsplit_once('-').map_or(name, |(device, _)| device);
     match name.starts_with("Local/") {
         true => ChannelKind::Local,
         false if trunks.iter().any(|trunk| trunk == device) => ChannelKind::Trunk,
-        false => ChannelKind::Phone,
+        false => ChannelKind::Device,
     }
 }
 
 fn push_limited(items: &mut Vec<String>, item: String) {
     if items.len() < LIMIT {
         items.push(item);
+    }
+}
+
+fn push_new(items: &mut Vec<String>, item: &str) {
+    if !items.iter().any(|known| known == item) {
+        items.push(item.to_string());
     }
 }

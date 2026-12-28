@@ -1,4 +1,5 @@
-use super::calls::{Call, Tracer};
+use super::call::Call;
+use super::calls::Tracer;
 use super::{Change, Part};
 use crate::events::{Channel, ContactStatus, Event, QueueEntry, QueueMember, QueueParams};
 use crate::{AmiMessage, Tenant};
@@ -165,6 +166,7 @@ pub struct State {
     ended: Ended,
     tenant: Option<Tenant>,
     tracer: Option<Tracer>,
+    trunks: Vec<String>,
 }
 
 /// In [`Known::seen`], for a channel that ended after the question. The answer can still have
@@ -279,8 +281,23 @@ impl State {
         })
     }
 
-    pub(super) fn trace(&mut self) -> &mut Tracer {
-        self.tracer.get_or_insert_with(Tracer::default)
+    pub(super) fn trace(&mut self) {
+        let trunks = self.trunks.clone();
+        self.tracer.get_or_insert_with(|| Tracer::new(trunks));
+    }
+
+    pub(super) fn set_trunks(&mut self, trunks: Vec<String>) {
+        if let Some(tracer) = &mut self.tracer {
+            tracer.trunks.clone_from(&trunks);
+        }
+        self.trunks = trunks;
+    }
+
+    /// Nothing else comes.
+    pub(super) fn hurry_calls(&mut self) {
+        if let Some(tracer) = &mut self.tracer {
+            tracer.hurry();
+        }
     }
 
     /// When to call [`finish_calls`](Self::finish_calls).
@@ -465,10 +482,10 @@ impl State {
             tracer.apply(&event, time_of(message), &mut traced);
             // The ones that were joined to another one do not exist anymore.
             traced.retain(|change| match change {
-                Change::Call { id } => match self.tracer.as_ref().and_then(|t| t.call(id)) {
-                    Some(call) => self.owns_call(call),
-                    None => self.tenant.is_none(),
-                },
+                Change::Call { id } => {
+                    let call = self.tracer.as_ref().and_then(|tracer| tracer.call(id));
+                    call.map_or(true, |call| self.owns_call(call))
+                }
                 _ => true,
             });
             changes.append(&mut traced);

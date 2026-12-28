@@ -64,8 +64,8 @@
 //!     for step in &call.steps {
 //!         match &step.activity {
 //!             Activity::Menu { digits, .. } => println!("pressed {digits}"),
-//!             Activity::Queue { name, outcome, .. } => println!("{name}: {outcome:?}"),
-//!             Activity::Ring { to, result, .. } => println!("{to} rang: {result:?}"),
+//!             Activity::Queue { queue, outcome, .. } => println!("{queue}: {outcome:?}"),
+//!             Activity::Ring { to, status, .. } => println!("{to} rang: {status:?}"),
 //!             _ => {}
 //!         }
 //!     }
@@ -107,6 +107,7 @@
 
 #![warn(missing_docs)]
 
+mod call;
 mod calls;
 #[cfg(test)]
 mod calls_tests;
@@ -114,7 +115,10 @@ mod state;
 #[cfg(test)]
 mod tests;
 
-pub use calls::{Activity, Call, CallChannel, ChannelKind, Direction, QueueOutcome, Step};
+pub use call::{
+    Activity, Call, CallChannel, ChannelKind, Direction, Participant, QueueOutcome, RingStatus,
+    Step,
+};
 pub use state::{Caller, Contact, DeviceState, LiveChannel, Phone, Queue, State};
 
 use crate::actions::{is_empty_list, CoreShowChannels, PJSIPShowEndpoints, QueueStatus};
@@ -235,6 +239,8 @@ pub struct Live<S> {
     /// When to ask, if it has to.
     ask_at: Option<Instant>,
     asked_at: Option<Instant>,
+    /// Whether the updates ended.
+    has_ended: bool,
     changes: VecDeque<Change>,
 }
 
@@ -253,6 +259,7 @@ impl<S: Stream<Item = Update> + Unpin> Live<S> {
             answers: JoinSet::new(),
             ask_at: None,
             asked_at: None,
+            has_ended: false,
             changes: VecDeque::new(),
         }
     }
@@ -271,6 +278,9 @@ impl<S: Stream<Item = Update> + Unpin> Live<S> {
     /// [`State::calls`], and [`Change::CallEnded`] for the whole of it. It also keeps the
     /// [`channels`](Self::channels).
     ///
+    /// With [`tenant`](Self::tenant), a call is of the customer if one of its channels is, and
+    /// has all of its channels, also the ones of others.
+    ///
     /// The times are the ones of the server with `timestampevents = yes` in `manager.conf`.
     /// Without it, they are when each event is read.
     pub fn calls(mut self) -> Self {
@@ -279,12 +289,12 @@ impl<S: Stream<Item = Update> + Unpin> Live<S> {
     }
 
     /// The names of the devices that are trunks, such as `PJSIP/provider`, for the
-    /// [`calls`](Self::calls): the server does not say it. Call it before
-    /// [`next`](Self::next).
+    /// [`calls`](Self::calls): the server does not say it. They replace the ones of another
+    /// use. Call it before [`next`](Self::next).
     pub fn trunks<T: Into<String>>(mut self, names: impl IntoIterator<Item = T>) -> Self {
         self.state
-            .trace()
-            .add_trunks(names.into_iter().map(Into::into));
+            .set_trunks(names.into_iter().map(Into::into).collect());
+
         self
     }
 
@@ -339,12 +349,21 @@ impl<S: Stream<Item = Update> + Unpin> Live<S> {
             if let Some(change) = self.changes.pop_front() {
                 return Some(change);
             }
+            if self.has_ended {
+                return None;
+            }
             let ask_at = self.ask_at.unwrap_or_else(Instant::now);
             let timer = finish_at.unwrap_or_else(Instant::now);
             tokio::select! {
                 // First the updates that arrived: one of them may be the connection.
                 biased;
-                update = self.updates.next() => self.read(update?),
+                update = self.updates.next(), if !self.has_ended => match update {
+                    Some(update) => self.read(update),
+                    None => {
+                        self.has_ended = true;
+                        self.state.hurry_calls();
+                    }
+                },
                 Some(answer) = self.answers.join_next() => self.read_answer(answer),
                 () = tokio::time::sleep_until(ask_at), if self.ask_at.is_some() => self.ask(),
                 () = tokio::time::sleep_until(timer), if finish_at.is_some() => {}

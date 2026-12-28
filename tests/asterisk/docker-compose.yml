@@ -32,6 +32,9 @@ services:
   sipp-answer:
     <<: *sipp
     command: [-sn, uas]
+  sipp-transfer:
+    <<: *sipp
+    command: [-sf, /scenarios/transfer.xml]
   sipp-busy:
     <<: *sipp
     command: [-sf, /scenarios/busy.xml]
@@ -60,6 +63,8 @@ services:
       asterisk:
         condition: service_healthy
       sipp-answer:
+        condition: service_started
+      sipp-transfer:
         condition: service_started
       sipp-busy:
         condition: service_started

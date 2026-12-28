@@ -576,6 +576,7 @@ async fn pjsip_show_endpoints_lists_every_endpoint() {
             "sipp-busy",
             "sipp-call",
             "sipp-register",
+            "sipp-transfer",
             "trunk-a",
             "trunk-b",
             "two-aors"
@@ -2432,7 +2433,10 @@ mod live {
     use asterisk_manager::actions::*;
     use asterisk_manager::live::{Change, Live, State};
 
-    async fn until<S: Stream<Item = Update> + Unpin>(live: &mut Live<S>, wanted: &Change) {
+    pub(super) async fn until<S: Stream<Item = Update> + Unpin>(
+        live: &mut Live<S>,
+        wanted: &Change,
+    ) {
         let search = async { while live.next().await.as_ref().expect("ended") != wanted {} };
         let result = timeout(RECOVERY_TIMEOUT, search).await;
         assert!(result.is_ok(), "no {wanted:?}");
@@ -2676,9 +2680,10 @@ mod live {
 
 /// The trace of each call, of a real one of each kind.
 mod calls {
+    use super::live::until as until_change;
     use super::*;
     use asterisk_manager::actions::*;
-    use asterisk_manager::live::{Activity, Call, Change, Direction, Live};
+    use asterisk_manager::live::{Activity, Call, Change, Direction, Live, RingStatus};
     use asterisk_manager::Tenant;
     use std::pin::Pin;
 
@@ -2689,7 +2694,7 @@ mod calls {
             Box::pin(manager.messages_stream().await);
         let trunks = ["PJSIP/trunk-a", "PJSIP/trunk-b", "PJSIP/sipp-call"];
         let mut live = Live::new(manager.clone(), updates).calls().trunks(trunks);
-        while live.next().await.expect("ended") != Change::Ready {}
+        until_change(&mut live, &Change::Ready).await;
         live
     }
 
@@ -2738,11 +2743,18 @@ mod calls {
             let activity = match &step.activity {
                 Activity::Ring { to, .. } if *to == call.id && to == &step.channel => continue,
                 Activity::Ring {
-                    to, queue, result, ..
+                    to, queue, status, ..
                 } => {
                     let queue = queue.as_ref().map(|queue| format!(" for {queue}"));
-                    let queue = queue.unwrap_or_default();
-                    format!("ring {}{queue}: {}", who(to), text(result))
+                    let status = match status {
+                        Some(RingStatus::Answered) => "ANSWER",
+                        Some(RingStatus::Busy) => "BUSY",
+                        Some(RingStatus::NoAnswer) => "NOANSWER",
+                        Some(RingStatus::Cancelled) => "CANCEL",
+                        Some(other) => panic!("{other:?}"),
+                        None => "-",
+                    };
+                    format!("ring {}{}: {status}", who(to), queue.unwrap_or_default())
                 }
                 Activity::Menu {
                     context,
@@ -2752,9 +2764,12 @@ mod calls {
                 } => {
                     format!("menu {context} [{digits}]: {}", text(choice))
                 }
-                Activity::Queue { name, outcome, .. } => format!("queue {name}: {outcome:?}"),
-                Activity::Talk { channels, .. } => {
-                    let mut names: Vec<_> = channels.iter().map(|id| who(id)).collect();
+                Activity::Queue { queue, outcome, .. } => format!("queue {queue}: {outcome:?}"),
+                Activity::Talk { participants, .. } => {
+                    let mut names: Vec<_> = participants
+                        .iter()
+                        .map(|inside| who(&inside.uniqueid))
+                        .collect();
                     names.sort();
                     format!("talk {}", names.join("+"))
                 }
@@ -2778,7 +2793,10 @@ mod calls {
                     let target = target.as_ref().map(|id| who(id));
                     format!("pickup {}", text(&target))
                 }
-                other => format!("{other:?}").to_lowercase(),
+                Activity::Hold { .. } => "hold".to_string(),
+                Activity::Recording { .. } => "recording".to_string(),
+                Activity::Spied { by, .. } => format!("spied by {by}"),
+                other => panic!("{other:?}"),
             };
             lines.push(format!("{} {activity}", who(&step.channel)));
         }
@@ -2853,7 +2871,7 @@ mod calls {
         let caller = answered.channel(&format!("{};2", answered.id)).unwrap();
         assert_eq!(caller.caller_id_number.as_deref(), Some("200"));
         assert_eq!(caller.extension.as_deref(), Some("phone"));
-        assert_eq!(answered.direction(), Direction::Internal);
+        assert_eq!(answered.direction(), Some(Direction::Internal));
 
         assert_eq!(steps(&busy), ["me ring PJSIP/sipp-busy: BUSY"]);
         assert_eq!(busy.caller().unwrap().cause, Some(17));
@@ -2886,8 +2904,17 @@ mod calls {
             "PJSIP/trunk-b talk PJSIP/trunk-b+me",
         ];
         assert_eq!(steps(&outbound), expected);
-        assert_eq!(outbound.direction(), Direction::Outbound);
-        assert_eq!(inbound.direction(), Direction::Inbound);
+        let dialed: Vec<_> = outbound
+            .steps
+            .iter()
+            .filter_map(|step| match &step.activity {
+                Activity::Ring { dial_string, .. } => dial_string.as_deref(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dialed[1..], ["5550100@trunk-a", "5550100@trunk-b"]);
+        assert_eq!(outbound.direction(), Some(Direction::Outbound));
+        assert_eq!(inbound.direction(), Some(Direction::Inbound));
         let caller = inbound.caller().unwrap();
         assert_eq!(caller.extension.as_deref(), Some("sipp-call"));
         assert!(caller.answered.is_some());
@@ -2936,8 +2963,9 @@ mod calls {
             manager.send(Hangup::new(&id)).await.unwrap();
             ended(&mut live, |call| call.id == id).await
         };
-        let (two, rrmemory, leastrecent, ringall, abandoned) = tokio::join!(
+        let (two, timeout, rrmemory, leastrecent, ringall, abandoned) = tokio::join!(
             trace("queues@trace"),
+            trace("timeout@trace"),
             trace("queue-trace-rrmemory@trace"),
             trace("queue-trace-leastrecent@trace"),
             trace("queue-trace-ringall@trace"),
@@ -2956,6 +2984,13 @@ mod calls {
         ];
         assert_eq!(steps(&two), expected);
         assert!(two.waited() > Duration::from_secs(3), "{two:?}");
+
+        // There is nothing in the dialplan after the queue.
+        let expected = [
+            "me queue trace-timeout: Some(Left)",
+            &format!("{ringing} for trace-timeout: NOANSWER"),
+        ];
+        assert_eq!(steps(&timeout), expected);
 
         // One after the other.
         let expected = [
@@ -3053,6 +3088,42 @@ mod calls {
 
     #[tokio::test]
     #[ignore = "requires a running Asterisk server"]
+    async fn phone_transfers_the_call() {
+        let call = trace("queue-trace-phone@trace").await;
+        let expected = [
+            "me queue trace-phone: Some(Answered)",
+            "me ring PJSIP/sipp-transfer for trace-phone: ANSWER",
+            "PJSIP/sipp-transfer talk PJSIP/sipp-transfer+me",
+            "PJSIP/sipp-transfer blind me to 7: Success",
+        ];
+        assert_eq!(steps(&call), expected);
+        // The caller went on, without the agent.
+        let agent = call
+            .channels
+            .iter()
+            .find(|channel| channel.name.contains("transfer"));
+        assert!(agent.unwrap().ended.unwrap() + Duration::from_secs(2) < call.ended.unwrap());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn calls_in_a_conference_are_not_joined() {
+        let manager = connect().await;
+        let mut live = follow(&manager).await;
+        let ids = [unique_id(), unique_id(), unique_id()];
+        for id in &ids {
+            manager.send(call_to(id, "conference@trace")).await.unwrap();
+        }
+        for _ in &ids {
+            let call = ended(&mut live, |call| ids.contains(&call.id)).await;
+            assert!(call.joined.is_empty(), "{call:?}");
+            assert_eq!(steps(&call), ["me talk me"]);
+            assert!(call.talked() > Duration::from_secs(1), "{call:?}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
     async fn attended_transfer_joins_the_target() {
         let call = talk_and("queue-trace-attended@trace", async |manager, live, call| {
             let caller = name(call, "Local/queue");
@@ -3124,9 +3195,9 @@ mod calls {
         let expected = [
             "PJSIP/sipp-answer pickup Local/ringing@ami-test",
             "PJSIP/sipp-answer ring PJSIP/sipp-answer: ANSWER",
-            "PJSIP/sipp-answer talk PJSIP/sipp-answer+me",
             "me ring Local/ringing@ami-test: -",
             "me ring PJSIP/sipp-answer: ANSWER",
+            "me talk PJSIP/sipp-answer+me",
         ];
         assert_eq!(found, expected);
     }
@@ -3145,7 +3216,7 @@ mod calls {
         server.send(wait(&ids[0])).await.unwrap();
         let (manager, updates) = builder.connect_with_messages().await.unwrap();
         let mut live = Live::new(manager, updates).calls();
-        while live.next().await.expect("ended") != Change::Ready {}
+        until_change(&mut live, &Change::Ready).await;
         server.send(wait(&ids[1])).await.unwrap();
         let until_ready = |live: &Live<_>, id: &str| live.state().call(id).is_some();
         while !until_ready(&live, &ids[1]) {
@@ -3153,7 +3224,7 @@ mod calls {
         }
 
         proxy.set(Network::Down);
-        while live.next().await.expect("ended") != Change::NotReady {}
+        until_change(&mut live, &Change::NotReady).await;
         server.send(Hangup::new(&ids[1])).await.unwrap();
         server.send(wait(&ids[2])).await.unwrap();
         proxy.set(Network::Up);
@@ -3228,7 +3299,7 @@ mod calls {
         let expected = [
             format!("{agent} recording"),
             format!("{agent} ring {agent}: ANSWER"),
-            format!("{agent} spied {{ by: {supervisor:?} }}"),
+            format!("{agent} spied by {supervisor}"),
             format!("{agent} talk {agent}+{agent}"),
         ];
         assert_eq!(found, expected);
