@@ -403,7 +403,7 @@ manager.send(spy).await?;
 manager.send(MixMonitor::new(&channel, "sales/call.wav")).await?;
 
 // The same as `dialplan reload` in the command line of the server
-manager.send(DialplanReload::new()).await?;
+manager.send(Reload::dialplan()).await?;
 
 // Who is registered now. `Event::ContactStatus` tells what changes after that
 for message in manager.list(PJSIPShowEndpoints::new()).await? {

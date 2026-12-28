@@ -34,7 +34,7 @@ mod queues;
 
 pub use channels::{
     ChanSpy, ChannelTalkingStop, CoreShowChannel, Dtmf, HangupRequest, MusicOnHoldStart,
-    NewAccountCode, Newexten, Pickup, Rename, VarSet,
+    NewAccountCode, NewCallerid, Newexten, Pickup, Rename, VarSet,
 };
 pub use devices::{
     ContactList, ContactStatus, DeviceStateChange, EndpointList, ExtensionStatus, FullyBooted,
@@ -135,7 +135,7 @@ pub enum Event {
     /// A channel started a step of the dialplan.
     Newexten(Newexten),
     /// The number or the name of a channel changed.
-    NewCallerid(ChannelEvent),
+    NewCallerid(NewCallerid),
     /// The account code of a channel changed.
     NewAccountCode(NewAccountCode),
     /// The device or the network asked a channel to end.
@@ -548,7 +548,7 @@ impl Event {
         let channel = |prefix| Channel::parse(message, prefix);
         let bridge = |prefix| Bridge::parse(message, prefix);
         let text = |name| text(message, name);
-        let seconds = |name| number(message, name).map(Duration::from_secs);
+        let seconds = |name| seconds(message, name);
         let event = match message.name() {
             "Newchannel" => Self::Newchannel(ChannelEvent::parse(message)?),
             "Newstate" => Self::Newstate(ChannelEvent::parse(message)?),
@@ -645,7 +645,7 @@ impl Event {
                     caller: call.caller,
                     agent: call.agent,
                     // The only one in milliseconds.
-                    ring_time: number(message, "RingTime").map(Duration::from_millis),
+                    ring_time: milliseconds(message, "RingTime"),
                 }))
             }
             "QueueMemberAdded" => Self::QueueMemberAdded(QueueMember::parse(message)?),
@@ -675,7 +675,7 @@ impl Event {
             "ListDialplan" => Self::ListDialplan(ListDialplan::parse(message)?),
             "ExtensionStatus" => Self::ExtensionStatus(ExtensionStatus::parse(message)?),
             "UserEvent" => Self::UserEvent(UserEvent::parse(message)?),
-            "NewCallerid" => Self::NewCallerid(ChannelEvent::parse(message)?),
+            "NewCallerid" => Self::NewCallerid(NewCallerid::parse(message)?),
             "MusicOnHoldStop" => Self::MusicOnHoldStop(ChannelEvent::parse(message)?),
             "ChannelTalkingStart" => Self::ChannelTalkingStart(ChannelEvent::parse(message)?),
             "QueueMember" => Self::QueueMember(QueueMember::parse_listed(message)?),
@@ -809,10 +809,7 @@ impl QueueMember {
     }
 
     fn parse_with(message: &AmiMessage, interface: &str, member_name: &str) -> Option<Self> {
-        let time = |name| {
-            let seconds = number(message, name).filter(|seconds| *seconds != 0)?;
-            SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(seconds))
-        };
+        let time = |name| unix_time(message, name);
         let flag = |name| match message.get(name)? {
             "0" => Some(false),
             "1" => Some(true),
@@ -834,7 +831,7 @@ impl QueueMember {
             paused: flag("Paused"),
             paused_reason: text(message, "PausedReason"),
             ring_in_use: flag("Ringinuse"),
-            wrapup_time: number(message, "Wrapuptime").map(Duration::from_secs),
+            wrapup_time: seconds(message, "Wrapuptime"),
         })
     }
 }
@@ -878,6 +875,20 @@ fn unescape(value: &str) -> String {
 
 fn number<T: FromStr>(message: &AmiMessage, name: &str) -> Option<T> {
     message.get(name)?.parse().ok()
+}
+
+fn seconds(message: &AmiMessage, name: &str) -> Option<Duration> {
+    number(message, name).map(Duration::from_secs)
+}
+
+fn milliseconds(message: &AmiMessage, name: &str) -> Option<Duration> {
+    number(message, name).map(Duration::from_millis)
+}
+
+/// The server sends 0 for what never happened.
+fn unix_time(message: &AmiMessage, name: &str) -> Option<SystemTime> {
+    let since_epoch = seconds(message, name).filter(|time| !time.is_zero())?;
+    SystemTime::UNIX_EPOCH.checked_add(since_epoch)
 }
 
 #[cfg(test)]

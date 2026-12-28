@@ -73,7 +73,7 @@ impl std::fmt::Debug for AmiAction {
             } => f
                 .debug_struct("Custom")
                 .field("action", action)
-                .field("params", &HideSecrets(params))
+                .field("params", &HideSecrets(action, params))
                 .field("action_id", action_id)
                 .finish(),
         }

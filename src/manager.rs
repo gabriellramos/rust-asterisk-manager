@@ -321,16 +321,25 @@ impl Manager {
         Ok(response)
     }
 
+    /// Like `send_login`, for the actions with the credentials.
+    async fn authenticate(
+        &self,
+        connection_id: u64,
+        request: ActionRequest,
+    ) -> Result<AmiResponse, AmiError> {
+        let response = self.send_login(connection_id, request).await?;
+        if response.is_success() {
+            return Ok(response);
+        }
+        let message = response.message.unwrap_or_default();
+        Err(AmiError::AuthenticationFailed(message))
+    }
+
     /// What the key of an MD5 login starts with. The server sends one for each connection.
     async fn challenge(&self, connection_id: u64) -> Result<String, AmiError> {
         let request = ActionRequest::new("Challenge").header("AuthType", "MD5");
-        let response = self.send_login(connection_id, request).await?;
-        if !response.is_success() {
-            let message = response.message.unwrap_or_default();
-            return Err(AmiError::AuthenticationFailed(message));
-        }
-        let challenge = response.fields.get("Challenge").and_then(|c| c.as_str());
-        match challenge {
+        let response = self.authenticate(connection_id, request).await?;
+        match response.field("Challenge") {
             Some(challenge) if !challenge.is_empty() => Ok(challenge.to_string()),
             _ => {
                 let message = "the server sent no challenge".to_string();
@@ -368,11 +377,7 @@ impl Manager {
             };
             login.into()
         };
-        let response = self.send_login(connection_id, login).await?;
-        if !response.is_success() {
-            let message = response.message.unwrap_or_default();
-            return Err(AmiError::AuthenticationFailed(message));
-        }
+        self.authenticate(connection_id, login).await?;
 
         let Some(filter) = filter.filter(EventFilter::has_events) else {
             return Ok(());
@@ -508,7 +513,7 @@ impl Manager {
         if response.response.eq_ignore_ascii_case("Error") {
             return Err(SendError::Refused(response));
         }
-        if response.fields.get("EventList").and_then(|v| v.as_str()) != Some("start") {
+        if response.field("EventList") != Some("start") {
             return Ok((response, None));
         }
 

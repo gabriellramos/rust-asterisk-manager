@@ -104,11 +104,7 @@ impl ModuleShow {
     }
 }
 
-impl Default for ModuleShow {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+default_is_new!(ModuleShow);
 
 into_request!(ModuleLoad, ModuleCheck, ModuleShow);
 

@@ -17,12 +17,6 @@ impl CoreShowChannels {
     }
 }
 
-impl Default for CoreShowChannels {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 action! {
     /// Records a call in a file of the server. Needs the `system` class in the `write`
     /// option of `manager.conf`.
@@ -31,8 +25,8 @@ action! {
     MixMonitor
 }
 
-/// The variable of the channel that gets the ID of the recording.
-const ID_VARIABLE: &str = "i(MIXMONITOR_ID)";
+/// The option for the ID of the recording, with the variable of the channel that gets it.
+pub(crate) const RECORDING_ID: &str = "i(MIXMONITOR_ID)";
 
 impl MixMonitor {
     /// Records the channel with this name or unique ID.
@@ -47,7 +41,7 @@ impl MixMonitor {
         Self::action()
             .with_required("Channel", channel)
             .with_required("File", escape(&file))
-            .with("Options", ID_VARIABLE)
+            .with("Options", RECORDING_ID)
     }
 
     /// Adds to the end of a file that exists, instead of replacing it.
@@ -60,24 +54,18 @@ impl MixMonitor {
         self.option('b')
     }
 
-    fn option(mut self, option: char) -> Self {
-        let mut options = self
-            .0
-            .header_value("Options")
-            .unwrap_or_default()
-            .to_string();
-        if !options.contains(&format!("){option}")) && !options.ends_with(option) {
+    fn option(self, option: char) -> Self {
+        let mut options = self.0.values("Options").collect::<String>();
+        if !options[RECORDING_ID.len()..].contains(option) {
             options.push(option);
         }
-        self.0.set_header("Options", options);
-        self
+        self.with("Options", options)
     }
 
     /// The ID in a response, to stop only this recording with
     /// [`StopMixMonitor::recording`].
     pub fn id(response: &AmiResponse) -> Option<&str> {
-        let id = response.fields.get("MixMonitorID");
-        id.and_then(|id| id.as_str()).filter(|id| !id.is_empty())
+        response.field("MixMonitorID").filter(|id| !id.is_empty())
     }
 }
 
@@ -99,6 +87,8 @@ impl StopMixMonitor {
     }
 }
 
+default_is_new!(CoreShowChannels);
+
 into_request!(CoreShowChannels, MixMonitor, StopMixMonitor);
 
 /// What a supervisor hears and says in the call of another channel. See
@@ -115,15 +105,18 @@ pub enum SpyMode {
 }
 
 impl SpyMode {
-    /// The arguments of `ChanSpy` for one channel.
-    pub(super) fn arguments(self, channel: &str) -> String {
-        // Only this channel, instead of every one whose name starts like it. Without a
-        // beep, and until it hangs up.
-        let options = match self {
+    /// The options of `ChanSpy`. Only for this channel, instead of every one whose name
+    /// starts like it. Without a beep, and until it hangs up.
+    pub(crate) fn options(self) -> &'static str {
+        match self {
             Self::Listen => "uqE",
             Self::Whisper => "uqEw",
             Self::Barge => "uqEB",
-        };
-        format!("{},{options}", escape(channel))
+        }
+    }
+
+    /// The arguments of `ChanSpy` for one channel.
+    pub(super) fn arguments(self, channel: &str) -> String {
+        format!("{},{}", escape(channel), self.options())
     }
 }

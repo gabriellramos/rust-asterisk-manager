@@ -1,6 +1,6 @@
 //! More events of the channels.
 
-use super::{number, text, unescape, Channel};
+use super::{milliseconds, number, text, unescape, Channel};
 use crate::AmiMessage;
 use std::time::Duration;
 
@@ -14,6 +14,26 @@ pub struct Newexten {
     pub application: Option<String>,
     /// The arguments of the application.
     pub application_data: Option<String>,
+}
+
+/// See [`Event::NewCallerid`](super::Event::NewCallerid).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct NewCallerid {
+    /// The channel, with the new number and name.
+    pub channel: Channel,
+    /// Whether the caller allows to show them: a number and its description, such as
+    /// `0 (Presentation Allowed, Not Screened)`.
+    pub presentation: Option<String>,
+}
+
+impl NewCallerid {
+    pub(super) fn parse(message: &AmiMessage) -> Option<Self> {
+        Some(Self {
+            channel: Channel::parse(message, "")?,
+            presentation: text(message, "CID-CallingPres"),
+        })
+    }
 }
 
 /// See [`Event::NewAccountCode`](super::Event::NewAccountCode).
@@ -197,7 +217,7 @@ impl Dtmf {
             channel: Channel::parse(message, "")?,
             digit: text(message, "Digit"),
             direction: text(message, "Direction"),
-            duration: number(message, "DurationMs").map(Duration::from_millis),
+            duration: milliseconds(message, "DurationMs"),
         })
     }
 }
@@ -215,7 +235,7 @@ impl ChannelTalkingStop {
     pub(super) fn parse(message: &AmiMessage) -> Option<Self> {
         Some(Self {
             channel: Channel::parse(message, "")?,
-            duration: number(message, "Duration").map(Duration::from_millis),
+            duration: milliseconds(message, "Duration"),
         })
     }
 }

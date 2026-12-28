@@ -1,6 +1,6 @@
 //! Actions with their own settings, sent with [`Manager::send`](crate::Manager::send).
 
-use crate::{AmiAction, AmiError, AmiResponse};
+use crate::{AmiAction, AmiError, AmiResponse, Tenant};
 use std::collections::HashMap;
 use std::time::Duration;
 use thiserror::Error;
@@ -57,43 +57,39 @@ pub struct ActionRequest {
     headers: Vec<(String, String)>,
     /// Why it must not be sent, if so.
     invalid: Option<String>,
+    /// The customers that it is restricted to.
+    tenants: Vec<Tenant>,
     pub(crate) timeout: Duration,
 }
 
-/// The value of a header, for the `Debug` output.
-fn shown<'a>(name: &str, value: &'a str) -> &'a str {
-    let secrets = ["secret", "password"];
-    let is_secret = secrets
-        .iter()
-        .any(|secret| name.eq_ignore_ascii_case(secret));
-    if is_secret {
+/// The value of a header of an action, for the `Debug` output.
+fn shown<'a>(action: &str, name: &str, value: &'a str) -> &'a str {
+    let is = |secret: &str| name.eq_ignore_ascii_case(secret);
+    // The key of an MD5 login lets others guess the password.
+    let is_login_key = is("key") && action.eq_ignore_ascii_case("Login");
+    if is("secret") || is("password") || is_login_key {
         "[hidden]"
     } else {
         value
     }
 }
 
-/// The parameters of [`AmiAction::Custom`], for its `Debug` output.
-pub(crate) struct HideSecrets<'a>(pub(crate) &'a HashMap<String, String>);
+/// The action and the parameters of [`AmiAction::Custom`], for its `Debug` output.
+pub(crate) struct HideSecrets<'a>(pub(crate) &'a str, pub(crate) &'a HashMap<String, String>);
 
 impl std::fmt::Debug for HideSecrets<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let shown = |(name, value): (&'_ String, &'_ String)| {
-            (name.clone(), shown(name, value).to_string())
+            (name.clone(), shown(self.0, name, value).to_string())
         };
-        f.debug_map().entries(self.0.iter().map(shown)).finish()
+        f.debug_map().entries(self.1.iter().map(shown)).finish()
     }
 }
 
 impl std::fmt::Debug for ActionRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let headers = self.headers.iter();
-        // The key of an MD5 login lets others guess the password.
-        let is_login = self.action.eq_ignore_ascii_case("Login");
-        let headers = headers.map(|(name, value)| match name {
-            _ if is_login && name.eq_ignore_ascii_case("Key") => (name, "[hidden]"),
-            _ => (name, shown(name, value)),
-        });
+        let headers = headers.map(|(name, value)| (name, shown(&self.action, name, value)));
         f.debug_struct("ActionRequest")
             .field("action", &self.action)
             .field("headers", &headers.collect::<Vec<_>>())
@@ -107,13 +103,6 @@ impl ActionRequest {
     pub(crate) fn set_header(&mut self, name: &str, value: impl Into<String>) {
         self.headers.retain(|(header, _)| header != name);
         self.headers.push((name.to_string(), value.into()));
-    }
-
-    /// The value of the header with this exact name.
-    pub(crate) fn header_value(&self, name: &str) -> Option<&str> {
-        let mut headers = self.headers.iter();
-        let found = headers.find(|(header, _)| header == name);
-        found.map(|(_, value)| &**value)
     }
 
     /// Adds a header before the others with the same name.
@@ -132,6 +121,19 @@ impl ActionRequest {
         self.headers.iter().map(|(name, value)| (&**name, &**value))
     }
 
+    /// The values of a header, whose name is not case-sensitive.
+    pub(crate) fn values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        let found = self
+            .headers()
+            .filter(move |(header, _)| header.eq_ignore_ascii_case(name));
+        found.map(|(_, value)| value)
+    }
+
+    /// Makes [`serialize`](Self::serialize) fail unless it is only about this customer.
+    pub(crate) fn restrict_to(&mut self, tenant: Tenant) {
+        self.tenants.push(tenant);
+    }
+
     /// Makes [`serialize`](Self::serialize) fail, for the first reason given.
     pub(crate) fn refuse(&mut self, reason: String) {
         self.invalid.get_or_insert(reason);
@@ -140,11 +142,9 @@ impl ActionRequest {
     /// How long the server may be busy with it, if it says so. Without `Async`, an
     /// `Originate` takes until the call is answered.
     pub(crate) fn server_time(&self) -> Duration {
-        let header = |name: &str| {
-            let mut headers = self.headers.iter();
-            headers
-                .find(|(header, _)| header.eq_ignore_ascii_case(name))
-                .map(|(_, value)| value.trim().to_ascii_lowercase())
+        let header = |name| {
+            let value = self.values(name).next();
+            value.map(|value| value.trim().to_ascii_lowercase())
         };
         let is_true = |value: &str| ["yes", "true", "y", "t", "1", "on"].contains(&value);
         if !self.action.eq_ignore_ascii_case("Originate")
@@ -162,6 +162,7 @@ impl ActionRequest {
             action: action.into(),
             headers: Vec::new(),
             invalid: None,
+            tenants: Vec::new(),
             timeout: DEFAULT_TIMEOUT,
         }
     }
@@ -189,6 +190,9 @@ impl ActionRequest {
     pub(crate) fn serialize(&self) -> Result<(String, String), AmiError> {
         if let Some(reason) = &self.invalid {
             return Err(AmiError::SerializeError(reason.clone()));
+        }
+        for tenant in &self.tenants {
+            tenant.check(self).map_err(AmiError::SerializeError)?;
         }
         let mut message = String::new();
         push_header(&mut message, "Action", &self.action)?;

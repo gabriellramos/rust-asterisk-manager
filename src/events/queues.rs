@@ -1,6 +1,6 @@
 //! The state of the queues, in the answer of the `QueueStatus` action, and the agents.
 
-use super::{number, text, Channel};
+use super::{number, seconds, text, Channel};
 use crate::AmiMessage;
 use std::time::Duration;
 
@@ -37,7 +37,7 @@ pub struct QueueParams {
     /// Such as `ringall` or `leastrecent`.
     pub strategy: Option<String>,
     /// How many callers are waiting.
-    pub calls: Option<u32>,
+    pub callers: Option<u32>,
     /// The average wait of the callers.
     pub hold_time: Option<Duration>,
     /// The average time of the calls.
@@ -129,13 +129,13 @@ pub struct AgentLogoff {
 
 impl QueueParams {
     pub(super) fn parse(message: &AmiMessage) -> Option<Self> {
-        let seconds = |name| number(message, name).map(Duration::from_secs);
+        let seconds = |name| seconds(message, name);
         let percentage = |name| message.get(name).and_then(Percentage::parse);
         Some(Self {
             queue: text(message, "Queue")?,
             max_callers: number(message, "Max").filter(|max| *max != 0),
             strategy: text(message, "Strategy"),
-            calls: number(message, "Calls"),
+            callers: number(message, "Calls"),
             hold_time: seconds("Holdtime"),
             talk_time: seconds("TalkTime"),
             completed: number(message, "Completed"),
@@ -150,7 +150,7 @@ impl QueueParams {
 
 impl QueueSummary {
     pub(super) fn parse(message: &AmiMessage) -> Option<Self> {
-        let seconds = |name| number(message, name).map(Duration::from_secs);
+        let seconds = |name| seconds(message, name);
         Some(Self {
             queue: text(message, "Queue")?,
             logged_in: number(message, "LoggedIn"),
@@ -176,7 +176,7 @@ impl QueueEntry {
             caller_id_name: text_or_unknown("CallerIDName"),
             connected_line_number: text_or_unknown("ConnectedLineNum"),
             connected_line_name: text_or_unknown("ConnectedLineName"),
-            wait: number(message, "Wait").map(Duration::from_secs),
+            wait: seconds(message, "Wait"),
             priority: number(message, "Priority"),
         })
     }
@@ -196,7 +196,7 @@ impl AgentLogoff {
         Some(Self {
             agent: text(message, "Agent")?,
             channel: Channel::parse(message, "")?,
-            login_duration: number(message, "Logintime").map(Duration::from_secs),
+            login_duration: seconds(message, "Logintime"),
         })
     }
 }

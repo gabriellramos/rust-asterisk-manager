@@ -1,6 +1,6 @@
 //! Devices, the server, and the events of applications.
 
-use super::{number, text, Channel};
+use super::{number, seconds, text, unix_time, Channel};
 use crate::AmiMessage;
 use std::time::{Duration, SystemTime};
 
@@ -167,11 +167,7 @@ impl ContactList {
             user_agent: text(message, "UserAgent"),
             status: text(message, "Status"),
             round_trip: round_trip(message),
-            expiration: number(message, "ExpirationTime")
-                .filter(|seconds| *seconds > 0)
-                .and_then(|seconds| {
-                    SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(seconds))
-                }),
+            expiration: unix_time(message, "ExpirationTime"),
             via_address: text(message, "ViaAddr"),
         })
     }
@@ -203,7 +199,7 @@ impl ModuleChange {
 #[non_exhaustive]
 pub struct Shutdown {
     /// `Cleanly`, or `Uncleanly` if there were calls.
-    pub shutdown: Option<String>,
+    pub status: Option<String>,
     /// Whether the server will start again.
     pub restart: Option<bool>,
 }
@@ -281,7 +277,7 @@ impl ListDialplan {
 
 impl FullyBooted {
     pub(super) fn parse(message: &AmiMessage) -> Self {
-        let seconds = |name| number(message, name).map(Duration::from_secs);
+        let seconds = |name| seconds(message, name);
         Self {
             uptime: seconds("Uptime"),
             last_reload: seconds("LastReload"),
@@ -297,7 +293,7 @@ impl Shutdown {
             _ => None,
         };
         Self {
-            shutdown: text(message, "Shutdown"),
+            status: text(message, "Shutdown"),
             restart,
         }
     }
