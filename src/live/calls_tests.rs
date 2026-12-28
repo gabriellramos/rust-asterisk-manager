@@ -75,6 +75,9 @@ impl Calls {
         tokio::time::sleep_until(at).await;
         let mut calls = self.tracer.finish();
         assert_eq!(calls.len(), 1, "{calls:?}");
+        if self.tracer.calls().count() == 0 {
+            assert_eq!(self.tracer.size(), 0, "{:?}", self.tracer);
+        }
         calls.remove(0)
     }
 }
@@ -1013,13 +1016,72 @@ async fn test_call_can_be_joined_more_than_once() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn test_agent_that_logged_off_is_in_a_call_again() {
+async fn test_callers_of_an_agent_that_are_up_at_once_are_not_joined() {
+    let mut calls = Calls::new();
+    calls.read(&["Newchannel|C 9.1", "AgentLogin|C 9.1|Agent: 100"]);
+    calls.read(&["Newchannel|C 9.2", "Unhold|C 9.2<9.1"]);
+    // The agent transferred the first one, and takes another one.
+    calls.read(&["Newchannel|C 9.3", "Unhold|C 9.3<9.1", "Unhold|C 9.2<9.1"]);
+    // Whose call it is, is the one that did something last.
+    calls.read(&["Newchannel|C 1.4<9.1"]);
+    assert_eq!(calls.tracer.call("9.2").unwrap().channels.len(), 2);
+    // The callers keep the ID of the agent, also after the agent goes.
+    calls.read(&[
+        "AgentLogoff|C 9.1|Agent: 100",
+        "Unhold|C 9.3<9.1",
+        "Hangup|C 9.1|Cause: 16",
+    ]);
+    assert_eq!(calls.end().await.id, "9.1");
+    calls.read(&["Unhold|C 9.2<9.1", "Unhold|C 9.3<9.1"]);
+    assert_eq!(calls.tracer.calls().count(), 2);
+    assert!(calls.tracer.calls().all(|call| call.joined.is_empty()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_caller_that_waited_for_the_login_is_not_joined_to_the_next_one() {
     let mut calls = Calls::new();
     calls.read(&[
+        "Newchannel|C 9.0",
         "Newchannel|C 9.1",
         "AgentLogin|C 9.1|Agent: 100",
-        "AgentLogoff|C 9.1|Agent: 100",
     ]);
-    calls.read(&["Newchannel|C 9.2", "Unhold|C 9.2<9.1"]);
-    assert_eq!(calls.tracer.call("9.1").unwrap().joined, ["9.2"]);
+    // The oldest ID is the one of the caller, and the agent keeps it for the next one.
+    calls.read(&[
+        "Unhold|C 9.1<9.0",
+        "Newchannel|C 9.2",
+        "Unhold|C 9.2<9.0",
+        "Unhold|C 9.0",
+    ]);
+    calls.read(&["Newchannel|C 1.3<9.0"]);
+    assert_eq!(calls.tracer.call("9.0").unwrap().channels.len(), 2);
+    // Also after the first one ends.
+    calls.read(&["Hangup|C 1.3<9.0|Cause: 16", "Hangup|C 9.0|Cause: 16"]);
+    assert_eq!(calls.end().await.id, "9.0");
+    calls.read(&[
+        "Newchannel|C 9.3",
+        "Unhold|C 9.3<9.0",
+        "Unhold|C 9.2<9.0",
+        "Newchannel|C 1.4<9.0",
+    ]);
+    assert_eq!(calls.tracer.calls().count(), 3);
+    assert_eq!(calls.tracer.call("9.2").unwrap().channels.len(), 2);
+    for id in ["9.1<9.0", "9.2<9.0", "1.4<9.0", "9.3<9.0"] {
+        calls.read(&[&format!("Hangup|C {id}|Cause: 16")]);
+    }
+    tokio::time::sleep_until(calls.tracer.finish_at().unwrap()).await;
+    assert_eq!(calls.tracer.finish().len(), 3);
+    assert_eq!(calls.tracer.size(), 0);
+
+    // The first one goes on after the agent.
+    let mut calls = Calls::new();
+    calls.read(&[
+        "Newchannel|C 9.0",
+        "Newchannel|C 9.1",
+        "AgentLogin|C 9.1|Agent: 100",
+    ]);
+    calls.read(&["Unhold|C 9.1<9.0", "Newchannel|C 9.2", "Unhold|C 9.2<9.0"]);
+    calls.read(&["Hangup|C 9.1<9.0|Cause: 16"]);
+    assert_eq!(calls.end().await.id, "9.1");
+    calls.read(&["Unhold|C 9.2<9.0", "Unhold|C 9.0"]);
+    assert_eq!(calls.tracer.calls().count(), 2);
 }

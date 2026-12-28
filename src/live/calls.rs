@@ -70,9 +70,14 @@ pub(super) struct Tracer {
     calls: HashMap<String, Tracked>,
     /// The call of each channel.
     call_of: HashMap<String, String>,
-    /// The call of the `linkedid`s that are not the one of a channel in it: the ones of the calls
-    /// that were joined, and the one of the agent that took the call.
-    linked_to: HashMap<String, String>,
+    /// The call that has each one that was joined.
+    joined_to: HashMap<String, String>,
+    /// The `linkedid`s of the agents that are logged in, with the call of the login. The server
+    /// gives the one of the agent to each caller, or the one of the caller to the agent, who
+    /// gives it to the next ones. So they do not say that two callers are one call.
+    logins: HashMap<String, String>,
+    /// For each one of them, the caller that did something last. It may have it after the login.
+    taken_by: HashMap<String, String>,
     /// The channels in each bridge.
     bridges: HashMap<String, Vec<String>>,
     pub(super) trunks: Vec<String>,
@@ -106,8 +111,16 @@ impl Tracer {
 
     /// A call, also by the ID of one that was joined to it.
     pub(super) fn call_of_id(&self, id: &str) -> Option<&Call> {
-        let joined = || self.call(self.linked_to.get(id)?);
+        let joined = || self.call(self.joined_to.get(id)?);
         self.call(id).or_else(joined)
+    }
+
+    /// How many things it keeps, apart from the last channels that ended.
+    #[cfg(test)]
+    pub(super) fn size(&self) -> usize {
+        let maps = self.call_of.len() + self.joined_to.len() + self.logins.len();
+        let calls = self.calls.len() + self.to_finish.len() + self.finished.len();
+        maps + calls + self.taken_by.len() + self.bridges.len() + self.others.len()
     }
 
     /// Events were lost.
@@ -192,7 +205,20 @@ impl Tracer {
             self.call_of.remove(&channel.uniqueid);
             self.ended.add(channel.uniqueid.clone());
         }
-        self.linked_to.retain(|_, to| to != id);
+        // The end of a talk may not have come.
+        for step in &tracked.call.steps {
+            if let Activity::Talk { bridge, .. } = &step.activity {
+                if let Some(inside) = self.bridges.get_mut(bridge) {
+                    inside.retain(|uniqueid| tracked.call.channel(uniqueid).is_none());
+                    if inside.is_empty() {
+                        self.bridges.remove(bridge);
+                    }
+                }
+            }
+        }
+        self.joined_to.retain(|_, to| to != id);
+        self.taken_by.retain(|_, to| to != id);
+        self.logins.retain(|_, to| to != id);
         tracked.finish();
         Some(tracked.call)
     }
@@ -213,10 +239,6 @@ impl Tracer {
                 login.or(id)
             }
             Event::AgentLogin(login) => self.log_in(&login.channel, Some(LOGIN), at),
-            Event::AgentLogoff(logoff) => self.change(&logoff.channel, at, |tracked, _| {
-                tracked.is_login = false;
-                None
-            }),
             Event::Rename(event) => self.rename(event),
             Event::Hangup(event) => self.hang_up(event, at),
             Event::HangupRequest(event) | Event::SoftHangupRequest(event) => {
@@ -366,18 +388,25 @@ impl Tracer {
     fn find(&mut self, channel: &Channel, at: SystemTime) -> Option<(String, bool)> {
         let uniqueid = &channel.uniqueid;
         let linkedid = channel.linkedid.as_ref().unwrap_or(uniqueid);
-        let linked = self.linked(linkedid);
-        if let Some(id) = self.call_of.get(uniqueid).cloned() {
-            let id = match linked {
-                Some(linked) => self.join(id, linked, linkedid),
-                None => id,
-            };
+        let owner = self.call_of.get(linkedid);
+        let owner = owner.or_else(|| Some(self.calls.get_key_value(linkedid)?.0));
+        let is_shared = self.logins.contains_key(linkedid) || self.taken_by.contains_key(linkedid);
+        let owner = owner.or_else(|| self.joined_to.get(linkedid)).cloned();
+        if let Some(mut id) = self.call_of.get(uniqueid).cloned() {
+            if self.calls.get(&id).is_some_and(|tracked| tracked.is_login) {
+                self.logins.insert(linkedid.clone(), id.clone());
+            } else if is_shared {
+                self.taken_by.insert(linkedid.clone(), id.clone());
+            } else if let Some(owner) = owner {
+                id = self.join(id, owner);
+            }
             self.calls.get_mut(&id)?.describe(channel);
             return Some((id, false));
         }
         if self.ended.contains(uniqueid) {
             return None;
         }
+        let linked = self.taken_by.get(linkedid).cloned().or(owner);
         let id = linked.unwrap_or_else(|| linkedid.clone());
         let tracked = self
             .calls
@@ -405,43 +434,22 @@ impl Tracer {
         Some((id, true))
     }
 
-    /// The call of a `linkedid`.
-    fn linked(&self, linkedid: &str) -> Option<String> {
-        let id = self.call_of.get(linkedid);
-        let id = id.or_else(|| Some(self.calls.get_key_value(linkedid)?.0));
-        let is_login = id
-            .and_then(|id| self.calls.get(id))
-            .map(|tracked| tracked.is_login);
-        match is_login {
-            Some(false) => id,
-            _ => self.linked_to.get(linkedid).or(id),
-        }
-        .cloned()
-    }
-
     /// The channel runs this application.
     fn log_in(&mut self, channel: &Channel, runs: Option<&str>, at: SystemTime) -> Option<String> {
         if !runs?.eq_ignore_ascii_case(LOGIN) {
             return None;
         }
-        self.change(channel, at, |tracked, _| {
+        let id = self.change(channel, at, |tracked, _| {
             tracked.is_login = true;
             None
-        })
+        });
+        // Its `linkedid` is shared from now on.
+        self.change(channel, at, |_, _| None).or(id)
     }
 
-    /// Joins the call of a channel to the one of its `linkedid`. The one that started before
-    /// stays. Returns its ID.
-    fn join(&mut self, one: String, other: String, linkedid: &str) -> String {
+    /// Joins two calls to the one that started before. Returns its ID.
+    fn join(&mut self, one: String, other: String) -> String {
         if one == other {
-            return one;
-        }
-        let is_login = |id: &str| self.calls.get(id).is_some_and(|tracked| tracked.is_login);
-        if is_login(&one) {
-            return one;
-        }
-        if is_login(&other) {
-            self.linked_to.insert(linkedid.to_string(), one.clone());
             return one;
         }
         let started = |id: &str| self.call(id).map(|call| call.started);
@@ -459,10 +467,10 @@ impl Tracer {
             tracked.join(joined);
         }
         self.check_end(&to);
-        for id in self.linked_to.values_mut().filter(|id| **id == from) {
+        for id in self.joined_to.values_mut().filter(|id| **id == from) {
             id.clone_from(&to);
         }
-        self.linked_to.insert(from.clone(), to.clone());
+        self.joined_to.insert(from.clone(), to.clone());
         self.others.push(from);
         to
     }
