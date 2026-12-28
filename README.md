@@ -379,7 +379,24 @@ let (manager, mut updates) = ResilientBuilder::new(options).connect_with_message
 
 The example [`event_collector`](examples/event_collector.rs) is a complete application: it queries the state after each connection, publishes the messages as JSON, and has a health check with counters.
 
-The example [`queue_panel`](examples/queue_panel.rs) shows the queues in real time: who waits, and what each agent does.
+### The State of the Queues, the Channels and the Phones
+
+`Live` keeps it from the events. It asks the server for the state after each connection and after a loss, and tells what changes:
+
+```rust,ignore
+let (manager, updates) = ResilientBuilder::new(options).connect_with_messages().await?;
+let mut live = Live::new(manager, updates).queues().channels().phones();
+
+while let Some(change) = live.next().await {
+    if let Change::Queue(name) = change {
+        if let Some(queue) = live.state().queue(&name) {
+            println!("{name}: {} waiting", queue.callers.len());
+        }
+    }
+}
+```
+
+The example [`queue_panel`](examples/queue_panel.rs) shows the queues in the terminal: who waits, and what each agent does.
 
 ### Queues, Calls and Dialplan
 

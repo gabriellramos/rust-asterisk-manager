@@ -2424,6 +2424,212 @@ mod actions {
     }
 }
 
+/// The state that is kept from the events has to be the one that the server has.
+mod live {
+    use super::*;
+    use asterisk_manager::actions::*;
+    use asterisk_manager::live::{Change, Live, State};
+
+    async fn until_ready<S: Stream<Item = Update> + Unpin>(live: &mut Live<S>) {
+        let ready = async { while live.next().await.expect("ended") != Change::Ready {} };
+        let result = timeout(RECOVERY_TIMEOUT, ready).await;
+        result.expect("the state is not ready");
+    }
+
+    /// The queue `followed`, the channels of these calls, and every phone but the one that
+    /// registers all the time. The other tests change the rest.
+    fn summary(state: &State, ids: &[String]) -> Vec<String> {
+        let mut lines = Vec::new();
+        if let Some(queue) = state.queue("followed") {
+            for (interface, member) in &queue.members {
+                lines.push(format!(
+                    "member {interface} {:?} {:?} {:?} {:?} {:?}",
+                    member.member_name,
+                    member.penalty,
+                    member.paused,
+                    member.paused_reason,
+                    member.calls_taken
+                ));
+            }
+            for caller in &queue.callers {
+                lines.push(format!("caller {} {:?}", caller.uniqueid, caller.number));
+            }
+        }
+        let mut channels: Vec<_> = state
+            .channels()
+            .filter(|live| ids.contains(live.channel.linkedid.as_ref().unwrap()))
+            .map(|live| {
+                format!(
+                    "channel {} {} {:?} {:?} bridge {:?}",
+                    live.channel.uniqueid,
+                    live.channel.name,
+                    live.channel.state,
+                    live.channel.caller_id_number,
+                    live.bridge
+                )
+            })
+            .collect();
+        channels.sort();
+        lines.extend(channels);
+        let phones = state
+            .phones()
+            .filter(|phone| phone.endpoint != "sipp-register");
+        lines.extend(phones.map(|phone| {
+            let contacts: Vec<_> = phone.contacts.iter().map(|contact| &contact.uri).collect();
+            format!("phone {} {contacts:?}", phone.endpoint)
+        }));
+        lines
+    }
+
+    /// What the server answers to who connects now.
+    async fn asked(ids: &[String]) -> Vec<String> {
+        let mut manager = Manager::new();
+        let updates = Box::pin(manager.messages_stream().await);
+        manager.connect_and_login(options()).await.unwrap();
+        let mut live = Live::new(manager, updates).queues().channels().phones();
+        until_ready(&mut live).await;
+        summary(live.state(), ids)
+    }
+
+    /// Follows the events until the state is the one that the server answers.
+    async fn assert_followed<S: Stream<Item = Update> + Unpin>(
+        live: &mut Live<S>,
+        ids: &[String],
+        what: &str,
+        is_reached: impl Fn(&[String]) -> bool,
+    ) {
+        let mut last = (Vec::new(), Vec::new());
+        let search = async {
+            loop {
+                let server = asked(ids).await;
+                // Everything that has arrived.
+                while let Ok(change) = timeout(Duration::from_millis(100), live.next()).await {
+                    change.expect("ended");
+                }
+                last = (summary(live.state(), ids), server);
+                if last.0 == last.1 && is_reached(&last.0) {
+                    return;
+                }
+            }
+        };
+        let result = timeout(EVENT_TIMEOUT, search).await;
+        assert!(
+            result.is_ok(),
+            "{what}: {:#?}\nserver: {:#?}",
+            last.0,
+            last.1
+        );
+    }
+
+    fn count(lines: &[String], start: &str) -> usize {
+        lines.iter().filter(|line| line.starts_with(start)).count()
+    }
+
+    #[tokio::test]
+    #[ignore = "needs an Asterisk server"]
+    async fn state_is_the_one_of_the_server_also_after_a_loss() {
+        let proxy = Proxy::start().await;
+        let builder = ResilientBuilder::new(proxy.resilient_options()).backoff(short_backoff());
+        let (manager, updates) = builder.connect_with_messages().await.unwrap();
+        let mut live = Live::new(manager, updates).queues().channels().phones();
+        until_ready(&mut live).await;
+
+        let server = connect().await;
+        let (agent, ringing) = ("PJSIP/sipp-answer", "Local/ringing@ami-test/n");
+        let ids = [unique_id(), unique_id(), unique_id()];
+        let to_queue = |id: &str| {
+            Originate::to_application("Local/queue-followed@ami-test/n", "Wait", "60")
+                .channel_id(id)
+                .caller_id("Ana <200>")
+        };
+
+        // Two callers wait for a member that lets it ring.
+        let add = QueueAdd::new("followed", ringing)
+            .penalty(2)
+            .member_name("Bia");
+        server.send(add).await.unwrap();
+        server.send(to_queue(&ids[0])).await.unwrap();
+        server.send(to_queue(&ids[1])).await.unwrap();
+        let waiting = |lines: &[String]| count(lines, "caller") == 2;
+        assert_followed(&mut live, &ids, "two callers wait", waiting).await;
+        let queued = live.state().channel(&format!("{};2", ids[0])).unwrap();
+        assert_eq!(queued.application.as_deref(), Some("Queue"));
+
+        // The first one is answered.
+        let pause = QueuePause::pause(ringing).queue("followed").reason("lunch");
+        server.send(pause).await.unwrap();
+        server.send(QueueAdd::new("followed", agent)).await.unwrap();
+        let talking = |lines: &[String]| {
+            count(lines, "caller") == 0 && lines.iter().any(|line| line.contains("lunch"))
+        };
+        assert_followed(&mut live, &ids, "both are answered", talking).await;
+        assert!(live
+            .state()
+            .channels()
+            .any(|channel| channel.bridge.is_some()));
+
+        // Without a connection, one call ends, another starts, and a member leaves.
+        proxy.set(Network::Down);
+        let lost = async { while live.next().await.expect("ended") != Change::NotReady {} };
+        timeout(RECOVERY_TIMEOUT, lost).await.expect("no loss");
+        assert!(live.state().queue("followed").is_some());
+        server.send(Hangup::new(&ids[0])).await.unwrap();
+        server
+            .send(QueueRemove::new("followed", ringing))
+            .await
+            .unwrap();
+        let call = Originate::to_application("Local/answer@ami-test/n", "Wait", "60");
+        server.send(call.channel_id(&ids[2])).await.unwrap();
+        sleep(Duration::from_millis(300)).await;
+        proxy.set(Network::Up);
+        until_ready(&mut live).await;
+        let gone = |lines: &[String]| {
+            let first = lines.iter().any(|line| line.contains(&ids[0]));
+            !first && count(lines, "member") == 1
+        };
+        assert_followed(&mut live, &ids, "after the loss", gone).await;
+
+        server
+            .send(QueueRemove::new("followed", agent))
+            .await
+            .unwrap();
+        for id in &ids[1..] {
+            // It may have ended by itself.
+            let _ = server.send(Hangup::new(id)).await;
+        }
+        let empty = |lines: &[String]| count(lines, "member") + count(lines, "channel") == 0;
+        assert_followed(&mut live, &ids, "nothing is left", empty).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs an Asterisk server"]
+    async fn phone_is_followed_while_it_registers() {
+        let mut manager = Manager::new();
+        let updates = Box::pin(manager.messages_stream().await);
+        manager.connect_and_login(options()).await.unwrap();
+        let mut live = Live::new(manager, updates).phones();
+        until_ready(&mut live).await;
+        assert_eq!(
+            live.state().queues().count() + live.state().channels().count(),
+            0
+        );
+        // It registers, and unregisters a moment later, over and over.
+        for is_registered in [true, false, true] {
+            let change = async {
+                loop {
+                    let phone = live.state().phone("sipp-register").unwrap();
+                    if phone.contacts.is_empty() != is_registered {
+                        return;
+                    }
+                    live.next().await.expect("ended");
+                }
+            };
+            let result = timeout(EVENT_TIMEOUT, change).await;
+            result.expect("the registration did not change");
+        }
+    }
+}
+
 /// Two customers in the same server: `acme` and `beta`. See `acme-100` in pjsip.conf.
 mod tenants {
     use super::*;
