@@ -1,6 +1,6 @@
 //! More events of the channels.
 
-use super::{milliseconds, number, text, unescape, Channel};
+use super::{milliseconds, number, text, three_numbers, unescape, Channel};
 use crate::AmiMessage;
 use std::time::Duration;
 
@@ -263,11 +263,7 @@ impl CoreShowChannel {
 
 /// Reads hours, minutes and seconds, such as `01:02:03`.
 fn clock_time(text: &str) -> Option<Duration> {
-    let mut parts = text.split(':').map(|part| part.parse::<u64>().ok());
-    let (hours, minutes, seconds) = (parts.next()??, parts.next()??, parts.next()??);
-    if parts.next().is_some() {
-        return None;
-    }
+    let [hours, minutes, seconds] = three_numbers::<u64>(text, ':')?;
     let minutes = hours.checked_mul(60)?.checked_add(minutes)?;
     let seconds = minutes.checked_mul(60)?.checked_add(seconds)?;
     Some(Duration::from_secs(seconds))

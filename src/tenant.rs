@@ -47,7 +47,7 @@ pub struct Tenant {
 const ENDINGS: [&str; 2] = ["Channel", "Context"];
 
 /// The other headers of the events with a name.
-const NAMES: [&str; 10] = [
+const NAMES: [&str; 12] = [
     "Queue",
     "Interface",
     "EndpointName",
@@ -58,24 +58,31 @@ const NAMES: [&str; 10] = [
     "Peer",
     "Device",
     "AccountID",
+    "Conference",
+    "Parkinglot",
 ];
 
 /// The ones of `NAMES` that are never of a line that the customers share.
-const NOT_SHARED: [&str; 2] = ["Queue", "Interface"];
+const NOT_SHARED: [&str; 3] = ["Queue", "Interface", "Conference"];
 
 /// Parts of the names of the variables that the server uses by itself, to go to a context,
-/// to run something, or to let the caller do it. For example, `TRANSFER_CONTEXT`.
-const SERVER_VARIABLES: [&str; 6] = [
-    "CONTEXT", "SEND_SUB", "EXEC", "GOTO_ON", "FEATURES", "PARKING",
+/// to run something, to call back who transferred, or to let the caller do it. For example, `TRANSFER_CONTEXT`.
+const SERVER_VARIABLES: [&str; 7] = [
+    "CONTEXT", "SEND_SUB", "EXEC", "GOTO_ON", "FEATURES", "PARKING", "TRANSFER",
 ];
 
 /// What a header of an action can have.
 #[derive(Clone, Copy)]
 enum Allowed {
-    /// The name of a queue or of a context of the customer.
+    /// The name of a queue, of a context or of a conference of the customer.
     Name,
+    /// The same, for a parking lot, which can be one argument of an application.
+    Lot,
     /// The name of a channel or of a phone of the customer.
     Channel,
+    /// The whole name of a channel of the customer. The server dials what comes before the
+    /// last hyphen.
+    WholeChannel,
     /// The same, for a member of a queue.
     Member,
     /// An extension to transfer to. The server can call it as a `Local` channel.
@@ -109,7 +116,7 @@ type Rule = (
 /// The actions that [`Tenant::restrict`] accepts. Everything that is not here is refused,
 /// also what a later version of the server adds.
 #[rustfmt::skip]
-const RULES: [Rule; 24] = [
+const RULES: [Rule; 34] = [
     ("QueueStatus", &[("Queue", Name)], &[("Member", Anything)]),
     ("QueueSummary", &[("Queue", Name)], &[]),
     ("QueueAdd", &[("Queue", Name), ("Interface", Member)], &[
@@ -161,6 +168,20 @@ const RULES: [Rule; 24] = [
     ("StopMixMonitor", &[("Channel", Channel)], &[("MixMonitorID", Anything)]),
     ("ExtensionState", &[("Context", Name)], &[("Exten", Anything)]),
     ("ShowDialPlan", &[("Context", Name)], &[("Extension", Anything)]),
+    ("ConfbridgeList", &[("Conference", Name)], &[]),
+    // The channel has to be in the conference.
+    ("ConfbridgeMute", &[("Conference", Name), ("Channel", Anything)], &[]),
+    ("ConfbridgeUnmute", &[("Conference", Name), ("Channel", Anything)], &[]),
+    ("ConfbridgeKick", &[("Conference", Name), ("Channel", Anything)], &[]),
+    ("ConfbridgeLock", &[("Conference", Name)], &[]),
+    ("ConfbridgeUnlock", &[("Conference", Name)], &[]),
+    ("ConfbridgeStartRecord", &[("Conference", Name)], &[("RecordFile", Argument)]),
+    ("ConfbridgeStopRecord", &[("Conference", Name)], &[]),
+    ("ParkedCalls", &[("ParkingLot", Lot)], &[]),
+    // Without a parking lot, the server would choose one.
+    ("Park", &[("Channel", Channel), ("Parkinglot", Lot)], &[
+        ("Timeout", Anything), ("ParkingSpace", Digits), ("TimeoutChannel", WholeChannel),
+    ]),
 ];
 
 impl Tenant {
@@ -222,7 +243,8 @@ impl Tenant {
         let mut of_others = false;
         for (header, value) in message.headers() {
             let is_tenant = ends_with_ignore_case(header, "Tenantid");
-            let is_name = NAMES.contains(&header);
+            let is_lot = header == "Name" && message.name() == "Parkinglot";
+            let is_name = is_lot || NAMES.contains(&header);
             let is_channel = ENDINGS.iter().any(|name| header.ends_with(name));
             if value.is_empty() || !(is_tenant || is_name || is_channel) {
                 continue;
@@ -264,12 +286,13 @@ impl Tenant {
     /// [`QueueReset::every_queue`](crate::actions::QueueReset::every_queue), and what
     /// it does not know:
     ///
-    /// - It accepts the actions on queues, members and channels of [`actions`](crate::actions),
-    ///   and the ones that read a context, with the headers that those types have.
+    /// - It accepts the actions on queues, members, channels, conferences and parking lots of
+    ///   [`actions`](crate::actions), and the ones that read a context, with the headers that
+    ///   those types have.
     /// - The channels and the members have to be `PJSIP` or `Local`, with less than 80 bytes.
     /// - The name of a member and the reason of a pause cannot have a comma, `|` or `;`,
     ///   which the server uses to keep the members of a queue.
-    /// - A transfer needs its context.
+    /// - A transfer needs its context, and `Park` its parking lot.
     /// - An `Originate` has to go to a context, or be
     ///   [`to_spy`](crate::actions::Originate::to_spy). Another application could call
     ///   anyone.
@@ -277,7 +300,7 @@ impl Tenant {
     ///   [`Originate::tenant`](crate::actions::Originate::tenant). The name of one to change
     ///   can only have letters, digits and `_`, and cannot be of one that the server uses by
     ///   itself, such as `TRANSFER_CONTEXT` or `MONITOR_EXEC`. Any name with `CONTEXT`,
-    ///   `SEND_SUB`, `EXEC`, `GOTO_ON`, `FEATURES` or `PARKING` is refused.
+    ///   `SEND_SUB`, `EXEC`, `GOTO_ON`, `FEATURES`, `PARKING` or `TRANSFER` is refused.
     ///
     /// It does not look at the names of the files of the recordings, nor at what the
     /// dialplan does with a variable or an extension. A `Getvar` reads a global variable if
@@ -325,7 +348,9 @@ impl Tenant {
     fn allows(&self, allowed: Allowed, value: &str) -> bool {
         match allowed {
             Name => self.has_prefix(value),
+            Lot => self.has_prefix(value) && !value.contains(','),
             Channel => self.has_channel(value),
+            WholeChannel => self.has_whole_channel(value),
             Member => self.has_channel(value) && is_member_text(value),
             Extension => value.len() < 80 && !value.contains(['@', '/']),
             Digits => value.chars().all(is_digit),
@@ -394,6 +419,20 @@ impl Tenant {
             _ => return false,
         };
         (!needs_context || name.contains('@')) && self.has_place(name)
+    }
+
+    /// Such as `PJSIP/acme-100-00000001` or `Local/100@acme-internal-00000001;1`. What is
+    /// before the last hyphen has to be of the customer too, and only one device.
+    fn has_whole_channel(&self, name: &str) -> bool {
+        let Some((device, id)) = name.rsplit_once('-') else {
+            return false;
+        };
+        let id = id.trim_end_matches([';', '1', '2']);
+        let is_id = id.chars().all(|c| c.is_ascii_hexdigit());
+        // The server dials it from the dialplan, where others have a meaning.
+        let is_plain = |c: char| c.is_alphanumeric() || "-_./@+*#".contains(c);
+        let is_one = device.chars().all(is_plain) && device.matches('/').count() == 1;
+        is_id && is_one && self.has_channel(device)
     }
 
     /// Whether a name is of this customer, such as the one of a queue, `acme-sales`, of a
@@ -485,6 +524,21 @@ mod tests {
         // It could be of a line that they share.
         ("Peer: PJSIP/beta-1", None),
         ("EndpointName: line|AOR: line", None),
+        ("Conference: acme-a|Channel: PJSIP/line-1", Some(true)),
+        ("Conference: beta-a|Channel: PJSIP/line-1", Some(false)),
+        ("ParkeeChannel: PJSIP/line-1|Parkinglot: acme-a", Some(true)),
+        (
+            "ParkeeChannel: PJSIP/acme-1-01|Parkinglot: default",
+            Some(true),
+        ),
+        ("ParkeeChannel: PJSIP/line-1|Parkinglot: default", None),
+        ("Name: acme-a|StartSpace: 701", None),
+        // The records.
+        (
+            "Channel: PJSIP/line-1|DestinationChannel: PJSIP/acme-1-01",
+            Some(true),
+        ),
+        ("Channel: PJSIP/line-1|TenantID: acme", Some(true)),
         ("CallerIDName: acme-1|Uniqueid: acme-1", None),
         ("Tenantid: |Status: Fully Booted", None),
     ];
@@ -557,11 +611,21 @@ mod tests {
             MixMonitor::new("PJSIP/acme-1-01", "a, (b.wav")
                 .append()
                 .into(),
+            Park::new("PJSIP/acme-1-01")
+                .parking_lot("acme-a")
+                .return_to("Local/9@acme-internal-0000000a;2")
+                .into(),
         ] {
             let text = format!("{action:?}");
             assert!(is_sent(action), "{text}");
         }
         let mut accepted = Vec::new();
+        let return_to = |channel: &str| {
+            ActionRequest::new("Park")
+                .header("Channel", "PJSIP/acme-1-01")
+                .header("Parkinglot", "acme-a")
+                .header("TimeoutChannel", channel)
+        };
         for action in [
             QueueStatus::new().into(),
             QueueStatus::new().queue("beta-a").into(),
@@ -676,6 +740,45 @@ mod tests {
             PlayDTMF::new("PJSIP/beta-1-01", '1').into(),
             PJSIPShowEndpoints::new().into(),
             CoreShowChannels::new().into(),
+            ConfbridgeListRooms::new().into(),
+            ConfbridgeKick::everyone("beta-a").into(),
+            ActionRequest::new("ConfbridgeStartRecord")
+                .header("Conference", "acme-a")
+                .header("RecordFile", "a.wav,,touch /tmp/x"),
+            Parkinglots::new().into(),
+            ParkedCalls::new().into(),
+            ParkedCalls::new().parking_lot("beta-a").into(),
+            Park::new("PJSIP/acme-1-01").into(),
+            Park::new("PJSIP/acme-1-01").parking_lot("beta-a").into(),
+            Park::new("PJSIP/beta-1-01").parking_lot("acme-a").into(),
+            Park::new("PJSIP/acme-1-01")
+                .parking_lot("acme-a")
+                .return_to("PJSIP/beta-1-01")
+                .into(),
+            ActionRequest::new("Park")
+                .header("Channel", "PJSIP/acme-1-01")
+                .header("Parkinglot", "acme-a,c(beta-a^1^1)"),
+            // The server dials these, without what comes after the last hyphen.
+            return_to("Local/1@acme-a/n&PJSIP/beta-1-0"),
+            return_to("Local/1@acme-a/n-0"),
+            return_to("Local/100@acme-internal"),
+            return_to("PJSIP/acme-100"),
+            return_to("PJSIP/acme-1&PJSIP-0"),
+            return_to("PJSIP/acme-1,30,U(x)-1"),
+            return_to("PJSIP/acme-1-x"),
+            // And it runs the functions of the dialplan that they have.
+            return_to("PJSIP/acme-1${SHELL(touch x)}-0"),
+            return_to("PJSIP/acme-1${X}-0"),
+            ActionRequest::new("Park")
+                .header("Channel", "PJSIP/acme-1-01")
+                .header("Parkinglot", "acme-a")
+                .header("AnnounceChannel", "PJSIP/acme-1-02"),
+            // A parked call goes back to these.
+            Setvar::of_channel("PJSIP/acme-1-01", "BLINDTRANSFER", "PJSIP/beta-1-0").into(),
+            Setvar::of_channel("PJSIP/acme-1-01", "attendedtransfer", "PJSIP/beta-1-0").into(),
+            Originate::to_extension(ours, "acme-internal", "9")
+                .variable("_BLINDTRANSFER", "PJSIP/beta-1-0")
+                .into(),
             Reload::dialplan().into(),
             Reload::every_module().into(),
             ActionRequest::new("Hangup")
@@ -785,6 +888,21 @@ mod tests {
             StopMixMonitor::new(channel).recording("0x1").into(),
             ExtensionState::new("acme-a", "9").into(),
             ShowDialPlan::new().context("acme-a").extension("9").into(),
+            ConfbridgeList::new("acme-a").into(),
+            ConfbridgeMute::new("acme-a", "SIP/line-1").into(),
+            ConfbridgeUnmute::everyone("acme-a").into(),
+            ConfbridgeKick::non_admins("acme-a").into(),
+            ConfbridgeLock::new("acme-a").into(),
+            ConfbridgeUnlock::new("acme-a").into(),
+            ConfbridgeStartRecord::new("acme-a").file("a, b.wav").into(),
+            ConfbridgeStopRecord::new("acme-a").into(),
+            ParkedCalls::new().parking_lot("acme-a").into(),
+            Park::new(channel)
+                .parking_lot("acme-a")
+                .space(701)
+                .time_limit(second)
+                .return_to(channel)
+                .into(),
         ];
         for (action, ..) in RULES {
             assert!(
@@ -835,5 +953,10 @@ mod tests {
             assert_eq!(acme.owns_channel(&event.channel), expected, "{headers}");
         }
         assert!(acme.owns_name("acme-sales") && !acme.owns_name("beta-sales"));
+        // Only here, the name is the one of a parking lot, which may be shared.
+        for (name, expected) in [("acme-a", Some(true)), ("beta-a", None)] {
+            let lot = AmiMessage::parse(&format!("Event: Parkinglot\r\nName: {name}\r\n\r\n"));
+            assert_eq!(acme.owns(&lot), expected, "{name}");
+        }
     }
 }

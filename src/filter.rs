@@ -106,7 +106,8 @@ impl EventFilter {
     /// [`Channel::tenant_id`](crate::events::Channel::tenant_id).
     ///
     /// Some events do not have the tenant: the ones without a channel, such as the pause
-    /// of a member of a queue, and also `Rename` and `Cdr`. To receive others, use
+    /// of a member of a queue, and also `Rename`, and `Cdr` if the
+    /// configuration does not add [its tenant](crate::events::Cdr::tenant_id). To receive others, use
     /// [`or`](Self::or).
     ///
     /// This saves work, but does not separate the tenants for security: the same user

@@ -12,9 +12,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 -   The `live` module, which keeps the state of the queues, the channels and the phones from the events. It asks the server for it after each connection and after a loss, and tells what changes. `Live::tenant` keeps only what is of one customer. ([#93](https://github.com/gabriellramos/rust-asterisk-manager/issues/93))
 -   `Tenant::owns_name` and `Tenant::owns_channel`, to keep only the part of a customer. ([#93](https://github.com/gabriellramos/rust-asterisk-manager/issues/93))
 -   `Live::calls` follows each call through its menus, queues, agents, trunks and transfers, and gives the whole of it when it ends, also if several calls were joined. ([#96](https://github.com/gabriellramos/rust-asterisk-manager/issues/96))
+-   Types for the records of the calls: `Event::Cdr` and `Event::CEL`. Their times are `LocalTime`, because the server does not say its time zone. ([#94](https://github.com/gabriellramos/rust-asterisk-manager/issues/94))
+-   Types for the events of the conferences, and the actions to list, mute, kick, lock and record them, such as `ConfbridgeMute`. ([#94](https://github.com/gabriellramos/rust-asterisk-manager/issues/94))
+-   Types for the events of the parked calls, and the actions `Park`, `ParkedCalls` and `Parkinglots`. ([#94](https://github.com/gabriellramos/rust-asterisk-manager/issues/94))
+-   `Tenant::restrict` accepts the actions on a conference or on a parking lot of the customer. ([#94](https://github.com/gabriellramos/rust-asterisk-manager/issues/94))
 
 ### Fixed
 
+-   `Tenant::restrict` refuses to change a variable with `TRANSFER` in its name, such as `BLINDTRANSFER`: the server calls back the device in it, which could be of another customer. ([#94](https://github.com/gabriellramos/rust-asterisk-manager/issues/94))
 -   The documentation of `Event::QueueCallerAbandon` said that the caller hung up. The server also sends it when the queue ends the wait, for example by its timeout. ([#96](https://github.com/gabriellramos/rust-asterisk-manager/issues/96))
 
 ## [2.5.0] - 2026-12-28

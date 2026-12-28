@@ -1587,7 +1587,8 @@ async fn filter_of_a_tenant_has_its_channels_and_not_the_ones_of_others() {
 
     wait_for_message(&mut updates, |message| {
         let is_ours = message.headers().any(|(header, value)| {
-            (header.ends_with("Tenantid") && value == "globex")
+            // `CEL` writes `TenantID`.
+            (header.to_lowercase().ends_with("tenantid") && value == "globex")
                 || (header == "Queue" && value == "globex-queue")
                 || (header == "Event" && value == "UserEvent")
         });
@@ -2039,7 +2040,7 @@ mod actions {
     }
 
     /// The events of a list that `choose` accepts.
-    async fn listed<T>(
+    pub(super) async fn listed<T>(
         manager: &Manager,
         action: impl Into<ActionRequest>,
         choose: impl Fn(Event) -> Option<T>,
@@ -2675,6 +2676,371 @@ mod live {
             let result = timeout(EVENT_TIMEOUT, change).await;
             result.expect("the registration did not change");
         }
+    }
+}
+
+/// The records of the calls, the conferences and the parked calls.
+mod records {
+    use super::actions::listed;
+    use super::typed_events::wait_for_event as find;
+    use super::*;
+    use asterisk_manager::actions::*;
+    use asterisk_manager::events::{Cel, ConfbridgeUser, Event, ParkedCall};
+    use std::time::SystemTime;
+
+    async fn output(manager: &Manager, command: &str) -> Vec<String> {
+        let command = ActionRequest::new("Command").header("Command", command);
+        manager.send(command).await.unwrap().command_output.unwrap()
+    }
+
+    /// Calls the phone, and connects it to an application.
+    async fn call(manager: &Manager, application: &str, data: &str) -> String {
+        let id = unique_id();
+        let call = Originate::to_application("PJSIP/sipp-answer", application, data);
+        manager
+            .send(call.channel_id(&id).wait_for_answer())
+            .await
+            .unwrap();
+        id
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn records_have_the_times_and_the_ids_of_the_call() {
+        let manager = connect().await;
+        let mut updates = manager.messages_stream().await;
+        let id = &unique_id();
+        let call = Originate::to_extension("PJSIP/sipp-answer", "trace", "phone");
+        manager
+            .send(call.channel_id(id).caller_id("Ana <200>"))
+            .await
+            .unwrap();
+        // The call has a record, and its steps.
+        let (mut record, mut steps) = (None, Vec::new());
+        find(&mut updates, |event| {
+            match event {
+                Event::Cdr(cdr) if cdr.uniqueid.as_ref() == Some(id) => record = Some(cdr),
+                Event::CEL(cel) if cel.linkedid.as_ref() == Some(id) => steps.push(cel),
+                _ => {}
+            }
+            let is_over = steps.iter().any(|cel| cel.event_name == "LINKEDID_END");
+            (is_over && record.is_some()).then_some(())
+        })
+        .await;
+        let cdr = record.unwrap();
+        assert_eq!(cdr.disposition.as_deref(), Some("ANSWERED"), "{cdr:?}");
+        assert!(cdr.channel.starts_with("PJSIP/sipp-answer-"));
+        assert!(cdr
+            .destination_channel
+            .unwrap()
+            .starts_with("PJSIP/sipp-answer-"));
+        assert_eq!(cdr.destination.as_deref(), Some("phone"));
+        assert_eq!(cdr.destination_context.as_deref(), Some("trace"));
+        assert_eq!(cdr.last_application.as_deref(), Some("Dial"));
+        let (start, end) = (cdr.start.unwrap(), cdr.end.unwrap());
+        let took = end
+            .to_system_time(0)
+            .unwrap()
+            .duration_since(start.to_system_time(0).unwrap());
+        // Each one is cut to whole seconds.
+        assert!(took.unwrap().abs_diff(cdr.duration.unwrap()) <= Duration::from_secs(1));
+        assert!(cdr.billable.unwrap() >= Duration::from_secs(1) && cdr.answer.is_some());
+        // The clock of this server is in UTC.
+        let age = SystemTime::now().duration_since(end.to_system_time(0).unwrap());
+        assert!(age.unwrap() < Duration::from_secs(30));
+        let custom = [("LinkedID", id.as_str()), ("TenantID", "acme")];
+        assert_eq!(
+            cdr.custom,
+            custom.map(|(name, value)| (name.to_string(), value.to_string()))
+        );
+
+        let of = |name: &str| steps.iter().find(|cel| cel.event_name == name).expect(name);
+        assert_eq!(of("CHAN_START").uniqueid.as_ref(), Some(id));
+        assert_eq!(of("CHAN_START").tenant_id.as_deref(), Some("acme"));
+        assert!(of("HANGUP").extra.as_ref().unwrap().contains("hangupcause"));
+        // The first one in the bridge has no peer.
+        let has_peer = |cel: &&Cel| cel.event_name == "BRIDGE_ENTER" && cel.peer.is_some();
+        assert_eq!(
+            steps.iter().map(|cel| &**cel).filter(has_peer).count(),
+            1,
+            "{steps:?}"
+        );
+        assert!(steps.iter().all(|cel| cel.time.is_some()), "{steps:?}");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn conference_is_managed_until_it_ends() {
+        let manager = connect().await;
+        let mut updates = manager.messages_stream().await;
+        let conference = &unique_id();
+        let is_ours = |name: &str| name == conference;
+        let mut users = Vec::new();
+        for _ in 0..2 {
+            let id = call(&manager, "ConfBridge", conference).await;
+            let joined = find(&mut updates, |event| match event {
+                Event::ConfbridgeJoin(user) if user.channel.uniqueid == id => Some(user),
+                _ => None,
+            });
+            users.push(joined.await);
+        }
+        assert_eq!((users[0].admin, users[0].muted), (Some(false), Some(false)));
+        assert!(users[0].bridge.is_some());
+        let names: Vec<_> = users.iter().map(|user| user.channel.name.clone()).collect();
+
+        let user_of = |event, id: &str| match event {
+            Event::ConfbridgeList(user) if user.channel.uniqueid == id => Some(user),
+            _ => None,
+        };
+        // Only the one that was chosen is muted, although the names start the same.
+        let mute = ConfbridgeMute::new(conference, &names[1]);
+        manager.send(mute).await.unwrap();
+        let muted = find(&mut updates, |event| match event {
+            Event::ConfbridgeMute(user) if is_ours(&user.conference) => Some(user),
+            _ => None,
+        });
+        assert_eq!(muted.await.channel.name, names[1]);
+        let list = listed(&manager, ConfbridgeList::new(conference), Some).await;
+        assert_eq!(list.len(), 2, "{list:?}");
+        for (user, is_muted) in users.iter().zip([false, true]) {
+            let id = &user.channel.uniqueid;
+            let user = list
+                .iter()
+                .cloned()
+                .find_map(|event| user_of(event, id))
+                .unwrap();
+            assert_eq!((user.muted, user.waiting), (Some(is_muted), Some(false)));
+            assert!(user.answered_for.is_some());
+        }
+        // The server takes the start of a name.
+        let unmute = ConfbridgeUnmute::new(conference, "PJSIP/sipp-an");
+        manager.send(unmute).await.unwrap();
+        manager
+            .send(ConfbridgeUnmute::everyone(conference))
+            .await
+            .unwrap();
+
+        // Nobody else can enter.
+        manager.send(ConfbridgeLock::new(conference)).await.unwrap();
+        let rooms = listed(&manager, ConfbridgeListRooms::new(), Some).await;
+        let room = rooms.into_iter().find_map(|event| match event {
+            Event::ConfbridgeListRooms(room) if is_ours(&room.conference) => Some(room),
+            _ => None,
+        });
+        let room = room.unwrap();
+        assert_eq!(
+            (room.users, room.locked, room.muted),
+            (Some(2), Some(true), Some(false))
+        );
+        manager
+            .send(ConfbridgeUnlock::new(conference))
+            .await
+            .unwrap();
+
+        // The comma is a part of the name of the file.
+        let file = format!("/tmp/{},a.wav", unique_id());
+        let record = ConfbridgeStartRecord::new(conference).file(&file);
+        manager.send(record).await.unwrap();
+        let again = manager.send(ConfbridgeStartRecord::new(conference)).await;
+        assert_refused(again);
+        find(&mut updates, |event| match event {
+            Event::ConfbridgeRecord(event) if is_ours(&event.conference) => Some(()),
+            _ => None,
+        })
+        .await;
+        // The channel that records is only in the output of the commands.
+        let channels = output(&manager, "core show channels concise").await;
+        let recorder = format!("CBRec/{conference}");
+        let recorder = channels.iter().find(|line| line.starts_with(&recorder));
+        let recorder = recorder.unwrap().split('!').next().unwrap();
+        let files = output(&manager, &format!("mixmonitor list {recorder}")).await;
+        let start = file.strip_suffix(".wav").unwrap();
+        assert!(files.iter().any(|line| line.contains(start)), "{files:?}");
+        manager
+            .send(ConfbridgeStopRecord::new(conference))
+            .await
+            .unwrap();
+
+        manager
+            .send(ConfbridgeKick::new(conference, &names[0]))
+            .await
+            .unwrap();
+        let mut left: Vec<Box<ConfbridgeUser>> = Vec::new();
+        find(&mut updates, |event| {
+            if let Event::ConfbridgeLeave(user) = event {
+                left.extend(is_ours(&user.conference).then_some(user));
+            }
+            (!left.is_empty()).then_some(())
+        })
+        .await;
+        assert_eq!(left[0].channel.name, names[0]);
+        manager
+            .send(ConfbridgeKick::everyone(conference))
+            .await
+            .unwrap();
+        find(&mut updates, |event| match event {
+            Event::ConfbridgeEnd(event) if is_ours(&event.conference) => Some(()),
+            _ => None,
+        })
+        .await;
+        // Without users, it does not exist.
+        assert_refused(manager.list(ConfbridgeList::new(conference)).await);
+    }
+
+    async fn parked(
+        updates: &mut (impl Stream<Item = Update> + Unpin),
+        id: &str,
+    ) -> Box<ParkedCall> {
+        find(updates, |event| match event {
+            Event::ParkedCall(call) if call.parkee.uniqueid == id => Some(call),
+            _ => None,
+        })
+        .await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn parked_call_is_listed_and_taken() {
+        let manager = connect().await;
+        let mut updates = manager.messages_stream().await;
+        let seconds = |seconds| Some(Duration::from_secs(seconds));
+        let lots = listed(&manager, Parkinglots::new(), Some).await;
+        let lot = lots.into_iter().find_map(|event| match event {
+            Event::Parkinglot(lot) if lot.name == "lot-taken" => Some(lot),
+            _ => None,
+        });
+        let lot = lot.unwrap();
+        assert_eq!((lot.start_space, lot.stop_space), (Some(701), Some(702)));
+        assert_eq!(lot.time_limit, seconds(45));
+        assert!(
+            listed(&manager, ParkedCalls::new().parking_lot("lot-taken"), Some)
+                .await
+                .is_empty()
+        );
+
+        // One in the place that it asks for and without a limit, and one with the defaults.
+        let ids = [
+            call(&manager, "Wait", "20").await,
+            call(&manager, "Wait", "20").await,
+        ];
+        let park = Park::new(&ids[0]).parking_lot("lot-taken").space(702);
+        manager.send(park.without_time_limit()).await.unwrap();
+        let first = parked(&mut updates, &ids[0]).await;
+        assert_eq!((first.space, first.time_limit), (Some(702), None));
+        assert_eq!(first.parking_lot.as_deref(), Some("lot-taken"));
+        manager
+            .send(Park::new(&ids[1]).parking_lot("lot-taken"))
+            .await
+            .unwrap();
+        let second = parked(&mut updates, &ids[1]).await;
+        assert_eq!((second.space, second.time_limit), (Some(701), seconds(45)));
+        // A moment later, the limits are the same.
+        sleep(Duration::from_millis(1100)).await;
+        let list = listed(&manager, ParkedCalls::new().parking_lot("lot-taken"), Some).await;
+        let mut limits: Vec<_> = list
+            .into_iter()
+            .map(|event| match event {
+                Event::ParkedCall(call) => (call.space, call.time_limit, call.duration),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        limits.sort();
+        let [(_, taken, waited), (_, unlimited, _)] = limits[..] else {
+            panic!("{limits:?}");
+        };
+        assert_eq!((taken, unlimited), (seconds(45), None));
+        assert!(waited >= seconds(1));
+
+        let taker = call(&manager, "ParkedCall", "lot-taken,701").await;
+        let taken = find(&mut updates, |event| match event {
+            Event::UnParkedCall(call) if call.parkee.uniqueid == ids[1] => Some(call),
+            _ => None,
+        });
+        assert_eq!(taken.await.retriever.unwrap().uniqueid, taker);
+        for id in ids {
+            manager.send(Hangup::new(id)).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn parked_call_goes_back_to_the_device_of_a_channel() {
+        let manager = connect().await;
+        let mut updates = manager.messages_stream().await;
+        let ids = [
+            call(&manager, "Wait", "20").await,
+            call(&manager, "Wait", "20").await,
+        ];
+        let name = |event| match event {
+            Event::CoreShowChannel(show) if show.channel.uniqueid == ids[1] => {
+                Some(show.channel.name)
+            }
+            _ => None,
+        };
+        let name = listed(&manager, CoreShowChannels::new(), name)
+            .await
+            .remove(0);
+        let park = Park::new(&ids[0]).parking_lot("lot-returned");
+        let park = park.time_limit(Duration::from_secs(1)).return_to(&name);
+        manager.send(park).await.unwrap();
+        let mut parker = None;
+        // The server dials the name without its end.
+        let dialed = find(&mut updates, |event| match event {
+            Event::ParkedCall(call) if call.parkee.uniqueid == ids[0] => {
+                parker = call.parker_dial_string;
+                None
+            }
+            Event::DialBegin(dial)
+                if dial.caller.as_ref().is_some_and(|c| c.uniqueid == ids[0]) =>
+            {
+                Some(dial.dial_string)
+            }
+            _ => None,
+        });
+        assert_eq!(dialed.await.as_deref(), Some("sipp-answer"));
+        assert_eq!(parker.as_deref(), Some("PJSIP/sipp-answer"));
+        for id in ids {
+            manager.send(Hangup::new(id)).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn parked_call_ends_by_its_limit_or_by_itself() {
+        let manager = connect().await;
+        let mut updates = manager.messages_stream().await;
+        let ids = [
+            call(&manager, "Wait", "20").await,
+            call(&manager, "Wait", "20").await,
+        ];
+        let limit = Duration::from_secs(1);
+        manager
+            .send(
+                Park::new(&ids[0])
+                    .parking_lot("lot-ended")
+                    .time_limit(limit),
+            )
+            .await
+            .unwrap();
+        manager
+            .send(Park::new(&ids[1]).parking_lot("lot-ended"))
+            .await
+            .unwrap();
+        parked(&mut updates, &ids[1]).await;
+        manager.send(Hangup::new(&ids[1])).await.unwrap();
+        let (mut over, mut gave_up) = (None, false);
+        find(&mut updates, |event| {
+            match event {
+                Event::ParkedCallTimeOut(call) if call.parkee.uniqueid == ids[0] => {
+                    over = Some(call.time_limit);
+                }
+                Event::ParkedCallGiveUp(call) => gave_up |= call.parkee.uniqueid == ids[1],
+                _ => {}
+            }
+            (over.is_some() && gave_up).then_some(())
+        })
+        .await;
+        assert_eq!(over, Some(Some(limit)));
     }
 }
 
@@ -3496,7 +3862,7 @@ mod typed_events {
     use std::time::SystemTime;
 
     /// Returns the first value that `select` extracts from the typed events.
-    async fn wait_for_event<T>(
+    pub(super) async fn wait_for_event<T>(
         updates: &mut (impl Stream<Item = Update> + Unpin),
         mut select: impl FnMut(Event) -> Option<T>,
     ) -> T {
@@ -3516,9 +3882,22 @@ mod typed_events {
                 "Hold",
                 "Unhold",
                 "OriginateResponse",
+                "Confbridge",
+                "Parked",
+                "UnParked",
+                "Cdr",
+                "CEL",
             ];
+            // The ends of the lists.
+            let is_end = [
+                "ConfbridgeListComplete",
+                "ConfbridgeListRoomsComplete",
+                "ParkedCallsComplete",
+            ]
+            .contains(&message.name());
             let is_typed = typed.iter().any(|name| message.name().starts_with(name))
-                && message.name() != "HangupRequest";
+                && message.name() != "HangupRequest"
+                && !is_end;
             assert!(!is_typed || event != Event::Other, "{message:?}");
             select(event)
         })

@@ -31,6 +31,8 @@ mod devices;
 #[cfg(test)]
 mod more_tests;
 mod queues;
+mod records;
+mod rooms;
 
 pub use channels::{
     ChanSpy, ChannelTalkingStop, CoreShowChannel, Dtmf, HangupRequest, MusicOnHoldStart,
@@ -41,6 +43,10 @@ pub use devices::{
     ListDialplan, ModuleChange, PeerStatus, Shutdown, UserEvent,
 };
 pub use queues::{AgentLogin, AgentLogoff, Percentage, QueueEntry, QueueParams, QueueSummary};
+pub use records::{Cdr, Cel, LocalTime};
+pub use rooms::{
+    ConfbridgeEvent, ConfbridgeList, ConfbridgeListRooms, ConfbridgeUser, ParkedCall, Parkinglot,
+};
 
 use crate::AmiMessage;
 use std::str::FromStr;
@@ -197,6 +203,52 @@ pub enum Event {
     Unload(ModuleChange),
     /// An event of an application or of the dialplan.
     UserEvent(UserEvent),
+    /// The record of a call that ended. A call with transfers or with several agents has more
+    /// than one: see [`Live::calls`](crate::live::Live::calls) for the whole of it.
+    ///
+    /// The server only sends it with the module `cdr_manager` and `enabled = yes` in
+    /// `cdr_manager.conf`, to a user with the `cdr` class in the `read` option.
+    Cdr(Box<Cdr>),
+    /// A step of a call, for its record. The server writes the tenant as `TenantID` here, and
+    /// not as in the other events: [`Cel::tenant_id`] has it. It only sends it with the module
+    /// `cel_manager`, and with `enable = yes`, the `events` and `enabled = yes` in `[manager]`
+    /// in `cel.conf`.
+    CEL(Box<Cel>),
+    /// A conference started, with its first user.
+    ConfbridgeStart(ConfbridgeEvent),
+    /// A conference ended.
+    ConfbridgeEnd(ConfbridgeEvent),
+    /// A user came to a conference.
+    ConfbridgeJoin(Box<ConfbridgeUser>),
+    /// A user left a conference.
+    ConfbridgeLeave(Box<ConfbridgeUser>),
+    /// A user was muted.
+    ConfbridgeMute(Box<ConfbridgeUser>),
+    /// A user is not muted anymore.
+    ConfbridgeUnmute(Box<ConfbridgeUser>),
+    /// A user started to talk, or stopped. Only with `talk_detection_events` in
+    /// `confbridge.conf`.
+    ConfbridgeTalking(Box<ConfbridgeUser>),
+    /// The server records a conference.
+    ConfbridgeRecord(ConfbridgeEvent),
+    /// The recording of a conference ended.
+    ConfbridgeStopRecord(ConfbridgeEvent),
+    /// A user of a conference, in the answer of `ConfbridgeList`.
+    ConfbridgeList(Box<ConfbridgeList>),
+    /// A conference, in the answer of `ConfbridgeListRooms`.
+    ConfbridgeListRooms(ConfbridgeListRooms),
+    /// A call was parked, or is parked, in the answer of `ParkedCalls`.
+    ParkedCall(Box<ParkedCall>),
+    /// Somebody took a parked call.
+    UnParkedCall(Box<ParkedCall>),
+    /// Nobody took a parked call in time.
+    ParkedCallTimeOut(Box<ParkedCall>),
+    /// A parked call hung up.
+    ParkedCallGiveUp(Box<ParkedCall>),
+    /// Another channel took the place of a parked one, for example after a transfer.
+    ParkedCallSwap(Box<ParkedCall>),
+    /// A parking lot, in the answer of `Parkinglots`.
+    Parkinglot(Parkinglot),
     /// An event without a type in this version, or without a header that its type
     /// needs. Later versions can add types, so do not depend on an event being here:
     /// use [`AmiMessage::name`].
@@ -675,6 +727,29 @@ impl Event {
             "DeviceStateChange" => Self::DeviceStateChange(DeviceStateChange::parse(message)?),
             "ListDialplan" => Self::ListDialplan(ListDialplan::parse(message)?),
             "ExtensionStatus" => Self::ExtensionStatus(ExtensionStatus::parse(message)?),
+            "Cdr" => Self::Cdr(Box::new(Cdr::parse(message)?)),
+            "CEL" => Self::CEL(Box::new(Cel::parse(message)?)),
+            "ConfbridgeStart" => Self::ConfbridgeStart(ConfbridgeEvent::parse(message)?),
+            "ConfbridgeEnd" => Self::ConfbridgeEnd(ConfbridgeEvent::parse(message)?),
+            "ConfbridgeJoin" => Self::ConfbridgeJoin(Box::new(ConfbridgeUser::parse(message)?)),
+            "ConfbridgeLeave" => Self::ConfbridgeLeave(Box::new(ConfbridgeUser::parse(message)?)),
+            "ConfbridgeMute" => Self::ConfbridgeMute(Box::new(ConfbridgeUser::parse(message)?)),
+            "ConfbridgeUnmute" => Self::ConfbridgeUnmute(Box::new(ConfbridgeUser::parse(message)?)),
+            "ConfbridgeTalking" => {
+                Self::ConfbridgeTalking(Box::new(ConfbridgeUser::parse(message)?))
+            }
+            "ConfbridgeRecord" => Self::ConfbridgeRecord(ConfbridgeEvent::parse(message)?),
+            "ConfbridgeStopRecord" => Self::ConfbridgeStopRecord(ConfbridgeEvent::parse(message)?),
+            "ConfbridgeList" => Self::ConfbridgeList(Box::new(ConfbridgeList::parse(message)?)),
+            "ConfbridgeListRooms" => {
+                Self::ConfbridgeListRooms(ConfbridgeListRooms::parse(message)?)
+            }
+            "ParkedCall" => Self::ParkedCall(Box::new(ParkedCall::parse(message)?)),
+            "UnParkedCall" => Self::UnParkedCall(Box::new(ParkedCall::parse(message)?)),
+            "ParkedCallTimeOut" => Self::ParkedCallTimeOut(Box::new(ParkedCall::parse(message)?)),
+            "ParkedCallGiveUp" => Self::ParkedCallGiveUp(Box::new(ParkedCall::parse(message)?)),
+            "ParkedCallSwap" => Self::ParkedCallSwap(Box::new(ParkedCall::parse(message)?)),
+            "Parkinglot" => Self::Parkinglot(Parkinglot::parse(message)?),
             "UserEvent" => Self::UserEvent(UserEvent::parse(message)?),
             "NewCallerid" => Self::NewCallerid(NewCallerid::parse(message)?),
             "MusicOnHoldStop" => Self::MusicOnHoldStop(ChannelEvent::parse(message)?),
@@ -876,6 +951,16 @@ fn unescape(value: &str) -> String {
 
 fn number<T: FromStr>(message: &AmiMessage, name: &str) -> Option<T> {
     message.get(name)?.parse().ok()
+}
+
+/// Reads three numbers, such as `01:02:03`.
+fn three_numbers<T: FromStr>(text: &str, separator: char) -> Option<[T; 3]> {
+    let mut parts = text.split(separator).map(|part| {
+        let is_number = part.bytes().all(|byte| byte.is_ascii_digit());
+        part.parse().ok().filter(|_| is_number)
+    });
+    let numbers = [parts.next()??, parts.next()??, parts.next()??];
+    parts.next().is_none().then_some(numbers)
 }
 
 fn seconds(message: &AmiMessage, name: &str) -> Option<Duration> {
@@ -1135,13 +1220,13 @@ ChanVariable: FOO={\"a\":\"b\\c\"}
         let text = format!(
             "{}{}{}{}{}{}Newname: c\nVariable: d\nAgent: 1\nPeer: e\nAOR: f\nDevice: g\n\
              UserEvent: h\nModule: j\nObjectName: k\nUri: l\nLocation: i\nQueue: a\nInterface: b\nBridgeUniqueid: c\nToBridgeUniqueid: d\n\
-             FromBridgeUniqueid: e\nResponse: Success\n\n",
+             FromBridgeUniqueid: e\nResponse: Success\nEventName: m\nConference: n\nName: o\n\n",
             channel("", "1"),
             channel("Dest", "2"),
             channel("Transferer", "3"),
             channel("OrigTransferer", "4"),
             channel("SecondTransferer", "5"),
-            channel("Transferee", "6") + &channel("Spyer", "7"),
+            channel("Transferee", "6") + &channel("Spyer", "7") + &channel("Parkee", "8"),
         );
         let names = "Newchannel Newstate NewConnectedLine Hangup Hold Unhold DialBegin DialState \
              DialEnd OriginateResponse BridgeCreate BridgeDestroy BridgeMerge BridgeEnter \
@@ -1153,7 +1238,11 @@ ChanVariable: FOO={\"a\":\"b\\c\"}
              SoftHangupRequest Rename VarSet DTMFBegin DTMFEnd MusicOnHoldStart MusicOnHoldStop \
              ChannelTalkingStart ChannelTalkingStop Pickup CoreShowChannel PeerStatus ContactStatus \
              DeviceStateChange ExtensionStatus ListDialplan FullyBooted Shutdown Load Unload UserEvent \
-             MixMonitorStart MixMonitorStop ChanSpyStart ChanSpyStop EndpointList ContactList";
+             MixMonitorStart MixMonitorStop ChanSpyStart ChanSpyStop EndpointList ContactList Cdr CEL \
+             ConfbridgeStart ConfbridgeEnd ConfbridgeJoin ConfbridgeLeave ConfbridgeMute \
+             ConfbridgeUnmute ConfbridgeTalking ConfbridgeRecord ConfbridgeStopRecord \
+             ConfbridgeList ConfbridgeListRooms ParkedCall UnParkedCall ParkedCallTimeOut \
+             ParkedCallGiveUp ParkedCallSwap Parkinglot";
         for name in names.split_whitespace() {
             let debug = format!("{:?}", event(&format!("Event: {name}\n{text}")));
             assert_eq!(debug.split('(').next(), Some(name));
