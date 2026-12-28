@@ -42,11 +42,9 @@ struct Panel {
 }
 
 impl Panel {
-    /// Returns whether something changed.
-    ///
     /// An event from just before the answer of `QueueStatus` can arrive after it, so
     /// each one replaces or removes what it is about, instead of counting.
-    fn apply(&mut self, event: Event) -> bool {
+    fn apply(&mut self, event: Event) {
         match event {
             // The state of a queue starts here, and its members and callers follow.
             Event::QueueParams(queue) => {
@@ -88,9 +86,8 @@ impl Panel {
                 let queue = self.queues.entry(member.queue).or_default();
                 queue.members.remove(&member.interface);
             }
-            _ => return false,
+            _ => {}
         }
-        true
     }
 
     fn enter(&mut self, queue: String, position: Option<u32>, mut caller: Caller) {
@@ -154,11 +151,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let (manager, mut updates) = builder.connect_with_messages().await?;
 
     let mut panel = Panel::default();
-    // For the seconds that each caller has waited.
-    let mut second = tokio::time::interval(Duration::from_secs(1));
+    // Instead of after each event: a busy server has hundreds in a second.
+    let mut refresh = tokio::time::interval(Duration::from_millis(500));
     loop {
         let update = tokio::select! {
-            _ = second.tick() => {
+            _ = refresh.tick() => {
                 panel.print();
                 continue;
             }
@@ -177,9 +174,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 });
             }
             Update::Message(message) => {
-                if panel.apply(Event::from(&message)) {
-                    panel.print();
-                }
+                panel.apply(Event::from(&message));
             }
             Update::Disconnected { reason, .. } => eprintln!("disconnected: {reason}"),
             Update::GaveUp { reason, .. } => return Err(reason.into()),

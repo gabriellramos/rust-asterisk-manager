@@ -3,34 +3,22 @@
 use crate::ActionRequest;
 
 action! {
-    /// Loads the dialplan again, like `dialplan reload` in the command line of the
-    /// server. The calls in progress go on. What [`DialplanExtensionAdd`] added is lost.
-    ///
-    /// AMI has no action with this name, so this sends `Reload` for `pbx_config`, the
-    /// module of the dialplan. A line with an error is only skipped, and told in the log
-    /// of the server: check the result with [`ShowDialPlan`].
-    DialplanReload = "Reload"
-}
-
-impl DialplanReload {
-    /// Loads `extensions.conf` again.
-    pub fn new() -> Self {
-        Self::action().with("Module", "pbx_config")
-    }
-}
-
-impl Default for DialplanReload {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-action! {
-    /// Loads the configuration of a module again.
+    /// Loads the dialplan again, or the configuration of a module.
     Reload
 }
 
 impl Reload {
+    /// The dialplan, like `dialplan reload` in the command line of the server. The calls in
+    /// progress go on. What [`DialplanExtensionAdd`] added is lost.
+    ///
+    /// AMI has no action for this, so it is for `pbx_config`, the module of the dialplan. A
+    /// line with an error is only skipped, and told in the log of the server: check the
+    /// result with [`ShowDialPlan`].
+    #[doc(alias = "DialplanReload")]
+    pub fn dialplan() -> Self {
+        Self::module("pbx_config")
+    }
+
     /// Such as `app_queue`, `res_pjsip` or `pbx_config`.
     pub fn module(module: impl Into<String>) -> Self {
         Self::action().with_required("Module", module)
@@ -63,12 +51,6 @@ impl ShowDialPlan {
     /// Only what matches this extension, also in patterns and in included contexts.
     pub fn extension(self, extension: impl Into<String>) -> Self {
         self.with_required("Extension", extension)
-    }
-}
-
-impl Default for ShowDialPlan {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -174,14 +156,9 @@ impl ExtensionStateList {
     }
 }
 
-impl Default for ExtensionStateList {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+default_is_new!(ShowDialPlan, ExtensionStateList);
 
 into_request!(
-    DialplanReload,
     Reload,
     ShowDialPlan,
     DialplanExtensionAdd,

@@ -38,7 +38,7 @@ fn is_empty(value: &str) -> bool {
 }
 
 /// Escapes what separates or groups the arguments of the server.
-fn escape(value: &str) -> String {
+pub(crate) fn escape(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
     for c in value.chars() {
         if matches!(c, '\\' | '"' | ',' | '(' | ')' | '[' | ']') {
@@ -95,16 +95,31 @@ macro_rules! into_request {
     };
 }
 
+/// `Default` for the actions whose `new` has no arguments.
+macro_rules! default_is_new {
+    ($($name:ident),*) => {
+        $(impl Default for $name {
+            fn default() -> Self {
+                Self::new()
+            }
+        })*
+    };
+}
+
+/// The variable with the tenant of a channel.
+pub(crate) const TENANT_VARIABLE: &str = "CHANNEL(tenantid)";
+
 mod calls;
 mod dialplan;
 mod modules;
 mod phones;
 mod queues;
 
+pub(crate) use calls::RECORDING_ID;
 pub use calls::{CoreShowChannels, MixMonitor, SpyMode, StopMixMonitor};
 pub use dialplan::{
-    DialplanExtensionAdd, DialplanExtensionRemove, DialplanReload, ExtensionState,
-    ExtensionStateList, Reload, ShowDialPlan,
+    DialplanExtensionAdd, DialplanExtensionRemove, ExtensionState, ExtensionStateList, Reload,
+    ShowDialPlan,
 };
 pub use modules::{Module, ModuleCheck, ModuleLoad, ModuleShow};
 pub(crate) use phones::is_digit;
@@ -231,7 +246,7 @@ impl Originate {
     /// it. A PJSIP endpoint can have its own, in the `tenantid` option, which they do have.
     /// The server needs the module `func_channel`, and Asterisk 20.10, 21.5 or 22.
     pub fn tenant(self, id: impl AsRef<str>) -> Self {
-        self.variable("CHANNEL(tenantid)", id)
+        self.variable(TENANT_VARIABLE, id)
     }
 
     /// How long the channel rings: 30 seconds by default.
@@ -457,8 +472,7 @@ impl Getvar {
     /// The value in a response, without the spaces around it. It is empty if the
     /// variable is empty or does not exist, and then the response has no `Value`.
     pub fn value(response: &AmiResponse) -> &str {
-        let value = response.fields.get("Value");
-        value.and_then(|value| value.as_str()).unwrap_or_default()
+        response.field("Value").unwrap_or_default()
     }
 }
 
@@ -637,7 +651,7 @@ mod tests {
             (2, |v| {
                 QueueMemberRingInUse::new(v[0], true).queue(v[1]).into()
             }),
-            (1, |v| QueueReset::of_queue(v[0]).into()),
+            (1, |v| QueueReset::queue(v[0]).into()),
             (2, |v| QueueWithdrawCaller::new(v[0], v[1]).into()),
             (2, |v| QueueChangePriorityCaller::new(v[0], v[1], 1).into()),
             (2, |v| MixMonitor::new(v[0], v[1]).into()),
@@ -769,11 +783,11 @@ mod tests {
             "Action: QueueMemberRingInUse|Interface: a|RingInUse: no|Queue: b"
         );
         assert_eq!(
-            lines(QueueReset::of_every_queue().into()),
+            lines(QueueReset::every_queue().into()),
             "Action: QueueReset"
         );
         assert_eq!(
-            lines(QueueReset::of_queue("a").into()),
+            lines(QueueReset::queue("a").into()),
             "Action: QueueReset|Queue: a"
         );
         assert_eq!(
@@ -802,7 +816,7 @@ mod tests {
     fn test_dialplan_actions_have_the_headers_of_the_server() {
         let lines = |action: ActionRequest| headers(action).join("|");
         assert_eq!(
-            lines(DialplanReload::new().into()),
+            lines(Reload::dialplan().into()),
             "Action: Reload|Module: pbx_config"
         );
         assert_eq!(lines(Reload::every_module().into()), "Action: Reload");
@@ -841,7 +855,7 @@ mod tests {
     #[test]
     fn test_value_that_the_server_would_cut_is_refused() {
         // It reads up to the NUL, so this would be every queue.
-        let reset = ActionRequest::from(QueueReset::of_queue("\0x"));
+        let reset = ActionRequest::from(QueueReset::queue("\0x"));
         assert!(reset.serialize().is_err());
         assert!(ActionRequest::new("Ping")
             .header("A\0", "")

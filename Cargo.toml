@@ -34,6 +34,7 @@ chrono = "0.4.41"
 actix-web = "4"
 dotenv = "0.15.0"
 env_logger = "0.11.8"
+regex = "1"
 
 
 [features]

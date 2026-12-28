@@ -30,7 +30,7 @@ fn test_queue_status_has_the_state_of_each_queue() {
         queue: "sales".to_string(),
         max_callers: None,
         strategy: some("ringall"),
-        calls: Some(2),
+        callers: Some(2),
         hold_time: seconds(3),
         talk_time: seconds(4),
         completed: Some(5),
@@ -329,7 +329,7 @@ fn test_server_and_user_events_have_their_headers() {
     );
     let stopping = parse!(Shutdown, "Shutdown: Cleanly\nRestart: True\n");
     assert_eq!(
-        (stopping.shutdown, stopping.restart),
+        (stopping.status, stopping.restart),
         (some("Cleanly"), Some(true))
     );
 
@@ -414,4 +414,15 @@ fn test_supervisor_and_recording_events_have_their_channels() {
     assert_eq!(parse!(ChanSpyStop, spyer).spyee, None);
     let record = parse!(MixMonitorStart, channel("", "3.3"));
     assert_eq!(record.channel.uniqueid, "3.3");
+}
+
+#[test]
+fn test_new_caller_id_says_whether_it_can_be_shown() {
+    let allowed = "0 (Presentation Allowed, Not Screened)";
+    let caller = channel("", "1.1");
+    let change = parse!(NewCallerid, format!("{caller}CID-CallingPres: {allowed}\n"));
+    assert_eq!(
+        (change.channel.uniqueid.as_str(), change.presentation),
+        ("1.1", some(allowed))
+    );
 }

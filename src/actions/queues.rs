@@ -28,12 +28,6 @@ impl QueueStatus {
     }
 }
 
-impl Default for QueueStatus {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 action! {
     /// Asks for the totals of the queues. Send it with
     /// [`Manager::list`](crate::Manager::list): the answer has
@@ -50,12 +44,6 @@ impl QueueSummary {
     /// Only this queue.
     pub fn queue(self, queue: impl Into<String>) -> Self {
         self.with_required("Queue", queue)
-    }
-}
-
-impl Default for QueueSummary {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -112,12 +100,12 @@ action! {
 impl QueueReset {
     /// The statistics of one queue. The server also accepts a queue that does not
     /// exist, and does nothing.
-    pub fn of_queue(queue: impl Into<String>) -> Self {
+    pub fn queue(queue: impl Into<String>) -> Self {
         Self::action().with_required("Queue", queue)
     }
 
     /// The statistics of every queue.
-    pub fn of_every_queue() -> Self {
+    pub fn every_queue() -> Self {
         Self::action()
     }
 }
@@ -168,6 +156,8 @@ impl QueueChangePriorityCaller {
         self.with("Immediate", "yes")
     }
 }
+
+default_is_new!(QueueStatus, QueueSummary);
 
 into_request!(
     QueueStatus,

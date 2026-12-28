@@ -21,12 +21,6 @@ impl PJSIPShowEndpoints {
     }
 }
 
-impl Default for PJSIPShowEndpoints {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 action! {
     /// Asks for the registered PJSIP contacts, with their addresses. Send it with
     /// [`Manager::list`](crate::Manager::list): the answer has
@@ -44,12 +38,6 @@ impl PJSIPShowContacts {
     /// Every contact.
     pub fn new() -> Self {
         Self::action()
-    }
-}
-
-impl Default for PJSIPShowContacts {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -218,6 +206,8 @@ impl PlayDTMF {
 pub(crate) fn is_digit(c: char) -> bool {
     matches!(c, '0'..='9' | '*' | '#' | 'A'..='D' | 'a'..='d')
 }
+
+default_is_new!(PJSIPShowEndpoints, PJSIPShowContacts);
 
 into_request!(
     PJSIPShowEndpoints,

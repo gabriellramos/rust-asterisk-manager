@@ -84,6 +84,12 @@ async fn originate(manager: &Manager, channel: &str, id: &str) -> AmiResponse {
     manager.send_action(action).await.unwrap()
 }
 
+/// The server answered that it does not do it.
+#[track_caller]
+fn assert_refused<T: std::fmt::Debug>(result: Result<T, SendError>) {
+    assert!(matches!(result, Err(SendError::Refused(_))), "{result:?}");
+}
+
 /// Returns the first value that `select` extracts from the event stream.
 async fn wait_for<T, E: std::fmt::Debug>(
     events: &mut (impl Stream<Item = Result<AmiEvent, E>> + Unpin),
@@ -1821,7 +1827,7 @@ async fn heartbeat_waits_for_an_action_that_takes_long() {
     let (first, second, old_result) =
         tokio::join!(call(), call(), old_manager.send_action(old_call));
     for result in [first, second] {
-        assert!(matches!(result, Err(SendError::Refused(_))), "{result:?}");
+        assert_refused(result);
     }
     assert!(matches!(old_result, Err(AmiError::Timeout)));
 
@@ -1909,7 +1915,7 @@ mod actions {
         let ringing = Originate::to_application("Local/ringing@ami-test/n", "Wait", "1")
             .ring_timeout(Duration::from_secs(11));
         let result = manager.send(ringing.wait_for_answer()).await;
-        assert!(matches!(result, Err(SendError::Refused(_))), "{result:?}");
+        assert_refused(result);
     }
 
     #[tokio::test]
@@ -2090,7 +2096,7 @@ mod actions {
             .unwrap()
             .is_empty());
         let unknown = manager.list(ShowDialPlan::new().context("missing")).await;
-        assert!(matches!(unknown, Err(SendError::Refused(_))), "{unknown:?}");
+        assert_refused(unknown);
     }
 
     #[tokio::test]
@@ -2145,8 +2151,8 @@ mod actions {
         .await;
         let missing = QueueWithdrawCaller::new("managed", "missing");
         let refused = manager.send(missing).await;
-        assert!(matches!(refused, Err(SendError::Refused(_))), "{refused:?}");
-        manager.send(QueueReset::of_queue("managed")).await.unwrap();
+        assert_refused(refused);
+        manager.send(QueueReset::queue("managed")).await.unwrap();
         for id in ids {
             // Ended already, if its caller left.
             let _ = manager.send(Hangup::new(id)).await;
@@ -2237,7 +2243,7 @@ mod actions {
         .await;
         assert_eq!(recorded, ["start", "stop"]);
         let again = manager.send(stop()).await;
-        assert!(matches!(again, Err(SendError::Refused(_))), "{again:?}");
+        assert_refused(again);
         manager.send(Hangup::new(id)).await.unwrap();
     }
 
@@ -2258,7 +2264,7 @@ mod actions {
         let added = dialplan_step(&manager, "added").await.unwrap();
         assert_eq!(added.application_data.as_deref(), Some("a,b"));
         let again = manager.send(add("c")).await;
-        assert!(matches!(again, Err(SendError::Refused(_))), "{again:?}");
+        assert_refused(again);
         manager.send(add("c").replace()).await.unwrap();
         let replaced = dialplan_step(&manager, "added").await.unwrap();
         assert_eq!(replaced.application_data.as_deref(), Some("c"));
@@ -2267,12 +2273,12 @@ mod actions {
         assert_eq!(dialplan_step(&manager, "added").await, None);
 
         manager.send(add("d")).await.unwrap();
-        manager.send(DialplanReload::new()).await.unwrap();
+        manager.send(Reload::dialplan()).await.unwrap();
         assert_eq!(dialplan_step(&manager, "added").await, None);
         assert!(dialplan_step(&manager, "busy").await.is_some());
         manager.send(Reload::module("pbx_config")).await.unwrap();
         let missing = manager.send(Reload::module("missing")).await;
-        assert!(matches!(missing, Err(SendError::Refused(_))), "{missing:?}");
+        assert_refused(missing);
     }
 
     #[tokio::test]
@@ -2366,7 +2372,7 @@ mod actions {
         let unknown = manager
             .send(MuteAudio::mute("missing", MutedAudio::Both))
             .await;
-        assert!(matches!(unknown, Err(SendError::Refused(_))), "{unknown:?}");
+        assert_refused(unknown);
     }
 
     #[tokio::test]
@@ -2386,20 +2392,17 @@ mod actions {
         manager.send(ModuleLoad::unload("app_echo")).await.unwrap();
         assert_eq!(listed().await, []);
         let is_missing = manager.send(ModuleCheck::new("app_echo")).await;
-        assert!(
-            matches!(is_missing, Err(SendError::Refused(_))),
-            "{is_missing:?}"
-        );
+        assert_refused(is_missing);
         manager.send(ModuleLoad::load("app_echo")).await.unwrap();
         manager.send(ModuleCheck::new("app_echo")).await.unwrap();
         manager.send(ModuleLoad::refresh("app_echo")).await.unwrap();
         assert_eq!(listed().await, [echo]);
 
         let unknown = manager.send(ModuleLoad::load("app_missing")).await;
-        assert!(matches!(unknown, Err(SendError::Refused(_))), "{unknown:?}");
+        assert_refused(unknown);
         // Other parts of the server use it.
         let in_use = manager.send(ModuleLoad::unload("res_pjsip")).await;
-        assert!(matches!(in_use, Err(SendError::Refused(_))), "{in_use:?}");
+        assert_refused(in_use);
 
         let mut events = Vec::new();
         wait_for_message(&mut updates, |message| {
@@ -3061,7 +3064,7 @@ mod typed_events {
         .await;
 
         let queue = queue.unwrap();
-        assert_eq!((queue.queue.as_str(), queue.calls), ("listed", Some(1)));
+        assert_eq!((queue.queue.as_str(), queue.callers), ("listed", Some(1)));
         assert_eq!(queue.strategy.as_deref(), Some("ringall"));
         assert_eq!((queue.max_callers, queue.weight), (None, Some(3)));
         assert_eq!(queue.service_level, Some(Duration::from_secs(60)));

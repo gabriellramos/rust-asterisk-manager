@@ -37,6 +37,11 @@ impl AmiResponse {
         self.response.eq_ignore_ascii_case("Success")
     }
 
+    /// The text of a header.
+    pub(crate) fn field(&self, name: &str) -> Option<&str> {
+        self.fields.get(name).and_then(Value::as_str)
+    }
+
     pub(crate) fn from_fields(mut fields: Map<String, Value>) -> Self {
         let mut take = |name| match fields.remove(name) {
             Some(Value::String(value)) => Some(value),
