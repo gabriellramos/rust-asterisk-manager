@@ -119,6 +119,14 @@ impl ActionRequest {
         self.headers.insert(index, (name.to_string(), value));
     }
 
+    pub(crate) fn name(&self) -> &str {
+        &self.action
+    }
+
+    pub(crate) fn headers(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.headers.iter().map(|(name, value)| (&**name, &**value))
+    }
+
     /// Makes [`serialize`](Self::serialize) fail, for the first reason given.
     pub(crate) fn refuse(&mut self, reason: String) {
         self.invalid.get_or_insert(reason);

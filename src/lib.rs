@@ -116,6 +116,7 @@ mod message;
 mod request;
 pub mod resilient;
 mod stream;
+mod tenant;
 #[cfg(test)]
 mod tests;
 #[cfg(feature = "tls")]
@@ -127,6 +128,7 @@ pub use filter::EventFilter;
 pub use manager::Manager;
 pub use message::{AmiMessage, Update};
 pub use request::{ActionRequest, SendError};
+pub use tenant::Tenant;
 #[cfg(feature = "tls")]
 pub use tls::TlsOptions;
 pub use types::{

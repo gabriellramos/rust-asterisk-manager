@@ -1,0 +1,610 @@
+use crate::{ActionRequest, AmiMessage, EventFilter};
+
+/// One of the customers of a server that several share, each as if it had its own PBX.
+///
+/// It is optional: an application that does not use it needs nothing here.
+///
+/// It tells whose an event is, and refuses an action on something of another customer.
+/// It keeps an application from mixing them by mistake, but it is **not a security
+/// limit**: the user of AMI can still read and do everything.
+///
+/// # What the server needs
+///
+/// - Names that start with a prefix, for the endpoints, the queues and the contexts of the
+///   dialplan, such as `acme-100`, `acme-sales` and `acme-internal`. The registrations and
+///   the pauses only have names. See [`prefix`](Self::prefix).
+/// - A context for each customer. Only the dialplan stops one from calling another.
+/// - `tenantid = acme` in each PJSIP endpoint, and `Set(CHANNEL(tenantid)=acme)` in the
+///   dialplan for the calls of a line that they share. Needs Asterisk 20.10, 21.5 or 22.
+///
+/// ```rust,no_run
+/// # async fn example(
+/// #     manager: asterisk_manager::Manager,
+/// #     message: asterisk_manager::AmiMessage,
+/// # ) -> Result<(), asterisk_manager::SendError> {
+/// use asterisk_manager::{actions::QueuePause, Tenant};
+///
+/// let acme = Tenant::new("acme");
+/// if acme.owns(&message) == Some(true) {
+///     println!("{} is of acme", message.name());
+/// }
+/// // Refused before it is sent if it is of another customer
+/// let pause = QueuePause::pause("PJSIP/acme-100").queue("acme-sales");
+/// manager.send(acme.restrict(pause)).await?;
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Tenant {
+    id: String,
+    prefix: String,
+}
+
+/// The headers of the events with the name of a channel. Others end with them, such as
+/// `DestChannel`.
+const CHANNELS: [&str; 2] = ["Channel", "Context"];
+
+/// The other headers of the events with a name.
+const NAMES: [&str; 9] = [
+    "Queue",
+    "Interface",
+    "EndpointName",
+    "ObjectName",
+    "AOR",
+    "Aor",
+    "Peer",
+    "Device",
+    "AccountID",
+];
+
+/// The ones of `NAMES` that are never of a line that the customers share.
+const NOT_SHARED: [&str; 2] = ["Queue", "Interface"];
+
+/// Parts of the names of the variables that the server uses by itself, to go to a context,
+/// to run something, or to let the caller do it. For example, `TRANSFER_CONTEXT`.
+const SERVER_VARIABLES: [&str; 6] = [
+    "CONTEXT", "SEND_SUB", "EXEC", "GOTO_ON", "FEATURES", "PARKING",
+];
+
+/// What a header of an action can have.
+#[derive(Clone, Copy)]
+enum Allowed {
+    /// The name of a queue or of a context of the customer.
+    Name,
+    /// The name of a channel or of a phone of the customer.
+    Channel,
+    /// The same, for a member of a queue.
+    Member,
+    /// About a member of a queue.
+    MemberText,
+    /// `NAME=value`, for a channel.
+    Variables,
+    /// The name of a variable to read, and not a function, which can reach anything.
+    Variable,
+    /// The name of a variable to change.
+    NewVariable,
+    /// One argument of an application.
+    Argument,
+    /// The options that [`MixMonitor`](crate::actions::MixMonitor) has.
+    RecordingOptions,
+    /// Does not say on what the action acts.
+    Anything,
+}
+use Allowed::*;
+
+/// An action, the headers that it needs, and the other ones that it can have.
+type Rule = (
+    &'static str,
+    &'static [(&'static str, Allowed)],
+    &'static [(&'static str, Allowed)],
+);
+
+/// The actions that [`Tenant::restrict`] accepts. Everything that is not here is refused,
+/// also what a later version of the server adds.
+#[rustfmt::skip]
+const RULES: [Rule; 19] = [
+    ("QueueStatus", &[("Queue", Name)], &[("Member", Anything)]),
+    ("QueueSummary", &[("Queue", Name)], &[]),
+    ("QueueAdd", &[("Queue", Name), ("Interface", Member)], &[
+        ("StateInterface", Member), ("MemberName", MemberText), ("Penalty", Anything),
+        ("Paused", Anything), ("Reason", MemberText), ("Wrapuptime", Anything),
+    ]),
+    ("QueueRemove", &[("Queue", Name), ("Interface", Member)], &[]),
+    ("QueuePause", &[("Interface", Member), ("Paused", Anything)], &[
+        ("Queue", Name), ("Reason", MemberText),
+    ]),
+    ("QueuePenalty", &[("Interface", Member), ("Penalty", Anything)], &[("Queue", Name)]),
+    ("QueueMemberRingInUse", &[("Interface", Member), ("RingInUse", Anything)], &[
+        ("Queue", Name),
+    ]),
+    ("QueueReset", &[("Queue", Name)], &[]),
+    // The caller has to be in the queue.
+    ("QueueWithdrawCaller", &[("Queue", Name), ("Caller", Anything)], &[
+        ("WithdrawInfo", Anything),
+    ]),
+    ("QueueChangePriorityCaller", &[("Queue", Name), ("Caller", Anything)], &[
+        ("Priority", Anything), ("Immediate", Anything),
+    ]),
+    // What it needs is also in `check_destination`.
+    ("Originate", &[("Channel", Channel)], &[
+        ("Context", Name), ("Exten", Anything), ("Priority", Anything),
+        ("Application", Anything), ("Data", Anything), ("Variable", Variables),
+        ("CallerID", Anything), ("Account", Anything), ("Timeout", Anything),
+        ("Codecs", Anything), ("EarlyMedia", Anything), ("Async", Anything),
+        ("ChannelId", Anything), ("OtherChannelId", Anything),
+    ]),
+    ("Hangup", &[("Channel", Channel)], &[("Cause", Anything)]),
+    ("Redirect", &[("Channel", Channel), ("Context", Name)], &[
+        ("Exten", Anything), ("Priority", Anything), ("ExtraChannel", Channel),
+        ("ExtraContext", Name), ("ExtraExten", Anything), ("ExtraPriority", Anything),
+    ]),
+    ("Getvar", &[("Channel", Channel), ("Variable", Variable)], &[]),
+    ("Setvar", &[("Channel", Channel), ("Variable", NewVariable)], &[("Value", Anything)]),
+    ("MixMonitor", &[("Channel", Channel), ("File", Argument)], &[
+        ("Options", RecordingOptions),
+    ]),
+    ("StopMixMonitor", &[("Channel", Channel)], &[("MixMonitorID", Anything)]),
+    ("ExtensionState", &[("Context", Name)], &[("Exten", Anything)]),
+    ("ShowDialPlan", &[("Context", Name)], &[("Extension", Anything)]),
+];
+
+impl Tenant {
+    /// `id` is the `tenantid` of the server. The names start with it and a hyphen, such as
+    /// `acme-100`, unless you choose another [`prefix`](Self::prefix).
+    pub fn new(id: impl Into<String>) -> Self {
+        let id = id.into();
+        let prefix = format!("{id}-");
+        Self { id, prefix }
+    }
+
+    /// What the names of its endpoints, queues and contexts start with. It is
+    /// case-sensitive.
+    ///
+    /// The prefix of one customer cannot be the start of the one of another. For example,
+    /// `acme-2-100` also starts with `acme-`. Check them with [`overlaps`](Self::overlaps).
+    pub fn prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.prefix = prefix.into();
+        self
+    }
+
+    /// The `tenantid`.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Whether something of one could be taken for something of the other. Do not use two
+    /// customers for which this is true.
+    pub fn overlaps(&self, other: &Self) -> bool {
+        // The server finds a queue in any case.
+        let [prefix, other_prefix] = [self, other].map(|tenant| tenant.prefix.to_lowercase());
+        self.id == other.id
+            || prefix.starts_with(&other_prefix)
+            || other_prefix.starts_with(&prefix)
+    }
+
+    /// Whether an event is of this customer, by the tenant of its channels or by the names
+    /// that it has. An event between two customers is of both.
+    ///
+    /// `Some(false)` if it is of another one. `None` if it does not say: it has no names, such
+    /// as `FullyBooted`, or only the one of a phone or a channel that could be of a line that
+    /// the customers share. The registration of a phone of another customer is also `None`.
+    ///
+    /// To keep only its part of a list:
+    ///
+    /// ```rust,no_run
+    /// # async fn example(
+    /// #     manager: asterisk_manager::Manager,
+    /// #     acme: asterisk_manager::Tenant,
+    /// # ) -> Result<(), asterisk_manager::SendError> {
+    /// use asterisk_manager::actions::CoreShowChannels;
+    ///
+    /// let mut channels = manager.list(CoreShowChannels::new()).await?;
+    /// channels.retain(|message| acme.owns(message) == Some(true));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn owns(&self, message: &AmiMessage) -> Option<bool> {
+        let mut of_others = false;
+        for (header, value) in message.headers() {
+            let is_tenant = ends_with_ignore_case(header, "Tenantid");
+            let is_name = NAMES.contains(&header);
+            let is_channel = CHANNELS.iter().any(|name| header.ends_with(name));
+            if value.is_empty() || !(is_tenant || is_name || is_channel) {
+                continue;
+            }
+            if (is_tenant && value == self.id) || (!is_tenant && self.has_name(value)) {
+                return Some(true);
+            }
+            of_others |= is_tenant || NOT_SHARED.contains(&header);
+        }
+        of_others.then_some(false)
+    }
+
+    /// The events of this customer, also its registrations and the pauses of its agents. An
+    /// event without a name or a tenant does not arrive.
+    pub fn filter(&self) -> EventFilter {
+        let tenant = EventFilter::tenants([self.id.as_str()]);
+        if self.prefix.is_empty() {
+            return tenant;
+        }
+        tenant.or(EventFilter::with_names(&CHANNELS, &NAMES, &self.prefix))
+    }
+
+    /// The same action, which is refused with
+    /// [`SendError::NotSent`](crate::SendError::NotSent) when it is sent, unless it is only
+    /// about this customer.
+    ///
+    /// It decides by the names, so give a channel by its name and not by its unique ID. It
+    /// refuses what has a name of another one, what acts on everything, such as
+    /// [`QueueReset::of_every_queue`](crate::actions::QueueReset::of_every_queue), and what
+    /// it does not know:
+    ///
+    /// - It accepts the actions on queues, members and channels of [`actions`](crate::actions),
+    ///   and the ones that read a context, with the headers that those types have.
+    /// - The channels and the members have to be `PJSIP` or `Local`, with less than 80 bytes.
+    /// - The name of a member and the reason of a pause cannot have a comma, `|` or `;`,
+    ///   which the server uses to keep the members of a queue.
+    /// - An `Originate` has to go to a context, or be
+    ///   [`to_spy`](crate::actions::Originate::to_spy). Another application could call
+    ///   anyone.
+    /// - A variable cannot be a function, such as `QUEUE_MEMBER(...)`, except for
+    ///   [`Originate::tenant`](crate::actions::Originate::tenant). It cannot change one that
+    ///   the server uses by itself, such as `TRANSFER_CONTEXT` or `MONITOR_EXEC`. Any name
+    ///   with `CONTEXT`, `SEND_SUB`, `EXEC`, `GOTO_ON`, `FEATURES` or `PARKING` is refused.
+    ///
+    /// It does not look at the names of the files of the recordings, nor at what the
+    /// dialplan does with a variable or an extension. A `Getvar` reads a global variable if
+    /// the channel does not have it.
+    ///
+    /// Use it last: it does not see the headers that you add after it.
+    pub fn restrict(&self, action: impl Into<ActionRequest>) -> ActionRequest {
+        let mut request = action.into();
+        if let Err(reason) = self.check(&request) {
+            request.refuse(format!("not of the tenant '{}': {reason}", self.id));
+        }
+        request
+    }
+
+    fn check(&self, request: &ActionRequest) -> Result<(), String> {
+        let name = request.name();
+        let rule = RULES.iter().find(|(action, ..)| *action == name);
+        let (_, needed, others) = rule.ok_or_else(|| format!("cannot check '{name}'"))?;
+        for (header, value) in request.headers() {
+            if header.eq_ignore_ascii_case("ActionID") {
+                continue;
+            }
+            let mut allowed = needed.iter().chain(*others);
+            let known = allowed.find(|(name, _)| header.eq_ignore_ascii_case(name));
+            let (_, allowed) = known.ok_or_else(|| format!("cannot check '{header}'"))?;
+            if !self.allows(*allowed, value) {
+                return Err(format!("header '{header}' is '{value}'"));
+            }
+        }
+        for (name, _) in *needed {
+            if values(request, name).next().is_none() {
+                return Err(format!("no header '{name}'"));
+            }
+        }
+        if name == "Originate" {
+            self.check_destination(request)?;
+        }
+        Ok(())
+    }
+
+    fn allows(&self, allowed: Allowed, value: &str) -> bool {
+        match allowed {
+            Name => self.has_prefix(value),
+            Channel => self.has_channel(value),
+            Member => self.has_channel(value) && is_member_text(value),
+            MemberText => is_member_text(value),
+            Variables => {
+                let (name, value) = value.split_once('=').unwrap_or((value, ""));
+                let is_tenant = name == r"CHANNEL\(tenantid\)" && value == self.id;
+                is_tenant || (self.allows(NewVariable, name) && is_one_argument(value))
+            }
+            Variable => !value.contains('('),
+            NewVariable => {
+                let name = value.to_ascii_uppercase();
+                !value.contains('(') && !SERVER_VARIABLES.iter().any(|part| name.contains(part))
+            }
+            Argument => is_one_argument(value),
+            RecordingOptions => {
+                let options = value.strip_prefix("i(MIXMONITOR_ID)").unwrap_or(value);
+                options.chars().all(|option| "ab".contains(option))
+            }
+            Anything => true,
+        }
+    }
+
+    /// The other side of a call is a context, which is checked, or a channel to spy on.
+    fn check_destination(&self, request: &ActionRequest) -> Result<(), String> {
+        let spies_ours = |data: &str| {
+            let (spied, options) = data.split_once(',').unwrap_or((data, ""));
+            // The ones of `to_spy`, which are for the exact channel.
+            self.has_channel(spied) && ["uqE", "uqEw", "uqEB"].contains(&options)
+        };
+        let is_known = if values(request, "Application").next().is_none() {
+            values(request, "Context").next().is_some()
+        } else {
+            values(request, "Application").all(|name| name == "ChanSpy")
+                && values(request, "Data").next().is_some()
+                && values(request, "Data").all(spies_ours)
+        };
+        if is_known {
+            Ok(())
+        } else {
+            Err("the call can go to anyone".to_string())
+        }
+    }
+
+    fn has_prefix(&self, name: &str) -> bool {
+        !self.prefix.is_empty() && name.starts_with(&self.prefix)
+    }
+
+    /// Whether an action on this channel or phone is only about this customer:
+    /// `PJSIP/acme-100`, `PJSIP/acme-100-00000001`, `PJSIP/5551234@acme-line`,
+    /// `Local/100@acme-internal/n`.
+    fn has_channel(&self, name: &str) -> bool {
+        // The server cuts a longer one, and a `Local` could lose its context.
+        if name.len() >= 80 {
+            return false;
+        }
+        let (name, needs_context) = match name.split_once('/') {
+            // After another `/` there would be an address to call.
+            Some(("PJSIP", rest)) if !rest.contains('/') => (rest, false),
+            // And here, options. Without a context, it is the default one.
+            Some(("Local", rest)) => (rest.split('/').next().unwrap_or(rest), true),
+            _ => return false,
+        };
+        match name.split_once('@') {
+            Some((_, name)) => !name.contains('@') && self.has_prefix(name),
+            None => !needs_context && self.has_prefix(name),
+        }
+    }
+
+    /// Whether a name in an event is of this customer, such as `acme-sales`,
+    /// `PJSIP/acme-100-00000001`, `Local/100@acme-internal-00000001;1` or
+    /// `Queue:acme-sales_avail`. [`EventFilter::with_names`] does the same in the server.
+    fn has_name(&self, name: &str) -> bool {
+        let name = match name.split_once(['/', ':']) {
+            Some((kind, rest)) if kind.chars().all(|c| c.is_ascii_alphanumeric()) => rest,
+            _ => name,
+        };
+        let name = name.split('/').next().unwrap_or(name);
+        // What comes after an `@` is the endpoint or the context.
+        match name.split_once('@') {
+            Some((_, name)) => !name.contains('@') && self.has_prefix(name),
+            None => self.has_prefix(name),
+        }
+    }
+}
+
+/// The values of a header, whose name is not case-sensitive.
+fn values<'a>(request: &'a ActionRequest, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+    let headers = request.headers();
+    let found = headers.filter(move |(header, _)| header.eq_ignore_ascii_case(name));
+    found.map(|(_, value)| value)
+}
+
+/// The server keeps the members of a queue in one text, with these as separators.
+fn is_member_text(value: &str) -> bool {
+    !value.contains([',', '|', ';'])
+}
+
+/// Whether there is no comma without a backslash, which would start another argument.
+fn is_one_argument(value: &str) -> bool {
+    let mut is_escaped = false;
+    value.chars().all(|c| {
+        let is_separator = c == ',' && !is_escaped;
+        is_escaped = c == '\\' && !is_escaped;
+        !is_separator
+    })
+}
+
+fn ends_with_ignore_case(text: &str, end: &str) -> bool {
+    let start = text.len().checked_sub(end.len());
+    let found = start.and_then(|start| text.get(start..));
+    found.is_some_and(|found| found.eq_ignore_ascii_case(end))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::actions::*;
+
+    fn message(headers: &str) -> AmiMessage {
+        AmiMessage::parse(&format!(
+            "Event: X\r\n{}\r\n\r\n",
+            headers.replace('|', "\r\n")
+        ))
+    }
+
+    #[test]
+    fn test_event_is_of_the_tenant_of_its_channels_or_of_its_names() {
+        let acme = Tenant::new("acme");
+        for (headers, expected) in [
+            ("Tenantid: acme|Channel: PJSIP/line-1", Some(true)),
+            ("DestTenantid: acme|Tenantid: beta", Some(true)),
+            ("TenantID: acme", Some(true)),
+            ("Tenantid: acme-2", Some(false)),
+            ("Tenantid: beta|Channel: PJSIP/beta-1-01", Some(false)),
+            ("Channel: Local/9@acme-internal-0001;1", Some(true)),
+            ("DestChannel: PJSIP/acme-1-01", Some(true)),
+            // A line that they share does not say whose the call is.
+            ("Channel: PJSIP/line-01|Context: incoming", None),
+            ("Queue: acme-sales|Interface: PJSIP/beta-1", Some(true)),
+            ("Queue: sales|Interface: PJSIP/beta-1", Some(false)),
+            ("Queue: my-acme-sales", Some(false)),
+            ("EndpointName: acme-1|AOR: acme-1", Some(true)),
+            ("Device: Queue:acme-sales_avail", Some(true)),
+            ("Device: Queue:acme-sales_pause_Local/9@beta-a", Some(true)),
+            ("Device: Queue:beta-sales_pause_PJSIP/acme-1", None),
+            ("ObjectName: acme-1|Aor: acme-1", Some(true)),
+            ("Interface: PJSIP/acme-1/sip:1@10.0.0.1", Some(true)),
+            ("Interface: Local/acme-1@beta-internal/n", Some(false)),
+            ("Peer: PJSIP/acme-1", Some(true)),
+            (
+                "AccountID: acme-1|RemoteAddress: IPV4/UDP/10.0.0.1/5060",
+                Some(true),
+            ),
+            // It could be of a line that they share.
+            ("Peer: PJSIP/beta-1", None),
+            ("EndpointName: line|AOR: line", None),
+            ("CallerIDName: acme-1|Uniqueid: acme-1", None),
+            ("Tenantid: |Status: Fully Booted", None),
+        ] {
+            assert_eq!(acme.owns(&message(headers)), expected, "{headers}");
+        }
+    }
+
+    #[test]
+    fn test_names_that_start_the_same_overlap() {
+        let acme = Tenant::new("acme");
+        assert!(acme.overlaps(&Tenant::new("acme-2")));
+        assert!(Tenant::new("acme-2").overlaps(&acme));
+        // The server finds a queue in any case.
+        assert!(acme.overlaps(&Tenant::new("Acme")));
+        assert!(!acme.overlaps(&Tenant::new("acme2")));
+        let second = Tenant::new("acme-2").prefix("a2_");
+        assert!(!acme.overlaps(&second));
+        assert_eq!(second.owns(&message("Queue: a2_sales")), Some(true));
+        assert_eq!(second.id(), "acme-2");
+        assert!(acme.overlaps(&Tenant::new("beta").prefix("")));
+        // Without a prefix, only the tenant tells.
+        let no_prefix = Tenant::new("acme").prefix("");
+        assert_eq!(no_prefix.owns(&message("Queue: acme-1")), Some(false));
+        assert_eq!(no_prefix.owns(&message("Tenantid: acme")), Some(true));
+    }
+
+    #[test]
+    fn test_action_is_refused_unless_it_is_only_of_the_tenant() {
+        let acme = Tenant::new("acme");
+        let is_sent = |action: ActionRequest| acme.restrict(action).serialize().is_ok();
+        let (ours, theirs) = ("PJSIP/acme-1", "PJSIP/beta-1");
+        for action in [
+            QueueStatus::new().queue("acme-a").into(),
+            QueuePause::pause(ours).into(),
+            QueuePause::pause(ours).queue("acme-a").into(),
+            QueueReset::of_queue("acme-a").into(),
+            Hangup::new("PJSIP/acme-1-0001").into(),
+            Originate::to_extension(ours, "acme-internal", "9").into(),
+            Originate::to_extension("PJSIP/9@acme-line", "acme-internal", "9").into(),
+            Originate::to_extension("Local/9@acme-internal/n", "acme-internal", "9").into(),
+            Originate::to_spy(ours, "PJSIP/acme-2-01", SpyMode::Whisper).into(),
+            ActionRequest::new("Hangup").header("channel", "PJSIP/acme-1-0001"),
+            Hangup::new("Local/9@acme-internal-0001;1").into(),
+            Originate::to_extension(ours, "acme-internal", "9")
+                .variable("NAME", "Ana (VIP), 2")
+                .tenant("acme")
+                .wait_for_answer()
+                .into(),
+            QueueAdd::new("acme-a", ours)
+                .penalty(1)
+                .member_name("Ana")
+                .into(),
+            Setvar::of_channel("PJSIP/acme-1-01", "NAME", "f(x), y").into(),
+            Getvar::of_channel("PJSIP/acme-1-01", "CONTEXT").into(),
+            QueueStatus::new().queue("acme-a").member("Ana").into(),
+            MixMonitor::new("PJSIP/acme-1-01", "a, (b.wav")
+                .append()
+                .into(),
+        ] {
+            let text = format!("{action:?}");
+            assert!(is_sent(action), "{text}");
+        }
+        let mut accepted = Vec::new();
+        for action in [
+            QueueStatus::new().into(),
+            QueueStatus::new().queue("beta-a").into(),
+            QueuePause::pause(theirs).queue("acme-a").into(),
+            QueuePause::pause(ours).queue("beta-a").into(),
+            QueueReset::of_every_queue().into(),
+            // It could be of anyone.
+            Hangup::new("1700000000.1").into(),
+            Hangup::new("/PJSIP/acme-.*/").into(),
+            Hangup::new("/acme-.*/").into(),
+            Originate::to_extension(theirs, "acme-internal", "9").into(),
+            Originate::to_extension(ours, "beta-internal", "9").into(),
+            Originate::to_extension("PJSIP/acme-1@beta-line", "acme-internal", "9").into(),
+            Originate::to_extension("Local/acme-1@beta-internal", "acme-internal", "9").into(),
+            Originate::to_extension("PJSIP/a@beta-1@acme-1", "acme-internal", "9").into(),
+            Originate::to_application(ours, "Dial", "PJSIP/beta-1").into(),
+            Originate::to_spy(ours, "PJSIP/beta-1-01", SpyMode::Listen).into(),
+            Originate::to_spy(ours, "1700000000.1", SpyMode::Listen).into(),
+            // Without the options, it is every channel that starts like this.
+            Originate::to_application(ours, "ChanSpy", "PJSIP/acme-1").into(),
+            ActionRequest::new("Originate").header("Channel", ours),
+            Originate::to_application(ours, "System", "PJSIP/acme-1,uqE").into(),
+            Originate::to_extension("Local/9@acme-a@beta-a", "acme-internal", "9").into(),
+            Redirect::new("PJSIP/acme-1-01", "acme-internal", "9")
+                .extra_channel("PJSIP/beta-1-01")
+                .into(),
+            Redirect::new("PJSIP/acme-1-01", "acme-internal", "9")
+                .extra_channel_to("PJSIP/acme-2-01", "beta-internal", "9", "1")
+                .into(),
+            // The server runs these, or reads something else than the name says.
+            ActionRequest::from(MixMonitor::new("PJSIP/acme-1-01", "a.wav"))
+                .header("Command", "touch /tmp/x"),
+            ActionRequest::new("MixMonitor")
+                .header("Channel", "PJSIP/acme-1-01")
+                .header("File", "a.wav,,touch /tmp/x"),
+            ActionRequest::new("MixMonitor")
+                .header("Channel", "PJSIP/acme-1-01")
+                .header("File", "a.wav")
+                .header("Options", "b,touch /tmp/x"),
+            Setvar::of_channel("PJSIP/acme-1-01", "QUEUE_MEMBER(beta-a,paused,x)", "1").into(),
+            Getvar::of_channel("PJSIP/acme-1-01", "SHARED(X,PJSIP/beta-1-01)").into(),
+            Originate::to_extension(ours, "acme-internal", "9")
+                .variable("QUEUE_MEMBER(beta-a,paused,x)", "1")
+                .into(),
+            Originate::to_extension(ours, "acme-internal", "9")
+                .tenant("beta")
+                .into(),
+            ActionRequest::from(Originate::to_extension(ours, "acme-internal", "9"))
+                .header("Variable", "A=1,DB(a/b)=1"),
+            ActionRequest::from(Originate::to_extension(ours, "acme-internal", "9"))
+                .header("PreDialGoSub", "beta-internal,s,1"),
+            ActionRequest::new("QueueStatus").header("Queue ", "acme-a"),
+            Originate::to_extension("PJSIP/acme-1/beta-1", "acme-internal", "9").into(),
+            Originate::to_extension("PJSIP/acme-1/sip:x@y", "acme-internal", "9").into(),
+            Originate::to_extension("Local/acme-1", "acme-internal", "9").into(),
+            Originate::to_extension("DAHDI/acme-1", "acme-internal", "9").into(),
+            QueueAdd::new("acme-a", ours).state_interface(theirs).into(),
+            // The server keeps the members in one text, and would read another one there.
+            QueueAdd::new("acme-a", ours)
+                .member_name("x,PJSIP/beta-1")
+                .into(),
+            QueueAdd::new("acme-a", ours)
+                .reason("x|PJSIP/beta-1")
+                .into(),
+            QueueAdd::new("acme-a", "PJSIP/acme-1|x").into(),
+            QueuePause::pause(ours).reason("x;PJSIP/beta-1").into(),
+            // It would cut the context.
+            QueueAdd::new("acme-a", format!("Local/{}@acme-b", "1".repeat(70))).into(),
+            Originate::to_extension(format!("Local/{}@acme-b", "1".repeat(250)), "acme-b", "9")
+                .into(),
+            // The server uses these by itself.
+            Originate::to_extension(ours, "acme-internal", "9")
+                .variable("__TRANSFER_CONTEXT", "beta-internal")
+                .into(),
+            Setvar::of_channel("PJSIP/acme-1-01", "FORWARD_CONTEXT", "beta-a").into(),
+            Setvar::of_channel("PJSIP/acme-1-01", "MONITOR_EXEC", "touch /tmp/x").into(),
+            Setvar::of_channel("PJSIP/acme-1-01", "GOTO_ON_BLINDXFR", "beta-a^1^1").into(),
+            Setvar::of_channel("PJSIP/acme-1-01", "REDIRECTING_SEND_SUB", "beta-a,1,1").into(),
+            Setvar::of_channel("PJSIP/acme-1-01", "PARKINGLOT", "beta-lot").into(),
+            Setvar::of_channel("PJSIP/acme-1-01", "DYNAMIC_FEATURES", "x").into(),
+            CoreShowChannels::new().into(),
+            DialplanReload::new().into(),
+            Reload::every_module().into(),
+            ActionRequest::new("Hangup")
+                .header("Channel", "PJSIP/acme-1-01")
+                .header(" channel", "PJSIP/beta-1-01"),
+        ] {
+            let text = format!("{action:?}");
+            if is_sent(action) {
+                accepted.push(text);
+            }
+        }
+        assert!(accepted.is_empty(), "{accepted:#?}");
+    }
+}

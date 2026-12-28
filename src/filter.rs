@@ -146,6 +146,20 @@ impl EventFilter {
         self
     }
 
+    /// The events with a name that starts with `prefix`, such as `PJSIP/acme-100`, in one
+    /// of the headers `names`, or in one that ends with one of `endings`.
+    pub(crate) fn with_names(endings: &[&str], names: &[&str], prefix: &str) -> Self {
+        // The technology, and the number that is dialed, come before the name.
+        let before = "([[:alnum:]]*[/:])?([^[:cntrl:]/@]*@)?";
+        // There is no other `@` in it.
+        let after = format!("[^[:cntrl:]/@]*(/[^[:cntrl:]]*)?{END}");
+        let (endings, names) = (endings.join("|"), names.join("|"));
+        let header = format!("([[:alnum:]]*({endings})|{names})");
+        Self::including([prefix], |prefix| {
+            format!("{END}{header}: {before}{prefix}{after}")
+        })
+    }
+
     fn including(
         values: impl IntoIterator<Item = impl Into<String>>,
         expression: impl Fn(String) -> String,
