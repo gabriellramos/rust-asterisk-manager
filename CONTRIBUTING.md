@@ -36,7 +36,8 @@ Each rule here comes from a defect that a review or a real server found.
 - **Simplify:** no state that can be derived, no copies with small variations, no dead
   code. Prefer an early return to more nesting.
 - **Do not waste work:** each message of a busy server goes through the parser and the
-  dispatcher, so avoid copies and allocations there. A task that lives long holds only
+  dispatcher, so avoid copies and allocations there. Measure before and after, and add
+  what you find to [PERFORMANCE.md](PERFORMANCE.md). A task that lives long holds only
   what it needs: a strong reference to the manager keeps its connection open.
 - **Fix the cause, not the symptom:** if a change adds a special case to shared code,
   look for the more general change under it.
