@@ -576,6 +576,9 @@ async fn pjsip_show_endpoints_lists_every_endpoint() {
             "sipp-busy",
             "sipp-call",
             "sipp-register",
+            "sipp-transfer",
+            "trunk-a",
+            "trunk-b",
             "two-aors"
         ]
     );
@@ -2430,7 +2433,10 @@ mod live {
     use asterisk_manager::actions::*;
     use asterisk_manager::live::{Change, Live, State};
 
-    async fn until<S: Stream<Item = Update> + Unpin>(live: &mut Live<S>, wanted: &Change) {
+    pub(super) async fn until<S: Stream<Item = Update> + Unpin>(
+        live: &mut Live<S>,
+        wanted: &Change,
+    ) {
         let search = async { while live.next().await.as_ref().expect("ended") != wanted {} };
         let result = timeout(RECOVERY_TIMEOUT, search).await;
         assert!(result.is_ok(), "no {wanted:?}");
@@ -2669,6 +2675,673 @@ mod live {
             let result = timeout(EVENT_TIMEOUT, change).await;
             result.expect("the registration did not change");
         }
+    }
+}
+
+/// The trace of each call, of a real one of each kind.
+mod calls {
+    use super::live::until as until_change;
+    use super::*;
+    use asterisk_manager::actions::*;
+    use asterisk_manager::live::{Activity, Call, Change, Direction, Live, RingStatus};
+    use asterisk_manager::Tenant;
+    use std::pin::Pin;
+
+    type Calls = Live<Pin<Box<dyn Stream<Item = Update> + Send>>>;
+
+    async fn follow(manager: &Manager) -> Calls {
+        let updates: Pin<Box<dyn Stream<Item = Update> + Send>> =
+            Box::pin(manager.messages_stream().await);
+        let trunks = ["PJSIP/trunk-a", "PJSIP/trunk-b", "PJSIP/sipp-call"];
+        let mut live = Live::new(manager.clone(), updates).calls().trunks(trunks);
+        until_change(&mut live, &Change::Ready).await;
+        live
+    }
+
+    /// Reads until a call is like this.
+    async fn until(live: &mut Calls, id: &str, is_it: impl Fn(&Call) -> bool) {
+        let search = async {
+            while !live.state().call(id).is_some_and(&is_it) {
+                live.next().await.expect("ended");
+            }
+        };
+        let found = timeout(EVENT_TIMEOUT, search).await;
+        assert!(found.is_ok(), "{:?}", live.state().call(id).map(steps));
+    }
+
+    async fn ended(live: &mut Calls, is_it: impl Fn(&Call) -> bool) -> Call {
+        let search = async {
+            loop {
+                match live.next().await.expect("ended") {
+                    Change::CallEnded { call, .. } if is_it(&call) => return *call,
+                    _ => {}
+                }
+            }
+        };
+        let call = timeout(EVENT_TIMEOUT, search).await.expect("no end");
+        assert!(call.is_complete, "{call:?}");
+        call
+    }
+
+    /// The device of a channel.
+    fn who(call: &Call, uniqueid: &str) -> String {
+        let name = &call.channel(uniqueid).expect(uniqueid).name;
+        name.rsplit_once('-').unwrap().0.to_string()
+    }
+
+    /// Each step in a line. Without the `Local` that makes the call, which is only of the
+    /// tests, and with the caller as `me`.
+    fn steps(call: &Call) -> Vec<String> {
+        let me = format!("{};2", call.id);
+        let who = |uniqueid: &str| match uniqueid == me {
+            true => "me".to_string(),
+            false => who(call, uniqueid),
+        };
+        let text = |text: &Option<String>| text.clone().unwrap_or("-".to_string());
+        let mut lines = Vec::new();
+        for step in &call.steps {
+            let activity = match &step.activity {
+                Activity::Ring { to, .. } if *to == call.id && to == &step.channel => continue,
+                Activity::Ring {
+                    to, queue, status, ..
+                } => {
+                    let queue = queue.as_ref().map(|queue| format!(" for {queue}"));
+                    let status = match status {
+                        Some(RingStatus::Answered) => "ANSWER",
+                        Some(RingStatus::Busy) => "BUSY",
+                        Some(RingStatus::NoAnswer) => "NOANSWER",
+                        Some(RingStatus::Cancelled) => "CANCEL",
+                        Some(other) => panic!("{other:?}"),
+                        None => "-",
+                    };
+                    format!("ring {}{}: {status}", who(to), queue.unwrap_or_default())
+                }
+                Activity::Menu {
+                    context,
+                    digits,
+                    choice,
+                    ..
+                } => {
+                    format!("menu {context} [{digits}]: {}", text(choice))
+                }
+                Activity::Queue { queue, outcome, .. } => format!("queue {queue}: {outcome:?}"),
+                Activity::Talk { participants, .. } => {
+                    let mut names: Vec<_> = participants
+                        .iter()
+                        .map(|inside| who(&inside.uniqueid))
+                        .collect();
+                    names.sort();
+                    format!("talk {}", names.join("+"))
+                }
+                Activity::Transfer {
+                    is_attended,
+                    extension,
+                    transferee,
+                    result,
+                    ..
+                } => {
+                    let how = if *is_attended { "attended" } else { "blind" };
+                    let transferee = transferee.as_ref().map(|id| who(id));
+                    let extension = text(extension);
+                    format!(
+                        "{how} {} to {extension}: {}",
+                        text(&transferee),
+                        text(result)
+                    )
+                }
+                Activity::Pickup { target, .. } => {
+                    let target = target.as_ref().map(|id| who(id));
+                    format!("pickup {}", text(&target))
+                }
+                Activity::Hold { .. } => "hold".to_string(),
+                Activity::Recording { .. } => "recording".to_string(),
+                Activity::Spied { by, .. } => format!("spied by {by}"),
+                other => panic!("{other:?}"),
+            };
+            lines.push(format!("{} {activity}", who(&step.channel)));
+        }
+        lines
+    }
+
+    /// Calls an extension of the context, from a caller that only waits.
+    fn call_to(id: &str, place: &str) -> ActionRequest {
+        let channel = format!("Local/{place}/n");
+        let call = Originate::to_application(channel, "Wait", "6");
+        call.channel_id(id).caller_id("Ana <200>").into()
+    }
+
+    async fn trace(place: &str) -> Call {
+        let manager = connect().await;
+        let mut live = follow(&manager).await;
+        let id = unique_id();
+        manager.send(call_to(&id, place)).await.unwrap();
+        ended(&mut live, |call| call.id == id).await
+    }
+
+    /// Waits for the caller to talk, and does something then. It hangs up when it ends.
+    async fn talk_and(place: &str, act: impl AsyncFnOnce(&Manager, &mut Calls, &Call)) -> Call {
+        let manager = connect().await;
+        let mut live = follow(&manager).await;
+        let id = unique_id();
+        manager.send(call_to(&id, place)).await.unwrap();
+        let talks = |call: &Call| steps(call).iter().any(|step| step.contains(" talk "));
+        until(&mut live, &id, talks).await;
+        let call = live.state().call(&id).unwrap().clone();
+        act(&manager, &mut live, &call).await;
+        ended(&mut live, |call| call.id == id).await
+    }
+
+    /// The name of the channel of the agent, or of the caller.
+    fn name(call: &Call, start: &str) -> String {
+        let mut channels = call.channels.iter().rev();
+        let channel = channels.find(|channel| channel.name.starts_with(start));
+        channel.unwrap().name.clone()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn direct_call_has_its_result() {
+        let abandoned = async {
+            let manager = connect().await;
+            let mut live = follow(&manager).await;
+            let id = unique_id();
+            manager.send(call_to(&id, "ringing@trace")).await.unwrap();
+            let rings = |call: &Call| steps(call).iter().any(|step| step.contains("ring Local"));
+            until(&mut live, &id, rings).await;
+            manager.send(Hangup::new(&id)).await.unwrap();
+            ended(&mut live, |call| call.id == id).await
+        };
+        let (answered, busy, unanswered, abandoned) = tokio::join!(
+            trace("phone@trace"),
+            trace("busy@trace"),
+            trace("unanswered@trace"),
+            abandoned
+        );
+        let agent = "PJSIP/sipp-answer";
+        let expected = [
+            format!("me ring {agent}: ANSWER"),
+            format!("{agent} talk {agent}+me"),
+        ];
+        assert_eq!(steps(&answered), expected);
+        assert!(
+            answered.talked() > Duration::from_millis(900),
+            "{answered:?}"
+        );
+        assert!(answered.ended.unwrap() > answered.started);
+        let caller = answered.channel(&format!("{};2", answered.id)).unwrap();
+        assert_eq!(caller.caller_id_number.as_deref(), Some("200"));
+        assert_eq!(caller.extension.as_deref(), Some("phone"));
+        assert_eq!(answered.direction(), Some(Direction::Internal));
+
+        assert_eq!(steps(&busy), ["me ring PJSIP/sipp-busy: BUSY"]);
+        assert_eq!(busy.caller().unwrap().cause, Some(17));
+        assert_eq!(
+            steps(&unanswered),
+            ["me ring Local/ringing@ami-test: NOANSWER"]
+        );
+        assert_eq!(unanswered.caller().unwrap().cause, Some(19));
+        assert_eq!(
+            steps(&abandoned),
+            ["me ring Local/ringing@ami-test: CANCEL"]
+        );
+        assert!(abandoned.talked().is_zero());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn call_has_the_trunks_and_its_direction() {
+        let manager = connect().await;
+        let mut live = follow(&manager).await;
+        // It calls all the time, also before the connection.
+        let is_inbound = |call: &Call| {
+            let name = &call.caller().unwrap().name;
+            call.is_complete && name.starts_with("PJSIP/sipp-call")
+        };
+        let (outbound, inbound) = tokio::join!(trace("trunks@trace"), ended(&mut live, is_inbound));
+        let expected = [
+            "me ring PJSIP/trunk-a: BUSY",
+            "me ring PJSIP/trunk-b: ANSWER",
+            "PJSIP/trunk-b talk PJSIP/trunk-b+me",
+        ];
+        assert_eq!(steps(&outbound), expected);
+        let dialed: Vec<_> = outbound
+            .steps
+            .iter()
+            .filter_map(|step| match &step.activity {
+                Activity::Ring { dial_string, .. } => dial_string.as_deref(),
+                _ => None,
+            })
+            // Without the one of `Originate`.
+            .filter(|dialed| dialed.contains("@trunk-"))
+            .collect();
+        assert_eq!(dialed, ["5550100@trunk-a", "5550100@trunk-b"]);
+        assert_eq!(outbound.direction(), Some(Direction::Outbound));
+        assert_eq!(inbound.direction(), Some(Direction::Inbound));
+        let caller = inbound.caller().unwrap();
+        assert_eq!(caller.extension.as_deref(), Some("sipp-call"));
+        assert!(caller.answered.is_some());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn menus_have_what_the_caller_chose() {
+        let manager = connect().await;
+        let mut live = follow(&manager).await;
+        // Each `w` is half a second. The first digit is wrong.
+        let keys = [("ww9ww2ww3wwww", unique_id()), ("wwwwwwwwww", unique_id())];
+        for (digits, id) in &keys {
+            let call = Originate::to_application("Local/s@trace-menu/n", "SendDTMF", *digits);
+            manager.send(call.channel_id(id)).await.unwrap();
+        }
+        let mut calls = Vec::new();
+        while calls.len() < 2 {
+            let ours = |call: &Call| keys.iter().any(|(_, id)| *id == call.id);
+            calls.push(ended(&mut live, ours).await);
+        }
+        calls.sort_by_key(|call| call.id != keys[0].1);
+        let expected = [
+            "me menu trace-menu [9]: i",
+            "me menu trace-menu [2]: 2",
+            "me menu trace-submenu [3]: chosen-3",
+            "me ring PJSIP/sipp-answer: ANSWER",
+            "PJSIP/sipp-answer talk PJSIP/sipp-answer+me",
+        ];
+        assert_eq!(steps(&calls[0]), expected);
+        // The time of the menu ended.
+        assert_eq!(steps(&calls[1]), ["me menu trace-menu []: t"]);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn queues_have_each_agent_with_every_strategy() {
+        let abandoned = async {
+            let manager = connect().await;
+            let mut live = follow(&manager).await;
+            let id = unique_id();
+            let call = call_to(&id, "queue-trace-abandoned@trace");
+            manager.send(call).await.unwrap();
+            let twice = |call: &Call| steps(call).len() == 3;
+            until(&mut live, &id, twice).await;
+            manager.send(Hangup::new(&id)).await.unwrap();
+            ended(&mut live, |call| call.id == id).await
+        };
+        let (two, timeout, rrmemory, leastrecent, ringall, abandoned) = tokio::join!(
+            trace("queues@trace"),
+            trace("timeout@trace"),
+            trace("queue-trace-rrmemory@trace"),
+            trace("queue-trace-leastrecent@trace"),
+            trace("queue-trace-ringall@trace"),
+            abandoned
+        );
+        let ringing = "me ring Local/ringing@ami-test";
+        let answer = "me ring PJSIP/sipp-answer";
+        let talk = "PJSIP/sipp-answer talk PJSIP/sipp-answer+me";
+        let expected = [
+            "me queue trace-unanswered: Some(Left)",
+            &format!("{ringing} for trace-unanswered: NOANSWER"),
+            "me queue trace-linear: Some(Answered)",
+            &format!("{ringing} for trace-linear: NOANSWER"),
+            &format!("{answer} for trace-linear: ANSWER"),
+            talk,
+        ];
+        assert_eq!(steps(&two), expected);
+        assert!(two.waited() > Duration::from_secs(3), "{two:?}");
+
+        // There is nothing in the dialplan after the queue.
+        let expected = [
+            "me queue trace-timeout: Some(Left)",
+            &format!("{ringing} for trace-timeout: NOANSWER"),
+        ];
+        assert_eq!(steps(&timeout), expected);
+
+        // One after the other.
+        let expected = [
+            "me queue trace-rrmemory: Some(Answered)",
+            &format!("{ringing} for trace-rrmemory: NOANSWER"),
+            &format!("{answer} for trace-rrmemory: ANSWER"),
+            talk,
+        ];
+        assert_eq!(steps(&rrmemory), expected);
+        // All at once, and the server chooses the order.
+        let mut ringall = steps(&ringall);
+        ringall[1..3].sort();
+        let expected = [
+            "me queue trace-ringall: Some(Answered)",
+            &format!("{ringing} for trace-ringall: CANCEL"),
+            &format!("{answer} for trace-ringall: ANSWER"),
+            talk,
+        ];
+        assert_eq!(ringall, expected);
+        // The one that waited the longest, or the ones.
+        let leastrecent = steps(&leastrecent);
+        assert_eq!(leastrecent[0], "me queue trace-leastrecent: Some(Answered)");
+        let count = |result: &str| {
+            leastrecent
+                .iter()
+                .filter(|step| step.ends_with(result))
+                .count()
+        };
+        assert_eq!(count(" for trace-leastrecent: ANSWER"), 1);
+        assert_eq!(count(": ANSWER") + count(": CANCEL") + 2, leastrecent.len());
+
+        let abandoned = steps(&abandoned);
+        assert_eq!(abandoned[0], "me queue trace-abandoned: Some(Abandoned)");
+        assert_eq!(abandoned.len(), 3, "{abandoned:?}");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn blind_transfers_go_on_in_the_same_call() {
+        let to = |channel: String, extension: &str, context: &str| {
+            BlindTransfer::new(channel, extension).context(context)
+        };
+        // Refused until the agent enters the bridge too.
+        let by_caller = talk_and("queue-trace-blind@trace", async |manager, _, call| {
+            let transfer = to(name(call, "Local/queue"), "busy", "trace");
+            manager.send(transfer).await.unwrap();
+        });
+        // To a menu, where the caller does not press anything.
+        let by_agent = talk_and("queue-trace-agent@trace", async |manager, _, call| {
+            let transfer = to(name(call, "PJSIP/sipp-answer"), "s", "trace-menu");
+            manager.send(transfer).await.unwrap();
+        });
+        let failed = talk_and("queue-trace-failed@trace", async |manager, _, call| {
+            let transfer = to(name(call, "PJSIP/sipp-answer"), "nobody", "trace");
+            manager.send(transfer).await.unwrap();
+        });
+        let to_queue = talk_and("queue-trace-first@trace", async |manager, _, call| {
+            let agent = name(call, "PJSIP/sipp-answer");
+            let transfer = to(agent, "queue-trace-second", "trace");
+            manager.send(transfer).await.unwrap();
+        });
+        let (by_caller, by_agent, failed, to_queue) =
+            tokio::join!(by_caller, by_agent, failed, to_queue);
+        let agent = "PJSIP/sipp-answer";
+        let queue = |name: &str| {
+            [
+                format!("me queue {name}: Some(Answered)"),
+                format!("me ring {agent} for {name}: ANSWER"),
+                format!("{agent} talk {agent}+me"),
+            ]
+        };
+        assert_eq!(steps(&by_caller)[..3], queue("trace-blind"));
+        let expected = [
+            "me blind PJSIP/sipp-answer to busy: Success",
+            "PJSIP/sipp-answer ring PJSIP/sipp-busy: BUSY",
+        ];
+        assert_eq!(steps(&by_caller)[3..], expected);
+        assert_eq!(steps(&by_agent)[..3], queue("trace-agent"));
+        let expected = [
+            "PJSIP/sipp-answer blind me to s: Success",
+            "me menu trace-menu []: t",
+        ];
+        assert_eq!(steps(&by_agent)[3..], expected);
+        assert_eq!(steps(&to_queue)[..3], queue("trace-first"));
+        let transfer = format!("{agent} blind me to queue-trace-second: Success");
+        assert_eq!(steps(&to_queue)[3], transfer);
+        assert_eq!(steps(&to_queue)[4..], queue("trace-second"));
+        // The server only finds later that the extension does not exist.
+        assert_eq!(steps(&failed)[..3], queue("trace-failed"));
+        assert_eq!(
+            steps(&failed)[3..],
+            [format!("{agent} blind me to nobody: Success")]
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn phone_transfers_the_call() {
+        let call = trace("queue-trace-phone@trace").await;
+        let expected = [
+            "me queue trace-phone: Some(Answered)",
+            "me ring PJSIP/sipp-transfer for trace-phone: ANSWER",
+            "PJSIP/sipp-transfer talk PJSIP/sipp-transfer+me",
+            "PJSIP/sipp-transfer blind me to 7: Success",
+        ];
+        assert_eq!(steps(&call), expected);
+        // The caller went on, without the agent.
+        let agent = call
+            .channels
+            .iter()
+            .find(|channel| channel.name.contains("transfer"));
+        assert!(agent.unwrap().ended.unwrap() + Duration::from_secs(2) < call.ended.unwrap());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn calls_in_a_conference_are_not_joined() {
+        let manager = connect().await;
+        let mut live = follow(&manager).await;
+        let ids = [unique_id(), unique_id(), unique_id()];
+        for id in &ids {
+            manager.send(call_to(id, "conference@trace")).await.unwrap();
+        }
+        for _ in &ids {
+            let call = ended(&mut live, |call| ids.contains(&call.id)).await;
+            assert!(call.joined.is_empty(), "{call:?}");
+            assert_eq!(steps(&call), ["me talk me"]);
+            assert!(call.talked() > Duration::from_secs(1), "{call:?}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn calls_of_a_logged_in_agent_are_not_joined() {
+        let manager = connect().await;
+        let mut live = follow(&manager).await;
+        let login = unique_id();
+        let agent = Originate::to_application("PJSIP/sipp-answer", "AgentLogin", "100,s");
+        let agent = agent.channel_id(&login).wait_for_answer();
+        manager.send(agent).await.unwrap();
+        // The server does not give calls to the agent in the first seconds.
+        let mut taken = 0;
+        for _ in 0..12 {
+            let id = unique_id();
+            let call = Originate::to_application("Local/agent@trace/n", "Wait", "2");
+            manager.send(call.channel_id(&id)).await.unwrap();
+            let call = ended(&mut live, |call| call.id == id).await;
+            assert!(call.joined.is_empty(), "{call:?}");
+            if !steps(&call).is_empty() {
+                assert_eq!(steps(&call), ["me talk me"]);
+                taken += 1;
+            }
+            if taken == 2 {
+                break;
+            }
+        }
+        assert_eq!(taken, 2);
+        let agent = live.state().call(&login).unwrap();
+        assert_eq!((agent.channels.len(), agent.ended), (1, None));
+        manager.send(Hangup::new(&login)).await.unwrap();
+        ended(&mut live, |call| call.id == login).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn attended_transfer_joins_the_target() {
+        let call = talk_and("queue-trace-attended@trace", async |manager, live, call| {
+            let caller = name(call, "Local/queue");
+            let caller = caller.replace(";1", ";2");
+            let transfer = Atxfer::new(&caller, "7").context("ami-test");
+            manager.send(transfer).await.unwrap();
+            // The channel only reads the digits when something arrives.
+            let other_side = caller.replace(";2", ";1");
+            let keep_reading = async {
+                loop {
+                    let text = ActionRequest::new("SendText")
+                        .header("Channel", &other_side)
+                        .header("Message", "x");
+                    let _ = manager.send(text).await;
+                    sleep(Duration::from_millis(100)).await;
+                }
+            };
+            let consults = |call: &Call| {
+                let steps = steps(call);
+                steps.iter().filter(|step| step.contains(" talk ")).count() > 1
+            };
+            tokio::select! {
+                () = until(live, &call.id, consults) => {}
+                () = keep_reading => {}
+            }
+            // They talk about the call.
+            sleep(Duration::from_millis(300)).await;
+            manager.send(Hangup::new(&caller)).await.unwrap();
+        });
+        let call = call.await;
+        let expected = [
+            "me queue trace-attended: Some(Answered)",
+            "me ring PJSIP/sipp-answer for trace-attended: ANSWER",
+            "PJSIP/sipp-answer talk PJSIP/sipp-answer+me",
+            "me hold",
+            "Local/7@ami-test ring Local/7@ami-test: ANSWER",
+            "Local/7@ami-test talk Local/7@ami-test+me",
+            "PJSIP/sipp-answer talk Local/7@ami-test+PJSIP/sipp-answer",
+            "me attended PJSIP/sipp-answer to -: Success",
+        ];
+        let mut found = steps(&call);
+        println!("{found:#?}");
+        let mut expected = expected.map(str::to_string);
+        // The server has no order between the bridges, the calls and the transfer.
+        found.sort();
+        expected.sort();
+        assert_eq!(found, expected);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn pickup_joins_the_call_of_who_answers() {
+        let manager = connect().await;
+        let mut live = follow(&manager).await;
+        let (id, other) = (unique_id(), unique_id());
+        manager.send(call_to(&id, "ringing@trace")).await.unwrap();
+        let rings = |call: &Call| steps(call).iter().any(|step| step.contains("ring Local"));
+        until(&mut live, &id, rings).await;
+        let call = live.state().call(&id).unwrap();
+        let ringing = call
+            .channels
+            .iter()
+            .find(|channel| channel.name.contains("ami-test"));
+        let ringing = ringing.unwrap().name.replace(";2", ";1");
+        let pickup = Originate::to_application("PJSIP/sipp-answer", "PickupChan", ringing);
+        manager.send(pickup.channel_id(&other)).await.unwrap();
+        let call = ended(&mut live, |call| call.id == id).await;
+        assert_eq!(call.joined, [other]);
+        let mut found = steps(&call);
+        found.sort();
+        let expected = [
+            "PJSIP/sipp-answer pickup Local/ringing@ami-test",
+            "PJSIP/sipp-answer ring PJSIP/sipp-answer: ANSWER",
+            "me ring Local/ringing@ami-test: -",
+            "me ring PJSIP/sipp-answer: ANSWER",
+            "me talk PJSIP/sipp-answer+me",
+        ];
+        assert_eq!(found, expected);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn call_with_a_loss_or_that_started_before_is_not_complete() {
+        let proxy = Proxy::start().await;
+        let builder = ResilientBuilder::new(proxy.resilient_options()).backoff(short_backoff());
+        let server = connect().await;
+        let ids = [unique_id(), unique_id(), unique_id()];
+        let wait = |id: &str| {
+            let call = Originate::to_application("PJSIP/sipp-answer", "Wait", "60");
+            call.channel_id(id).wait_for_answer()
+        };
+        server.send(wait(&ids[0])).await.unwrap();
+        let (manager, updates) = builder.connect_with_messages().await.unwrap();
+        let mut live = Live::new(manager, updates).calls();
+        until_change(&mut live, &Change::Ready).await;
+        server.send(wait(&ids[1])).await.unwrap();
+        let until_ready = |live: &Live<_>, id: &str| live.state().call(id).is_some();
+        while !until_ready(&live, &ids[1]) {
+            live.next().await.expect("ended");
+        }
+
+        proxy.set(Network::Down);
+        until_change(&mut live, &Change::NotReady).await;
+        server.send(Hangup::new(&ids[1])).await.unwrap();
+        server.send(wait(&ids[2])).await.unwrap();
+        proxy.set(Network::Up);
+        let mut found = Vec::new();
+        let read = async {
+            while found.len() < 3 {
+                match live.next().await.expect("ended") {
+                    Change::Ready => {
+                        for id in [&ids[0], &ids[2]] {
+                            server.send(Hangup::new(id)).await.unwrap();
+                        }
+                    }
+                    Change::CallEnded { call, .. } if ids.contains(&call.id) => found.push(call),
+                    _ => {}
+                }
+            }
+        };
+        timeout(RECOVERY_TIMEOUT, read).await.expect("no end");
+        for call in found {
+            assert!(!call.is_complete, "{call:?}");
+            // Nobody saw the end of this one.
+            assert_eq!(call.ended.is_none(), call.id == ids[1], "{call:?}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn customer_only_has_its_calls() {
+        let manager = connect().await;
+        let mut live = follow(&manager).await.tenant(Tenant::new("acme"));
+        let ids = [unique_id(), unique_id()];
+        for (id, phone) in ids.iter().zip(["PJSIP/beta-100", "PJSIP/acme-100"]) {
+            let call = Originate::to_application(phone, "Wait", "2").channel_id(id);
+            manager.send(call.wait_for_answer()).await.unwrap();
+        }
+        let read = async {
+            loop {
+                match live.next().await.expect("ended") {
+                    Change::Call { id, .. } => assert_ne!(id, ids[0]),
+                    Change::CallEnded { call, .. } => {
+                        assert_ne!(call.id, ids[0]);
+                        if call.id == ids[1] {
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        };
+        timeout(EVENT_TIMEOUT, read).await.expect("no end");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn originated_call_is_recorded_and_spied() {
+        let manager = connect().await;
+        let mut live = follow(&manager).await;
+        let (id, supervisor) = (unique_id(), unique_id());
+        let call = Originate::to_extension("PJSIP/sipp-answer", "trace", "phone");
+        manager
+            .send(call.channel_id(&id).wait_for_answer())
+            .await
+            .unwrap();
+        let file = format!("/tmp/{id}.wav");
+        manager.send(MixMonitor::new(&id, file)).await.unwrap();
+        let spy = Originate::to_spy("PJSIP/sipp-answer", &id, SpyMode::Listen);
+        manager.send(spy.channel_id(&supervisor)).await.unwrap();
+        let call = ended(&mut live, |call| call.id == id).await;
+        let mut found = steps(&call);
+        found.sort();
+        let agent = "PJSIP/sipp-answer";
+        let expected = [
+            format!("{agent} recording"),
+            format!("{agent} ring {agent}: ANSWER"),
+            format!("{agent} spied by {supervisor}"),
+            format!("{agent} talk {agent}+{agent}"),
+        ];
+        assert_eq!(found, expected);
+        // The server called the first one.
+        assert_eq!(call.caller().unwrap().uniqueid, id);
+        assert!(call.channel(&supervisor).is_none());
     }
 }
 

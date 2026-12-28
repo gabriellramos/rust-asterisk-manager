@@ -238,7 +238,11 @@ impl Tenant {
     /// Whether a channel is of this customer, by its tenant or by its name. The channel of a
     /// line that the customers share is not, unless it has the tenant.
     pub fn owns_channel(&self, channel: &Channel) -> bool {
-        channel.tenant_id.as_ref() == Some(&self.id) || self.owns_name(&channel.name)
+        self.owns_named(channel.tenant_id.as_ref(), &channel.name)
+    }
+
+    pub(crate) fn owns_named(&self, tenant_id: Option<&String>, name: &str) -> bool {
+        tenant_id == Some(&self.id) || self.owns_name(name)
     }
 
     /// The events of this customer, also its registrations and the pauses of its agents. An

@@ -11,6 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 -   The `live` module, which keeps the state of the queues, the channels and the phones from the events. It asks the server for it after each connection and after a loss, and tells what changes. `Live::tenant` keeps only what is of one customer. ([#93](https://github.com/gabriellramos/rust-asterisk-manager/issues/93))
 -   `Tenant::owns_name` and `Tenant::owns_channel`, to keep only the part of a customer. ([#93](https://github.com/gabriellramos/rust-asterisk-manager/issues/93))
+-   `Live::calls` follows each call through its menus, queues, agents, trunks and transfers, and gives the whole of it when it ends, also if several calls were joined. ([#96](https://github.com/gabriellramos/rust-asterisk-manager/issues/96))
+
+### Fixed
+
+-   The documentation of `Event::QueueCallerAbandon` said that the caller hung up. The server also sends it when the queue ends the wait, for example by its timeout. ([#96](https://github.com/gabriellramos/rust-asterisk-manager/issues/96))
 
 ## [2.5.0] - 2026-12-28
 

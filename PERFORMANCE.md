@@ -79,6 +79,9 @@ repository:
 | `Newstate` | about 1 µs |
 | `VarSet`, which changes nothing | about 0.4 µs |
 
+[`calls`](src/live/calls.rs) adds up to 0.4 µs to each event, with 5,000 calls, and about
+2.5 µs to the ones of a conference while 1,000 channels enter it.
+
 The first version copied the whole queue to know whether it had changed: 63 µs with 200
 members, and 340 µs with 1,000.
 

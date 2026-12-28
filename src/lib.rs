@@ -20,6 +20,7 @@
 //! | Read events of queues, calls, bridges and transfers | [`events::Event`], from an [`AmiMessage`] |
 //! | Read any event, with every header | [`AmiMessage`], from a stream of [`Update`] |
 //! | Know the queues, the channels and the phones at any time | [`live::Live`] |
+//! | Follow each call through menus, queues, trunks and transfers | [`live::Live::calls`] |
 //! | Choose the events that the server sends | [`EventFilter`] |
 //!
 //! [`Manager::send_action`], [`AmiAction`] and [`AmiEvent`] came first and keep working.
