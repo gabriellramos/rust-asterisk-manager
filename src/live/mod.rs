@@ -278,6 +278,10 @@ impl<S: Stream<Item = Update> + Unpin> Live<S> {
     /// [`State::calls`], and [`Change::CallEnded`] for the whole of it. It also keeps the
     /// [`channels`](Self::channels).
     ///
+    /// The calls that an agent of `agents.conf` takes in one login are not joined. Each one has
+    /// its queue and its times, but not the channel of the agent, which is in the call of the
+    /// login.
+    ///
     /// With [`tenant`](Self::tenant), a call is of the customer if one of its channels is, and
     /// has all of its channels, also the ones of others.
     ///

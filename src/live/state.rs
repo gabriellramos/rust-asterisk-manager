@@ -480,10 +480,13 @@ impl State {
         if let Some(tracer) = &mut self.tracer {
             let mut traced = VecDeque::new();
             tracer.apply(&event, time_of(message), &mut traced);
-            // The ones that were joined to another one do not exist anymore.
+            // Also the ones that were joined to another one, which do not exist anymore.
             traced.retain(|change| match change {
                 Change::Call { id } => {
-                    let call = self.tracer.as_ref().and_then(|tracer| tracer.call(id));
+                    let call = self
+                        .tracer
+                        .as_ref()
+                        .and_then(|tracer| tracer.call_of_id(id));
                     call.map_or(true, |call| self.owns_call(call))
                 }
                 _ => true,

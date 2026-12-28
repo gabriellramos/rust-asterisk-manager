@@ -13,8 +13,15 @@ use tokio::time::Instant;
 /// How long to wait for the last events of a call, which can come after its last `Hangup`.
 const GRACE: Duration = Duration::from_secs(1);
 
+/// The application of an agent that logs in, of `app_agent_pool`.
+const LOGIN: &str = "AgentLogin";
+
 /// The most steps, and the most channels, of a call. A queue can ring its agents for hours.
 const LIMIT: usize = 1_000;
+
+/// The server says that a channel takes the place of another one in a bridge as if one left and
+/// the other entered. The talk goes on if there is less than this between them.
+const SWAP: Duration = Duration::from_millis(100);
 
 /// The applications that read a menu. Any other one ends it, so that it does not have the digits
 /// of another application, such as the password of a voicemail.
@@ -39,6 +46,9 @@ const BETWEEN: [&str; 11] = [
 struct Tracked {
     call: Call,
     has_loss: bool,
+    /// Whether it is the login of an agent, which takes one call after another. The server gives
+    /// all of them the same `linkedid`, but they are not one call.
+    is_login: bool,
     /// The channels whose creation was not seen.
     without_start: HashSet<String>,
     /// The channels that do not exist, and whose end was not seen.
@@ -60,6 +70,9 @@ pub(super) struct Tracer {
     calls: HashMap<String, Tracked>,
     /// The call of each channel.
     call_of: HashMap<String, String>,
+    /// The call of the `linkedid`s that are not the one of a channel in it: the ones of the calls
+    /// that were joined, and the one of the agent that took the call.
+    linked_to: HashMap<String, String>,
     /// The channels in each bridge.
     bridges: HashMap<String, Vec<String>>,
     pub(super) trunks: Vec<String>,
@@ -69,6 +82,8 @@ pub(super) struct Tracer {
     ended: Ended,
     /// The time of the last event.
     now: Option<SystemTime>,
+    /// The calls that finished before their time.
+    finished: Vec<Call>,
     /// When to finish each call, in order. It may go on again before.
     to_finish: VecDeque<(Instant, String)>,
 }
@@ -87,6 +102,12 @@ impl Tracer {
 
     pub(super) fn call(&self, id: &str) -> Option<&Call> {
         self.calls.get(id).map(|tracked| &tracked.call)
+    }
+
+    /// A call, also by the ID of one that was joined to it.
+    pub(super) fn call_of_id(&self, id: &str) -> Option<&Call> {
+        let joined = || self.call(self.linked_to.get(id)?);
+        self.call(id).or_else(joined)
     }
 
     /// Events were lost.
@@ -127,24 +148,31 @@ impl Tracer {
     /// Does not wait for the last events of the calls that are over.
     pub(super) fn hurry(&mut self) {
         let now = Instant::now();
-        for (at, id) in &mut self.to_finish {
-            let tracked = self.calls.get_mut(id);
-            if let Some(tracked) = tracked.filter(|tracked| tracked.finish_at == Some(*at)) {
-                tracked.finish_at = Some(now);
-                *at = now;
-            }
-        }
+        let calls = &mut self.calls;
+        self.to_finish.retain_mut(|(at, id)| {
+            let tracked = calls.get_mut(id);
+            let tracked = tracked.filter(|tracked| tracked.finish_at == Some(*at));
+            // Otherwise, the call went on.
+            let is_over = tracked
+                .map(|tracked| tracked.finish_at = Some(now))
+                .is_some();
+            *at = now;
+            is_over
+        });
     }
 
     /// When to call [`finish`](Self::finish).
     pub(super) fn finish_at(&self) -> Option<Instant> {
+        if !self.finished.is_empty() {
+            return Some(Instant::now());
+        }
         self.to_finish.front().map(|(at, _)| *at)
     }
 
     /// The calls that ended a moment ago.
     pub(super) fn finish(&mut self) -> Vec<Call> {
         let now = Instant::now();
-        let mut finished = Vec::new();
+        let mut finished = std::mem::take(&mut self.finished);
         while self.finish_at().is_some_and(|at| at <= now) {
             let Some((at, id)) = self.to_finish.pop_front() else {
                 break;
@@ -153,16 +181,20 @@ impl Tracer {
             if !self.calls.get(&id).is_some_and(is_over) {
                 continue;
             }
-            if let Some(mut tracked) = self.calls.remove(&id) {
-                for channel in &tracked.call.channels {
-                    self.call_of.remove(&channel.uniqueid);
-                    self.ended.add(channel.uniqueid.clone());
-                }
-                tracked.finish();
-                finished.push(tracked.call);
-            }
+            finished.extend(self.take(&id));
         }
         finished
+    }
+
+    fn take(&mut self, id: &str) -> Option<Call> {
+        let mut tracked = self.calls.remove(id)?;
+        for channel in &tracked.call.channels {
+            self.call_of.remove(&channel.uniqueid);
+            self.ended.add(channel.uniqueid.clone());
+        }
+        self.linked_to.retain(|_, to| to != id);
+        tracked.finish();
+        Some(tracked.call)
     }
 
     pub(super) fn apply(&mut self, event: &Event, at: SystemTime, changes: &mut VecDeque<Change>) {
@@ -175,7 +207,16 @@ impl Tracer {
                     answered.is_none().then(|| *answered = Some(at))
                 })
             }
-            Event::CoreShowChannel(show) => self.show(show, at),
+            Event::CoreShowChannel(show) => {
+                let id = self.show(show, at);
+                let login = self.log_in(&show.channel, show.application.as_deref(), at);
+                login.or(id)
+            }
+            Event::AgentLogin(login) => self.log_in(&login.channel, Some(LOGIN), at),
+            Event::AgentLogoff(logoff) => self.change(&logoff.channel, at, |tracked, _| {
+                tracked.is_login = false;
+                None
+            }),
             Event::Rename(event) => self.rename(event),
             Event::Hangup(event) => self.hang_up(event, at),
             Event::HangupRequest(event) | Event::SoftHangupRequest(event) => {
@@ -184,9 +225,11 @@ impl Tracer {
                     None
                 })
             }
-            Event::Newexten(step) => self.change(&step.channel, at, |tracked, _| {
-                tracked.follow_dialplan(step, at)
-            }),
+            Event::Newexten(step) => {
+                let id = self.log_in(&step.channel, step.application.as_deref(), at);
+                let follow = |tracked: &mut Tracked, _: &str| tracked.follow_dialplan(step, at);
+                self.change(&step.channel, at, follow).or(id)
+            }
             Event::DTMFEnd(key) if key.direction.as_deref() == Some("Received") => {
                 self.change(&key.channel, at, |tracked, uniqueid| {
                     let digit = key.digit.as_deref()?;
@@ -323,13 +366,10 @@ impl Tracer {
     fn find(&mut self, channel: &Channel, at: SystemTime) -> Option<(String, bool)> {
         let uniqueid = &channel.uniqueid;
         let linkedid = channel.linkedid.as_ref().unwrap_or(uniqueid);
-        let linked = self.call_of.get(linkedid);
-        let linked = linked
-            .or_else(|| Some(self.calls.get_key_value(linkedid)?.0))
-            .cloned();
+        let linked = self.linked(linkedid);
         if let Some(id) = self.call_of.get(uniqueid).cloned() {
             let id = match linked {
-                Some(linked) => self.join(id, linked),
+                Some(linked) => self.join(id, linked, linkedid),
                 None => id,
             };
             self.calls.get_mut(&id)?.describe(channel);
@@ -365,9 +405,43 @@ impl Tracer {
         Some((id, true))
     }
 
-    /// Joins two calls to the one that started before. Returns its ID.
-    fn join(&mut self, one: String, other: String) -> String {
+    /// The call of a `linkedid`.
+    fn linked(&self, linkedid: &str) -> Option<String> {
+        let id = self.call_of.get(linkedid);
+        let id = id.or_else(|| Some(self.calls.get_key_value(linkedid)?.0));
+        let is_login = id
+            .and_then(|id| self.calls.get(id))
+            .map(|tracked| tracked.is_login);
+        match is_login {
+            Some(false) => id,
+            _ => self.linked_to.get(linkedid).or(id),
+        }
+        .cloned()
+    }
+
+    /// The channel runs this application.
+    fn log_in(&mut self, channel: &Channel, runs: Option<&str>, at: SystemTime) -> Option<String> {
+        if !runs?.eq_ignore_ascii_case(LOGIN) {
+            return None;
+        }
+        self.change(channel, at, |tracked, _| {
+            tracked.is_login = true;
+            None
+        })
+    }
+
+    /// Joins the call of a channel to the one of its `linkedid`. The one that started before
+    /// stays. Returns its ID.
+    fn join(&mut self, one: String, other: String, linkedid: &str) -> String {
         if one == other {
+            return one;
+        }
+        let is_login = |id: &str| self.calls.get(id).is_some_and(|tracked| tracked.is_login);
+        if is_login(&one) {
+            return one;
+        }
+        if is_login(&other) {
+            self.linked_to.insert(linkedid.to_string(), one.clone());
             return one;
         }
         let started = |id: &str| self.call(id).map(|call| call.started);
@@ -385,6 +459,10 @@ impl Tracer {
             tracked.join(joined);
         }
         self.check_end(&to);
+        for id in self.linked_to.values_mut().filter(|id| **id == from) {
+            id.clone_from(&to);
+        }
+        self.linked_to.insert(from.clone(), to.clone());
         self.others.push(from);
         to
     }
@@ -392,6 +470,19 @@ impl Tracer {
     fn create(&mut self, channel: &Channel, at: SystemTime) -> Option<String> {
         // The application can choose the ID, and use it again.
         self.ended.remove(&channel.uniqueid);
+        if let Some(id) = self.call_of.get(&channel.uniqueid).cloned() {
+            let tracked = self.calls.get_mut(&id)?;
+            let is_over = tracked.finish_at.is_some();
+            let known = tracked.channel(&channel.uniqueid)?;
+            if known.ended.is_some() && is_over {
+                let call = self.take(&id);
+                self.finished.extend(call);
+                self.ended.remove(&channel.uniqueid);
+            } else if known.ended.is_some() {
+                (known.answered, known.ended, known.cause) = (None, None, None);
+                return Some(id);
+            }
+        }
         self.change(channel, at, |tracked, uniqueid| {
             let was_missing = tracked.without_start.remove(uniqueid);
             tracked.check_complete();
@@ -639,6 +730,7 @@ impl Tracked {
                 has_trunks,
             },
             has_loss: false,
+            is_login: false,
             without_start: HashSet::new(),
             gone: HashSet::new(),
             hung_up: HashSet::new(),
@@ -804,12 +896,29 @@ impl Tracked {
         steps.find(|step| step.ended.is_none() && is_it(step))
     }
 
+    /// Continues the talk of a bridge that stopped just now: see [`SWAP`]. This channel did not
+    /// leave it.
+    fn resume_talk(&mut self, bridge: &str, channel: &str, at: SystemTime) -> Option<()> {
+        let mut steps = self.call.steps.iter_mut().rev();
+        let step = steps.find(|step| step.is_talk_of(bridge))?;
+        step.ended.filter(|ended| *ended + SWAP > at)?;
+        let Activity::Talk { participants, .. } = &mut step.activity else {
+            return None;
+        };
+        let mut inside = participants.iter_mut().rev();
+        let inside = inside.find(|inside| inside.uniqueid == channel)?;
+        inside.left = None;
+        step.ended = None;
+        Some(())
+    }
+
     fn talk(&mut self, bridge: &str, channel: &str, at: SystemTime) -> Option<()> {
         let participant = Participant {
             uniqueid: channel.to_string(),
             entered: at,
             left: None,
         };
+        self.resume_talk(bridge, channel, at);
         let Some(step) = self.open(|step| step.is_talk_of(bridge)) else {
             let (bridge, participants) = (bridge.to_string(), vec![participant]);
             return self.start(

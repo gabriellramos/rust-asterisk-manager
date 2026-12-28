@@ -2911,8 +2911,10 @@ mod calls {
                 Activity::Ring { dial_string, .. } => dial_string.as_deref(),
                 _ => None,
             })
+            // Without the one of `Originate`.
+            .filter(|dialed| dialed.contains("@trunk-"))
             .collect();
-        assert_eq!(dialed[1..], ["5550100@trunk-a", "5550100@trunk-b"]);
+        assert_eq!(dialed, ["5550100@trunk-a", "5550100@trunk-b"]);
         assert_eq!(outbound.direction(), Some(Direction::Outbound));
         assert_eq!(inbound.direction(), Some(Direction::Inbound));
         let caller = inbound.caller().unwrap();
@@ -3124,6 +3126,38 @@ mod calls {
 
     #[tokio::test]
     #[ignore = "requires a running Asterisk server"]
+    async fn calls_of_a_logged_in_agent_are_not_joined() {
+        let manager = connect().await;
+        let mut live = follow(&manager).await;
+        let login = unique_id();
+        let agent = Originate::to_application("PJSIP/sipp-answer", "AgentLogin", "100,s");
+        let agent = agent.channel_id(&login).wait_for_answer();
+        manager.send(agent).await.unwrap();
+        // The server does not give calls to the agent in the first seconds.
+        let mut taken = 0;
+        for _ in 0..12 {
+            let id = unique_id();
+            let call = Originate::to_application("Local/agent@trace/n", "Wait", "2");
+            manager.send(call.channel_id(&id)).await.unwrap();
+            let call = ended(&mut live, |call| call.id == id).await;
+            assert!(call.joined.is_empty(), "{call:?}");
+            if !steps(&call).is_empty() {
+                assert_eq!(steps(&call), ["me talk me"]);
+                taken += 1;
+            }
+            if taken == 2 {
+                break;
+            }
+        }
+        assert_eq!(taken, 2);
+        let agent = live.state().call(&login).unwrap();
+        assert_eq!((agent.channels.len(), agent.ended), (1, None));
+        manager.send(Hangup::new(&login)).await.unwrap();
+        ended(&mut live, |call| call.id == login).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
     async fn attended_transfer_joins_the_target() {
         let call = talk_and("queue-trace-attended@trace", async |manager, live, call| {
             let caller = name(call, "Local/queue");
@@ -3149,6 +3183,8 @@ mod calls {
                 () = until(live, &call.id, consults) => {}
                 () = keep_reading => {}
             }
+            // They talk about the call.
+            sleep(Duration::from_millis(300)).await;
             manager.send(Hangup::new(&caller)).await.unwrap();
         });
         let call = call.await;

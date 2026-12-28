@@ -841,3 +841,185 @@ async fn test_calls_that_are_over_come_before_the_end_of_the_updates() {
     live.read(update(&format!("Event: Newchannel{channel}")));
     assert_eq!(live.state().calls().count(), 0);
 }
+
+#[tokio::test(start_paused = true)]
+async fn test_calls_of_a_logged_in_agent_are_not_joined() {
+    for login in [
+        "AgentLogin|C 9.1|Agent: 100",
+        "Newexten|C 9.1|Context: a|Exten: s|Priority: 1|Application: AgentLogin",
+        "CoreShowChannel|C 9.1|Application: AgentLogin",
+    ] {
+        let mut calls = Calls::new();
+        calls.read(&["Newchannel|C 9.1", login]);
+        // The server gives the `linkedid` of the agent to each caller.
+        for caller in ["9.2", "9.3"] {
+            calls.read(&[
+                &format!("Newchannel|C {caller}"),
+                "BridgeEnter|C 9.1|BridgeUniqueid: b",
+                &format!("BridgeEnter|C {caller}<9.1|BridgeUniqueid: b"),
+                &format!("BridgeLeave|C {caller}<9.1|BridgeUniqueid: b"),
+                "BridgeLeave|C 9.1|BridgeUniqueid: b",
+                // And to the channels that the caller calls after that.
+                &format!("Newchannel|C 1.{caller}<9.1"),
+                &format!("Hangup|C 1.{caller}<9.1|Cause: 16"),
+                &format!("Hangup|C {caller}<9.1|Cause: 16"),
+            ]);
+            let call = calls.end().await;
+            assert_eq!(
+                (call.id.as_str(), call.channels.len()),
+                (caller, 2),
+                "{login}"
+            );
+            assert_eq!(steps(&call), [format!("{caller} talk {caller} 1")]);
+        }
+        assert_eq!(calls.tracer.call("9.1").unwrap().channels.len(), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_unique_id_can_be_used_again_at_once() {
+    let mut calls = Calls::new();
+    calls.read(&[
+        "Newchannel|C 1.1",
+        "Hangup|C 1.1|Cause: 17",
+        "Newchannel|C 1.1",
+    ]);
+    let first = calls.end().await;
+    assert_eq!(first.caller().unwrap().cause, Some(17));
+    let second = calls.read(&["Hangup|C 1.1|Cause: 16"]).end().await;
+    assert_eq!(second.caller().unwrap().cause, Some(16));
+
+    // The rest of the call goes on.
+    let mut calls = Calls::new();
+    calls.read(&[
+        "Newchannel|C 1.1",
+        "Newchannel|C 1.2",
+        "Hangup|C 1.2|Cause: 17",
+    ]);
+    calls.read(&["Newchannel|C 1.2", "Hangup|C 1.1|Cause: 16"]);
+    assert!(calls.tracer.finish_at().is_none());
+    assert_eq!(
+        calls
+            .read(&["Hangup|C 1.2|Cause: 16"])
+            .end()
+            .await
+            .channels
+            .len(),
+        2
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_calls_are_over_at_the_end_of_the_updates_after_one_that_went_on() {
+    let mut calls = Calls::new();
+    calls.read(&[
+        "Newchannel|C 9.1",
+        "Hangup|C 9.1|Cause: 16",
+        "Newchannel|C 9.2<9.1",
+    ]);
+    calls.read(&["Newchannel|C 1.1", "Hangup|C 1.1|Cause: 16"]);
+    calls.tracer.hurry();
+    let finished = calls.tracer.finish();
+    assert_eq!(finished.len(), 1, "{finished:?}");
+    assert_eq!(finished[0].id, "1.1");
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_channel_of_a_joined_call_is_found_by_its_first_id() {
+    let mut calls = Calls::new();
+    // The channel 9.7 ended before the connection, and 9.1 started before 9.2.
+    calls.read(&[
+        "Newchannel|C 9.1",
+        "Newchannel|C 9.2<9.7",
+        "BridgeLeave|C 9.1<9.7|BridgeUniqueid: b",
+    ]);
+    assert_eq!(calls.tracer.call("9.1").unwrap().joined, ["9.7"]);
+    calls.read(&["Newchannel|C 9.3<9.7"]);
+    assert_eq!(calls.tracer.calls().count(), 1);
+    assert_eq!(calls.tracer.call("9.1").unwrap().channels.len(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_talk_goes_on_when_a_channel_takes_the_place_of_another() {
+    let mut calls = Calls::new();
+    calls
+        .read(&DIAL)
+        .read(&TALK)
+        .read(&["Newchannel|C 1.3", END[0]]);
+    // At the same time, as when a `Local` is not needed anymore.
+    calls.now -= 1;
+    calls.read(&["BridgeEnter|C 1.3|BridgeUniqueid: b"]);
+    let call = calls.tracer.call("1.1").unwrap();
+    assert_eq!(steps(call)[1..], ["1.2 talk 1.2+1.1+1.3 ?"]);
+    let Activity::Talk { participants, .. } = &call.steps[1].activity else {
+        panic!("no talk");
+    };
+    let is_inside: Vec<_> = participants
+        .iter()
+        .map(|inside| inside.left.is_none())
+        .collect();
+    assert_eq!(is_inside, [false, true, true]);
+    // Later, it is another talk.
+    calls.read(&["BridgeLeave|C 1.3|BridgeUniqueid: b", "Newchannel|C 1.4"]);
+    calls.read(&["BridgeEnter|C 1.4|BridgeUniqueid: b"]);
+    assert_eq!(steps(calls.tracer.call("1.1").unwrap()).len(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_customer_is_not_told_about_the_joined_calls_of_others() {
+    let mut live = Live::new(Manager::new(), tokio_stream::pending::<Update>()).calls();
+    live = live.tenant(crate::Tenant::new("acme"));
+    let channel = |name: &str, id: u32, linkedid: u32| {
+        format!(
+            "|Channel: PJSIP/{name}-{id}-01|Uniqueid: {id}|Linkedid: {linkedid}|BridgeUniqueid: b"
+        )
+    };
+    for (name, expected) in [("beta", 0), ("acme", 2)] {
+        live.read(update(&format!("Event: Newchannel{}", channel(name, 1, 1))));
+        live.read(update(&format!("Event: Newchannel{}", channel(name, 2, 2))));
+        live.changes.clear();
+        live.read(update(&format!(
+            "Event: BridgeLeave{}",
+            channel(name, 2, 1)
+        )));
+        let calls = live
+            .changes
+            .iter()
+            .filter(|change| matches!(change, Change::Call { .. }));
+        assert!(calls.count() >= expected.min(1), "{name}");
+        assert_eq!(
+            live.changes.is_empty(),
+            expected == 0,
+            "{name}: {:?}",
+            live.changes
+        );
+        live = Live::new(Manager::new(), tokio_stream::pending::<Update>()).calls();
+        live = live.tenant(crate::Tenant::new("acme"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_call_can_be_joined_more_than_once() {
+    let mut calls = Calls::new();
+    calls.read(&["Newchannel|C 9.0", "Newchannel|C 9.1", "Newchannel|C 9.2"]);
+    calls.read(&[
+        "Unhold|C 9.2<9.1",
+        "Unhold|C 9.1<9.0",
+        "Hangup|C 9.2<9.0|Cause: 16",
+    ]);
+    let call = calls.tracer.call("9.0").unwrap();
+    assert_eq!(call.joined, ["9.1", "9.2"]);
+    assert!(calls.tracer.call_of_id("9.2").is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_agent_that_logged_off_is_in_a_call_again() {
+    let mut calls = Calls::new();
+    calls.read(&[
+        "Newchannel|C 9.1",
+        "AgentLogin|C 9.1|Agent: 100",
+        "AgentLogoff|C 9.1|Agent: 100",
+    ]);
+    calls.read(&["Newchannel|C 9.2", "Unhold|C 9.2<9.1"]);
+    assert_eq!(calls.tracer.call("9.1").unwrap().joined, ["9.2"]);
+}

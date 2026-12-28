@@ -276,12 +276,14 @@ impl Call {
         self.has_trunks.then_some(direction)
     }
 
-    /// How long it waited in queues, until the end of the call or of what is known.
+    /// How long it waited in queues. While it waits, this does not have the current wait: add the
+    /// time since [`Step::started`].
     pub fn waited(&self) -> Duration {
         self.time(|activity| matches!(activity, Activity::Queue { .. }))
     }
 
-    /// How long someone talked, which includes the time on hold.
+    /// How long someone talked, which includes the time on hold. While someone talks, this does
+    /// not have the current talk.
     pub fn talked(&self) -> Duration {
         self.time(|activity| matches!(activity, Activity::Talk { .. }))
     }
