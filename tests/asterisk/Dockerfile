@@ -74,8 +74,8 @@ ENV CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_STRIP=symbols
 # Dependencies: rebuilt only when Cargo.toml changes. The empty sources give
 # Cargo something to compile.
 COPY Cargo.toml ./
-RUN mkdir src tests \
-    && touch src/lib.rs tests/integration.rs \
+RUN mkdir src tests benches \
+    && touch src/lib.rs tests/integration.rs benches/throughput.rs \
     && cargo test --features tls --test integration --no-run
 
 # Code: `touch` makes Cargo see these files as newer than the empty ones. The
