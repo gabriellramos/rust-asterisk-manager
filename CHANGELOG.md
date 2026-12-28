@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.5.0] - 2026-12-28
+
 ### Added
 
 -   Types in `events` for the state of the queues (`QueueParams`, `QueueMember`, `QueueEntry` and `QueueSummary`), and for 24 more events of channels, agents, devices and the server. An event that was `Other` can now have its own type. ([#79](https://github.com/gabriellramos/rust-asterisk-manager/issues/79))
@@ -28,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 -   An action with a NUL character in a header is refused, like one with a line break. The server cuts the value there, so the action could apply to something else. ([#81](https://github.com/gabriellramos/rust-asterisk-manager/issues/81))
+-   The `Debug` output of a login with `AuthType: MD5` showed its key, which helps to guess the password. ([#23](https://github.com/gabriellramos/rust-asterisk-manager/issues/23))
 
 ## [2.4.0] - 2026-12-27
 
