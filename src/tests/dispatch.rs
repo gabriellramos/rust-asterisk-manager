@@ -412,8 +412,11 @@ async fn test_empty_header_is_only_left_out_at_the_very_end() {
     };
     let event = dispatch_event("Event: Newexten\r\nAppData: \r\n\r\n").await;
     assert_eq!(app_data(event), None);
-    let event = dispatch_event("Event: Newexten\r\nAppData: \nrest\r\n\r\n").await;
-    assert_eq!(app_data(event).as_deref(), Some(""));
+    for rest in ["rest", "rest:", "AppData:"] {
+        let block = format!("Event: Newexten\r\nAppData: \n{rest}\r\n\r\n");
+        let event = dispatch_event(&block).await;
+        assert_eq!(app_data(event).as_deref(), Some(""), "{rest}");
+    }
 }
 
 #[test]

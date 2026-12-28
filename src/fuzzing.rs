@@ -18,8 +18,8 @@ pub fn incoming_message(data: &[u8]) {
         let json = serde_json::to_string(&message).unwrap();
         assert_eq!(serde_json::from_str::<AmiMessage>(&json).unwrap(), message);
 
-        let fields = message.fields();
-        every_value_is_there(&message, &fields);
+        every_value_is_there(&message, &message.fields());
+        let fields = message.fields_of(block);
         AmiResponse::from_fields(fields.clone());
         match AmiEvent::from_fields(fields.clone()) {
             Ok(event) => {
