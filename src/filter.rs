@@ -7,14 +7,14 @@ use crate::ActionRequest;
 /// It is set again in every connection, before any event arrives. The events of a
 /// list, such as the ones of `QueueStatus`, always come in its response.
 ///
-/// `only` and `except` use the `Filter` action, which needs the `system` class in
+/// All of them but `none` use the `Filter` action, which needs the `system` class in
 /// the `write` option of the user in `manager.conf`. Without it, the connection
 /// fails, instead of receiving every event. They do not work if `manager.conf` has
 /// `brokeneventsaction`, because the server does not answer then.
 ///
 /// - Names are case-sensitive.
 /// - The user in `manager.conf` may have its own `eventfilter`. The ones that
-///   exclude events still apply, but the ones that include them add to `only`.
+///   exclude events still apply, but the ones that include them add to yours.
 /// - The server sends `FullyBooted` during a login only if there is no filter. To
 ///   know when the connection is ready, use
 ///   [`Update::Connected`](crate::Update::Connected).
@@ -25,28 +25,50 @@ use crate::ActionRequest;
 /// let calls = EventFilter::only(["Newchannel", "Hangup"]);
 /// let without_noise = EventFilter::except(["VarSet", "RTCPSent", "RTCPReceived"]);
 /// let only_actions = EventFilter::none();
+/// let two_queues = EventFilter::queues(["sales", "support"]);
+/// let customer = EventFilter::tenants(["acme"]).without(["VarSet"]);
 /// ```
 #[derive(Debug, Clone)]
 pub struct EventFilter {
-    names: Vec<String>,
-    exclude: bool,
+    /// Regular expressions of the server, for the whole text of an event. `None` is
+    /// every event.
+    include: Option<Vec<String>>,
+    exclude: Vec<String>,
+}
+
+/// Ends a line. The server has no other way to write it.
+const END: &str = "[[:cntrl:]]";
+
+fn by_name(name: String) -> String {
+    format!("^Event: {name}{END}")
+}
+
+/// The text itself, in a regular expression of the server.
+fn literal(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        // Before other characters, a backslash has its own meaning.
+        if r".[]{}()*+?^$|\".contains(c) {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
 }
 
 impl EventFilter {
     /// Only the events with these names, such as `Hangup`.
     pub fn only(names: impl IntoIterator<Item = impl Into<String>>) -> Self {
-        Self {
-            names: names.into_iter().map(Into::into).collect(),
-            exclude: false,
-        }
+        Self::including(names, by_name)
     }
 
     /// Every event but the ones with these names.
     pub fn except(names: impl IntoIterator<Item = impl Into<String>>) -> Self {
-        Self {
-            exclude: true,
-            ..Self::only(names)
-        }
+        let every = Self {
+            include: None,
+            exclude: Vec::new(),
+        };
+        every.without(names)
     }
 
     /// No events, for a connection that only sends actions.
@@ -54,29 +76,106 @@ impl EventFilter {
         Self::only([""; 0])
     }
 
+    /// Only the events that have this header with one of these values. The header and
+    /// the values are case-sensitive, and compared whole.
+    ///
+    /// An event without the header does not arrive. To also receive others, use
+    /// [`or`](Self::or).
+    pub fn with_value(
+        header: impl AsRef<str>,
+        values: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        let header = literal(header.as_ref());
+        Self::including(values, |value| format!("(^|{END}){header}: {value}{END}"))
+    }
+
+    /// Only the events of these queues: the ones about their callers, their members, and
+    /// what their agents do with each caller. It is what a panel of queues needs.
+    ///
+    /// The events of the channels, such as `Hangup`, do not have a queue.
+    pub fn queues(names: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self::with_value("Queue", names)
+    }
+
+    /// The events of every queue, and no others.
+    pub fn every_queue() -> Self {
+        Self::including([""], |_| format!("{END}Queue: "))
+    }
+
+    /// Only the events with a channel of these tenants, on any side of a call. See
+    /// [`Channel::tenant_id`](crate::events::Channel::tenant_id).
+    ///
+    /// Some events do not have the tenant: the ones without a channel, such as the pause
+    /// of a member of a queue, and also `Rename` and `Cdr`. To receive others, use
+    /// [`or`](Self::or).
+    ///
+    /// This saves work, but does not separate the tenants for security: the same user
+    /// can read and do everything without the filter.
+    pub fn tenants(ids: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        // Such as `DestTenantid`, for the channel that a `DialBegin` calls, or `TenantID` in `CEL`.
+        Self::including(ids, |id| {
+            format!("{END}[[:alnum:]]*Tenant[Ii][Dd]: {id}{END}")
+        })
+    }
+
+    /// The events that this filter or the other includes: it adds events, and never
+    /// narrows them. What [`except`](Self::except) or [`without`](Self::without) names in
+    /// one of them does not arrive.
+    ///
+    /// ```rust
+    /// use asterisk_manager::EventFilter;
+    ///
+    /// // The queue and the calls of a customer, without the variables.
+    /// let filter = EventFilter::queues(["acme-sales"])
+    ///     .or(EventFilter::tenants(["acme"]))
+    ///     .without(["VarSet"]);
+    /// ```
+    pub fn or(mut self, other: Self) -> Self {
+        self.include = match (self.include, other.include) {
+            (Some(include), Some(more)) => Some([include, more].concat()),
+            _ => None,
+        };
+        self.exclude.extend(other.exclude);
+        self
+    }
+
+    /// Takes away the events with these names.
+    pub fn without(mut self, names: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        let names = Self::only(names).include;
+        self.exclude.extend(names.into_iter().flatten());
+        self
+    }
+
+    fn including(
+        values: impl IntoIterator<Item = impl Into<String>>,
+        expression: impl Fn(String) -> String,
+    ) -> Self {
+        let values = values.into_iter().map(Into::into);
+        Self {
+            include: Some(values.map(|value| expression(literal(&value))).collect()),
+            exclude: Vec::new(),
+        }
+    }
+
     pub(crate) fn has_events(&self) -> bool {
-        self.exclude || !self.names.is_empty()
+        !self.include.as_ref().is_some_and(Vec::is_empty)
     }
 
     /// What to send after a login without events, before asking for them.
+    ///
+    /// One action for each expression, because the server limits the length of a line.
     pub(crate) fn requests(&self) -> Vec<ActionRequest> {
-        let not = if self.exclude { "!" } else { "" };
-        let filter = |name: &String| {
-            let escape = |c: char| match c {
-                // Before other characters, a backslash has its own meaning.
-                '.' | '[' | ']' | '{' | '}' | '(' | ')' | '*' | '+' | '?' | '^' | '$' | '|'
-                | '\\' => {
-                    vec!['\\', c]
-                }
-                _ => vec![c],
-            };
-            let name: String = name.chars().flat_map(escape).collect();
-            // The class matches the end of the line.
+        let include = self.include.iter().flatten().cloned();
+        let exclude = self
+            .exclude
+            .iter()
+            .map(|expression| format!("!{expression}"));
+        let filter = |expression| {
             ActionRequest::new("Filter")
                 .header("Operation", "Add")
-                .header("Filter", format!("{not}^Event: {name}[[:cntrl:]]"))
+                .header("Filter", expression)
         };
-        self.names.iter().map(filter).collect()
+        include.chain(exclude).map(filter).collect()
     }
 }
 
@@ -97,7 +196,6 @@ mod tests {
 
     #[test]
     fn test_filter_matches_complete_names() {
-        // One action for each, because the server limits the length of a line.
         assert_eq!(
             filters(EventFilter::only(["Hangup", "a.b<'é"])),
             [
@@ -113,5 +211,53 @@ mod tests {
         assert!(EventFilter::except(["Hangup"]).has_events());
         assert!(EventFilter::except([""; 0]).has_events());
         assert!(!EventFilter::none().has_events());
+    }
+
+    #[test]
+    fn test_filter_compares_the_whole_value_of_a_header() {
+        assert_eq!(
+            filters(EventFilter::queues(["a.b", "c"])),
+            [
+                r"Filter: (^|[[:cntrl:]])Queue: a\.b[[:cntrl:]]",
+                "Filter: (^|[[:cntrl:]])Queue: c[[:cntrl:]]"
+            ]
+        );
+        // Some events write it as `TenantID`.
+        assert_eq!(
+            filters(EventFilter::tenants(["a|b"])),
+            [r"Filter: [[:cntrl:]][[:alnum:]]*Tenant[Ii][Dd]: a\|b[[:cntrl:]]"]
+        );
+        let every_queue = filters(EventFilter::every_queue());
+        assert_eq!(every_queue, ["Filter: [[:cntrl:]]Queue: "]);
+        // Without a value there is nothing to receive, instead of everything.
+        assert!(!EventFilter::queues([""; 0]).has_events());
+        let line_break = EventFilter::queues(["a\r\nOperation: x"]).requests();
+        assert!(line_break[0].serialize().is_err());
+    }
+
+    #[test]
+    fn test_filters_add_up_and_what_is_taken_away_stays_so() {
+        let both = EventFilter::only(["A"]).or(EventFilter::only(["B"]));
+        assert_eq!(
+            filters(both.without(["C"])),
+            [
+                "Filter: ^Event: A[[:cntrl:]]",
+                "Filter: ^Event: B[[:cntrl:]]",
+                "Filter: !^Event: C[[:cntrl:]]"
+            ]
+        );
+        // To include something would leave out everything else.
+        for all in [
+            EventFilter::except(["C"]).or(EventFilter::only(["A"])),
+            EventFilter::only(["A"]).or(EventFilter::except(["C"])),
+        ] {
+            assert!(all.has_events());
+            assert_eq!(filters(all), ["Filter: !^Event: C[[:cntrl:]]"]);
+        }
+        assert!(!EventFilter::none().or(EventFilter::none()).has_events());
+        assert!(!EventFilter::none().without(["A"]).has_events());
+        assert!(EventFilter::none()
+            .or(EventFilter::only(["A"]))
+            .has_events());
     }
 }

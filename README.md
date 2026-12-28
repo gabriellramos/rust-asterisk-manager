@@ -432,9 +432,16 @@ let calls = Manager::new().with_event_filter(EventFilter::only(["Newchannel", "H
 
 // No events, for a connection that only sends actions
 let actions = Manager::new().with_event_filter(EventFilter::none());
+
+// Only some queues, and the channels of a customer of a shared server
+let customer = EventFilter::queues(["acme-sales", "acme-support"])
+    .or(EventFilter::tenants(["acme"]))
+    .without(["VarSet"]);
 ```
 
-The user in `manager.conf` needs the `system` class in its `write` option for `only` and `except`. Otherwise the connection fails with the response of the server. See the documentation of `EventFilter` for other details, such as how it combines with the `eventfilter` option.
+The tenant is the `tenantid` of the PJSIP endpoint, or `CHANNEL(tenantid)` in the dialplan. The filter saves work, but does not separate the customers for security: the same user can still read everything.
+
+The user in `manager.conf` needs the `system` class in its `write` option for all of them but `none`. Otherwise the connection fails with the response of the server. See the documentation of `EventFilter` for other details, such as how it combines with the `eventfilter` option.
 
 ## 🔌 Reconnection Strategy
 
