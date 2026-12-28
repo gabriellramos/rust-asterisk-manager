@@ -145,6 +145,8 @@ struct Known {
     is_wanted: bool,
     /// The `ActionID` of the question, while its answer arrives.
     asked: Option<String>,
+    /// Whether something of the answer arrived. See [`State::advances`].
+    has_arrived: bool,
     /// What arrived since the question. The rest does not exist anymore when the answer ends.
     seen: HashSet<(String, String)>,
     /// Why the server did not answer the last time.
@@ -162,6 +164,10 @@ pub struct State {
     ended: Ended,
     tenant: Option<Tenant>,
 }
+
+/// In [`Known::seen`], for a channel that ended after the question. The answer can still have
+/// it.
+const HAS_ENDED: &str = "ended";
 
 /// The channels that ended, up to [`ENDED`].
 #[derive(Debug, Default)]
@@ -267,9 +273,10 @@ impl State {
         }
     }
 
-    /// Without a connection, the event of a new channel with the same ID is lost.
-    pub(super) fn forget_ended(&mut self) {
-        self.ended = Ended::default();
+    /// Whether something of the answer arrived since the last call.
+    pub(super) fn advances(&mut self, part: Part) -> bool {
+        let known = self.known(part);
+        known.is_some_and(|known| std::mem::take(&mut known.has_arrived))
     }
 
     fn known(&mut self, part: Part) -> Option<&mut Known> {
@@ -389,13 +396,14 @@ impl State {
     /// Returns whether to ask again.
     pub(super) fn apply(&mut self, message: &AmiMessage, changes: &mut VecDeque<Change>) -> bool {
         if let Some(id) = message.get("ActionID") {
-            let mut parts = self.parts.iter();
+            let mut parts = self.parts.iter_mut();
             let part = parts.find(|(_, known)| known.asked.as_deref() == Some(id));
             match part {
                 Some((part, _)) if message.name().ends_with("Complete") => {
-                    return self.complete(*part, changes);
+                    let part = *part;
+                    return self.complete(part, changes);
                 }
-                Some(_) => {}
+                Some((_, known)) => known.has_arrived = true,
                 // A question of the application, or an old one.
                 None => return false,
             }
@@ -528,6 +536,7 @@ impl State {
             Event::Hangup(event) => {
                 let uniqueid = event.channel.uniqueid;
                 self.ended.add(uniqueid.clone());
+                self.see(Part::Channels, &uniqueid, HAS_ENDED);
                 if self.channels.remove(&uniqueid).is_some() {
                     changes.push_back(Change::Channel { uniqueid });
                 }
@@ -539,13 +548,22 @@ impl State {
                     changes.push_back(Change::Channel { uniqueid });
                 }
             }
-            Event::CoreShowChannel(show) => self.change_channel(show.channel, changes, |live| {
-                live.since = earlier(live.since, show.duration);
-                let is_other = replace(&mut live.application, show.application);
-                let is_other =
-                    replace(&mut live.application_data, show.application_data) | is_other;
-                replace(&mut live.bridge_uniqueid, show.bridge_uniqueid) | is_other
-            }),
+            Event::CoreShowChannel(show) => {
+                let ended = (show.channel.uniqueid.clone(), HAS_ENDED.to_string());
+                let known = self.known(Part::Channels);
+                if known.is_some_and(|known| known.seen.contains(&ended)) {
+                    return;
+                }
+                // It ended before the question, so this is another one with the same ID.
+                self.ended.remove(&ended.0);
+                self.change_channel(show.channel, changes, |live| {
+                    live.since = earlier(live.since, show.duration);
+                    let is_other = replace(&mut live.application, show.application);
+                    let is_other =
+                        replace(&mut live.application_data, show.application_data) | is_other;
+                    replace(&mut live.bridge_uniqueid, show.bridge_uniqueid) | is_other
+                });
+            }
             Event::Newexten(step) => self.change_channel(step.channel, changes, |live| {
                 let is_other = replace(&mut live.application, step.application);
                 replace(&mut live.application_data, step.application_data) | is_other
@@ -560,7 +578,11 @@ impl State {
             }),
             Event::Newchannel(event) => {
                 // The application can choose the ID, and use it again.
-                self.ended.remove(&event.channel.uniqueid);
+                let ended = (event.channel.uniqueid.clone(), HAS_ENDED.to_string());
+                self.ended.remove(&ended.0);
+                if let Some(known) = self.known(Part::Channels) {
+                    known.seen.remove(&ended);
+                }
                 self.change_channel(event.channel, changes, |_| false);
             }
             Event::Newstate(event)

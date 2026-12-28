@@ -1,6 +1,6 @@
 use super::*;
 use crate::tests::{answer_actions, fake_server, read_action, serve_actions};
-use crate::{AmiMessage, Tenant};
+use crate::{AmiError, AmiMessage, Tenant};
 use tokio::io::AsyncWriteExt;
 
 fn message(text: &str) -> AmiMessage {
@@ -640,4 +640,51 @@ fn test_refresh_does_not_end_while_a_part_failed() {
     state.expect(Part::Phones, "last".to_string());
     state.complete(Part::Phones, &mut changes);
     assert_eq!(changes, [Change::Ready, Change::Ready]);
+}
+
+#[test]
+fn test_answer_shows_a_new_call_with_the_id_of_an_ended_one() {
+    let mut state = asked(&[Part::Channels]);
+    let hangup = "Hangup|Channel: PJSIP/1-01|Uniqueid: mine";
+    let shown = "CoreShowChannel|Channel: PJSIP/1-02|Uniqueid: mine|BridgeId: b";
+    // It ended after the question, so the answer is from before it.
+    apply(&mut state, &[hangup, shown]);
+    assert!(state.channel("mine").is_none());
+    // It ended before the question, and the event of the new call was lost.
+    state.lose(&mut VecDeque::new());
+    state.expect(Part::Channels, "next".to_string());
+    apply(&mut state, &[shown]);
+    assert!(state.channel("mine").is_some());
+    // Ended and used again after the question.
+    let new = "Newchannel|Channel: PJSIP/1-02|Uniqueid: mine";
+    apply(&mut state, &[hangup, new, shown]);
+    let bridge = &state.channel("mine").unwrap().bridge_uniqueid;
+    assert_eq!(bridge.as_deref(), Some("b"));
+}
+
+#[tokio::test]
+async fn test_part_can_be_added_later() {
+    let mut live = Live::new(Manager::new(), tokio_stream::pending::<Update>()).queues();
+    live.ask_at = None;
+    assert!(live.phones().ask_at.is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_slow_reader_does_not_lose_the_answer() {
+    let mut live = Live::new(Manager::new(), tokio_stream::pending::<Update>()).queues();
+    live.ask_at = None;
+    live.state.expect(Part::Queues, "id".to_string());
+    let late = || {
+        let error = SendError::NoResponse(AmiError::Timeout);
+        Ok((Part::Queues, "id".to_string(), error))
+    };
+    // The application took long with each change, and there is more to read.
+    let entry = message("Event: QueueParams|ActionID: id|Queue: a");
+    live.read(Update::Message(entry));
+    live.read_answer(late());
+    assert!(live.state.expects(Part::Queues, "id") && live.answers.len() == 1);
+    // Nothing else arrived until the next time.
+    let answer = live.answers.join_next().await.unwrap();
+    live.read_answer(answer);
+    assert!(!live.state.expects(Part::Queues, "id") && live.ask_at.is_some());
 }

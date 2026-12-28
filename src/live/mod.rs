@@ -96,7 +96,7 @@ use uuid::Uuid;
 /// answers are events too, so a slow reader could lose even more.
 const PAUSE: Duration = Duration::from_secs(5);
 
-/// How long a list can take to arrive, after the server accepts to send it.
+/// How long to wait for a list, while nothing of it arrives.
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long to wait before asking for what the server refused, for example because the module
@@ -157,7 +157,8 @@ pub enum Change {
     },
     /// The server does not give this part, for example because the user has no permission or
     /// a module is not loaded. The state is not ready without it, unless it was known: see
-    /// [`State::is_known`] for the other parts. It is asked again from time to time, and this only comes again with another message.
+    /// [`State::is_known`] for the other parts. It is asked again from time to time, and this only comes again with another message or
+    /// after a loss.
     #[non_exhaustive]
     Refused {
         /// What it refused.
@@ -203,7 +204,7 @@ impl<S: Stream<Item = Update> + Unpin> Live<S> {
             updates,
             state: State::default(),
             answers: JoinSet::new(),
-            ask_at: Some(Instant::now()),
+            ask_at: None,
             asked_at: None,
             changes: VecDeque::new(),
         }
@@ -235,6 +236,7 @@ impl<S: Stream<Item = Update> + Unpin> Live<S> {
 
     fn with(mut self, part: Part) -> Self {
         self.state.keep(part);
+        self.ask_at = Some(Instant::now());
         self
     }
 
@@ -292,7 +294,6 @@ impl<S: Stream<Item = Update> + Unpin> Live<S> {
             }
             Update::Disconnected { .. } => {
                 self.state.lose(&mut self.changes);
-                self.state.forget_ended();
                 self.ask_at = None;
             }
             Update::GaveUp { reason } => self.changes.push_back(Change::GaveUp { reason }),
@@ -317,14 +318,10 @@ impl<S: Stream<Item = Update> + Unpin> Live<S> {
             let manager = self.manager.clone();
             // In another task, to not stop reading. The list arrives in the updates.
             self.answers.spawn(async move {
-                let error = match manager.ask(&request).await {
-                    Ok(_) => {
-                        tokio::time::sleep(TIMEOUT).await;
-                        SendError::NoResponse(AmiError::Timeout)
-                    }
-                    Err(error) => error,
-                };
-                (part, id, error)
+                match manager.ask(&request).await {
+                    Ok(_) => no_answer(part, id).await,
+                    Err(error) => (part, id, error),
+                }
             });
         }
     }
@@ -339,6 +336,10 @@ impl<S: Stream<Item = Update> + Unpin> Live<S> {
             return;
         }
         match error {
+            // The application may be slow to read it.
+            SendError::NoResponse(AmiError::Timeout) if self.state.advances(part) => {
+                self.answers.spawn(no_answer(part, id));
+            }
             SendError::Refused(response) => {
                 let message = response.message.unwrap_or_default();
                 if part == Part::Phones && is_empty_list(&message) {
@@ -357,4 +358,9 @@ impl<S: Stream<Item = Update> + Unpin> Live<S> {
             }
         }
     }
+}
+
+async fn no_answer(part: Part, id: String) -> (Part, String, SendError) {
+    tokio::time::sleep(TIMEOUT).await;
+    (part, id, SendError::NoResponse(AmiError::Timeout))
 }
