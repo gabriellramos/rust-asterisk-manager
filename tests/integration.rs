@@ -2066,8 +2066,8 @@ mod actions {
             .send(call.channel_id(id).wait_for_answer())
             .await
             .unwrap();
-        // The comma is part of the name, instead of the start of the options.
-        let file = &format!("/tmp/{id},b.wav");
+        // All of it is the name, instead of the start of the options.
+        let file = &format!("/tmp/{id},b(c[d.wav");
         let recording = manager.send(MixMonitor::new(id, file)).await.unwrap();
         let recording = MixMonitor::id(&recording).unwrap();
         assert_eq!(variable(&manager, id, "MIXMONITOR_FILENAME").await, *file);
@@ -2639,7 +2639,7 @@ mod typed_events {
         assert_eq!(queue.service_level, Some(Duration::from_secs(60)));
         assert_eq!(queue.service_level_performance.unwrap().value(), 0.0);
         let member = member.unwrap();
-        assert_eq!(member.interface, "Local/ringing@ami-test/n");
+        assert_eq!(member.interface, "Local/ringing@ami-test");
         assert_eq!(member.member_name.as_deref(), Some("Ana"));
         assert_eq!((member.penalty, member.paused), (Some(2), Some(false)));
         assert_eq!(member.membership.as_deref(), Some("static"));

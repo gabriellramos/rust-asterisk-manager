@@ -20,6 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 -   Reading events needs fewer allocations, and takes less time. See `PERFORMANCE.md` in the repository. ([#73](https://github.com/gabriellramos/rust-asterisk-manager/issues/73))
 
+### Fixed
+
+-   An action with a NUL character in a header is refused, like one with a line break. The server cuts the value there, so the action could apply to something else. ([#81](https://github.com/gabriellramos/rust-asterisk-manager/issues/81))
+
 ## [2.4.0] - 2026-12-27
 
 ### Added

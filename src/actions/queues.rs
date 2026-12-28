@@ -101,8 +101,11 @@ impl QueueMemberRingInUse {
 }
 
 action! {
-    /// Sets the statistics to zero: the completed and the abandoned calls, and the
-    /// average times. They cannot be recovered.
+    /// Sets the statistics to zero: the completed and the abandoned calls, the average
+    /// times, and the calls of each member. They cannot be recovered.
+    ///
+    /// It also ends the wrap-up time of the members, and the server forgets that they
+    /// are in a call of the queue.
     QueueReset
 }
 

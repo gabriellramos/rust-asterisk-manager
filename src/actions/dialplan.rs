@@ -82,7 +82,10 @@ action! {
 }
 
 impl DialplanExtensionAdd {
-    /// Creates the context if it does not exist. The first step has the priority 1.
+    /// Creates the context if it does not exist. The first step has the priority 1, and
+    /// 0 is refused. An extension such as `100/200` is only for the caller 200.
+    ///
+    /// The server refuses a step that exists, unless you use [`replace`](Self::replace).
     pub fn new(
         context: impl Into<String>,
         extension: impl Into<String>,
@@ -90,12 +93,16 @@ impl DialplanExtensionAdd {
         application: impl Into<String>,
         data: impl Into<String>,
     ) -> Self {
-        Self::action()
+        let mut add = Self::action()
             .with_required("Context", context)
             .with_required("Extension", extension)
             .with("Priority", priority.min(i32::MAX as u32).to_string())
             .with_required("Application", application)
-            .with("ApplicationData", data)
+            .with("ApplicationData", data);
+        if priority == 0 {
+            add.0.refuse("priority is 0".to_string());
+        }
+        add
     }
 
     /// Makes the extension have the state of a device, such as `PJSIP/100`.
@@ -111,7 +118,7 @@ impl DialplanExtensionAdd {
             .with_required("Application", device)
     }
 
-    /// Replaces the step, if it exists. Otherwise the server refuses it.
+    /// Replaces the step if it exists, instead of being refused.
     pub fn replace(self) -> Self {
         self.with("Replace", "yes")
     }

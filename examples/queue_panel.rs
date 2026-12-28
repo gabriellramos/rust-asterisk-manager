@@ -6,7 +6,9 @@
 //! ```
 //!
 //! It asks for the whole state only after a connection, or when it lost events. The
-//! events keep it correct after that, so it does not have to ask every few seconds.
+//! events keep it correct after that, so it does not have to ask every few seconds. The
+//! exception is `QueueChangePriorityCaller`, which has no event: an application that
+//! sends it has to ask for the queue again.
 //!
 //! The user needs the `agent` class in the `read` option of `manager.conf`.
 
@@ -91,8 +93,11 @@ impl Panel {
         true
     }
 
-    fn enter(&mut self, queue: String, position: Option<u32>, caller: Caller) {
+    fn enter(&mut self, queue: String, position: Option<u32>, mut caller: Caller) {
         let callers = &mut self.queues.entry(queue).or_default().callers;
+        if let Some(known) = callers.iter().find(|c| c.uniqueid == caller.uniqueid) {
+            caller.since = caller.since.min(known.since);
+        }
         callers.retain(|other| other.uniqueid != caller.uniqueid);
         let index = position.map_or(callers.len(), |position| position as usize);
         callers.insert(index.saturating_sub(1).min(callers.len()), caller);
@@ -122,7 +127,6 @@ fn state(member: &QueueMember) -> String {
         return format!("paused ({reason})");
     }
     let state = match member.status {
-        _ if member.in_call == Some(true) => "in a call of the queue",
         Some(1) => "available",
         Some(2 | 3 | 7) => "busy",
         Some(4 | 5) => "unavailable",

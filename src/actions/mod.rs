@@ -41,7 +41,7 @@ fn is_empty(value: &str) -> bool {
 fn escape(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
     for c in value.chars() {
-        if matches!(c, '\\' | '"' | ',') {
+        if matches!(c, '\\' | '"' | ',' | '(' | ')' | '[' | ']') {
             escaped.push('\\');
         }
         escaped.push(c);
@@ -165,7 +165,11 @@ impl Originate {
         let spied = spied.as_ref();
         let mut call = Self::to_application(supervisor, "ChanSpy", mode.arguments(spied));
         // Without a channel, or with this name, the supervisor would hear every call.
-        if is_empty(spied) || spied.trim().eq_ignore_ascii_case("all") {
+        if is_empty(spied)
+            || spied
+                .trim_matches(|c: char| c <= ' ')
+                .eq_ignore_ascii_case("all")
+        {
             call.0
                 .refuse("channel to spy on is empty or 'all'".to_string());
         }
@@ -692,7 +696,7 @@ mod tests {
         // It cannot add options.
         assert_eq!(data("1.1,B", SpyMode::Listen), r"1.1\,B,uqE");
         // These would be every call.
-        for spied in ["", " ", "all", "ALL ", "\u{1}"] {
+        for spied in ["", " ", "all", "ALL ", "all\u{1}", "\u{1}", "all\0", "\0x"] {
             let call = Originate::to_spy("PJSIP/9", spied, SpyMode::Listen);
             assert!(ActionRequest::from(call).serialize().is_err(), "{spied:?}");
         }
@@ -708,6 +712,9 @@ mod tests {
             "Options: i(MIXMONITOR_ID)",
         ];
         assert_eq!(headers(record("a.wav,,touch /tmp/x")), expected);
+        // An open one would hide the options that follow.
+        let grouped = headers(record("a(b[c.wav"));
+        assert!(grouped.contains(&r"File: a\(b\[c.wav".to_string()));
         let options = |action: MixMonitor| headers(action).pop().unwrap();
         let both = "Options: i(MIXMONITOR_ID)ab";
         assert_eq!(options(record("a").append().only_bridged()), both);
@@ -803,5 +810,18 @@ mod tests {
             lines(ExtensionStateList::new().into()),
             "Action: ExtensionStateList"
         );
+    }
+
+    #[test]
+    fn test_value_that_the_server_would_cut_is_refused() {
+        // It reads up to the NUL, so this would be every queue.
+        let reset = ActionRequest::from(QueueReset::of_queue("\0x"));
+        assert!(reset.serialize().is_err());
+        assert!(ActionRequest::new("Ping")
+            .header("A\0", "")
+            .serialize()
+            .is_err());
+        let first = DialplanExtensionAdd::new("a", "1", 0, "NoOp", "");
+        assert!(ActionRequest::from(first).serialize().is_err());
     }
 }

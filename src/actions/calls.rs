@@ -55,7 +55,7 @@ impl MixMonitor {
         self.option('a')
     }
 
-    /// Only records while the channel is in a bridge, and not the music on hold.
+    /// Only records while the channel is in a bridge.
     pub fn only_bridged(self) -> Self {
         self.option('b')
     }
@@ -82,12 +82,13 @@ impl MixMonitor {
 }
 
 action! {
-    /// Stops the recordings of a channel.
+    /// Stops a recording of a channel.
     StopMixMonitor
 }
 
 impl StopMixMonitor {
-    /// Stops the ones of the channel with this name or unique ID.
+    /// Stops one recording of the channel with this name or unique ID. If it has more,
+    /// choose with [`recording`](Self::recording).
     pub fn new(channel: impl Into<String>) -> Self {
         Self::action().with_required("Channel", channel)
     }
