@@ -9,7 +9,7 @@ readme = "README.md"
 repository = "https://github.com/gabriellramos/rust-asterisk-manager"
 license = "MIT"
 # Only for who develops the crate.
-exclude = [".claude", "AGENTS.md", "CLAUDE.md", "REVIEW.md"]
+exclude = [".claude", "AGENTS.md", "CLAUDE.md", "PERFORMANCE.md", "REVIEW.md"]
 keywords = ["asterisk", "ami", "voip", "manager", "async"]
 categories = ["network-programming", "api-bindings", "asynchronous"]
 
@@ -46,3 +46,7 @@ all-features = true
 [lints.rust]
 # Set by `cargo fuzz`.
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+
+[[bench]]
+name = "throughput"
+harness = false
