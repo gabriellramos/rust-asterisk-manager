@@ -16,7 +16,7 @@ use asterisk_manager::resilient::{
 };
 use asterisk_manager::{
     ActionRequest, AmiAction, AmiError, AmiEvent, AmiMessage, AmiResponse, EventFilter, Manager,
-    ManagerOptions, SendError, Update,
+    ManagerOptions, SendError, Tenant, Update,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -526,7 +526,15 @@ async fn pjsip_show_endpoints_lists_every_endpoint() {
     endpoints.sort_unstable();
     assert_eq!(
         endpoints,
-        ["sipp-answer", "sipp-busy", "sipp-call", "sipp-register"]
+        [
+            "acme-100",
+            "beta-100",
+            "shared-line",
+            "sipp-answer",
+            "sipp-busy",
+            "sipp-call",
+            "sipp-register"
+        ]
     );
 }
 
@@ -2226,6 +2234,143 @@ mod actions {
             _ => None,
         });
         assert!(hints.await.contains(&"PJSIP/sipp-answer".to_string()));
+    }
+}
+
+/// Two customers in the same server: `acme` and `beta`. See `acme-100` in pjsip.conf.
+mod tenants {
+    use super::*;
+    use asterisk_manager::actions::*;
+    use asterisk_manager::events::{Channel, Event};
+
+    #[tokio::test]
+    #[ignore = "needs an Asterisk server"]
+    async fn filter_has_the_calls_the_queue_and_the_pauses_of_one_customer() {
+        let acme = Tenant::new("acme");
+        let mut manager = Manager::new().with_event_filter(acme.filter());
+        let mut updates = manager.messages_stream().await;
+        manager.connect_and_login(options()).await.unwrap();
+        for tenant in ["beta", "acme"] {
+            let tenant = Tenant::new(tenant);
+            let name = |end: &str| format!("{}-{end}", tenant.id());
+            let agent = format!("PJSIP/{}", name("100"));
+            let call = Originate::to_application(&agent, "Wait", "1");
+            manager.send(call).await.unwrap();
+            let pause = QueuePause::pause(&agent).queue(name("sales"));
+            manager.send(tenant.restrict(pause)).await.unwrap();
+            let resume = QueuePause::unpause(&agent).queue(name("sales"));
+            manager.send(tenant.restrict(resume)).await.unwrap();
+        }
+        let mut names = Vec::new();
+        wait_for_message(&mut updates, |message| {
+            assert_eq!(acme.owns(message), Some(true), "{message:?}");
+            assert_ne!(Tenant::new("beta").owns(message), Some(true), "{message:?}");
+            names.push(message.name().to_string());
+            let has = |name: &str| names.iter().any(|seen| seen == name);
+            let last = ["Newchannel", "Hangup", "QueueMemberPause"];
+            last.into_iter().all(has).then_some(())
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs an Asterisk server"]
+    async fn filter_has_the_registrations_of_one_customer() {
+        // The phone that registers has no `tenantid`, so this is by its name.
+        let customer = Tenant::new("customer").prefix("sipp-reg");
+        let mut manager = Manager::new().with_event_filter(customer.filter());
+        let mut updates = manager.messages_stream().await;
+        manager.connect_and_login(options()).await.unwrap();
+        let mut names = Vec::new();
+        wait_for_message(&mut updates, |message| {
+            assert_eq!(customer.owns(message), Some(true), "{message:?}");
+            names.push(message.name().to_string());
+            let has = |name: &str| names.iter().any(|seen| seen == name);
+            ["ContactStatus", "PeerStatus"]
+                .into_iter()
+                .all(has)
+                .then_some(())
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs an Asterisk server"]
+    async fn action_on_another_customer_does_not_reach_the_server() {
+        let manager = connect().await;
+        let acme = Tenant::new("acme");
+        let status = QueueStatus::new();
+        let listed = manager.list(acme.restrict(status.clone().queue("acme-sales")));
+        assert!(!listed.await.unwrap().is_empty());
+        for action in [status.clone(), status.queue("beta-sales")] {
+            let refused = manager.list(acme.restrict(action)).await;
+            let is_refused = matches!(
+                refused,
+                Err(SendError::NotSent(AmiError::SerializeError(_)))
+            );
+            assert!(is_refused, "{refused:?}");
+        }
+    }
+
+    /// The channel as it is when it ends.
+    async fn ended(
+        updates: &mut (impl Stream<Item = Update> + Unpin),
+        select: impl Fn(&Channel) -> bool,
+    ) -> Channel {
+        wait_for_message(updates, |message| match message.into() {
+            Event::Hangup(event) if select(&event.channel) => Some(event.channel),
+            _ => None,
+        })
+        .await
+    }
+
+    /// The rules of the server that the documentation of `Tenant` relies on.
+    #[tokio::test]
+    #[ignore = "needs an Asterisk server"]
+    async fn tenant_goes_to_the_local_channels_and_not_to_a_shared_line() {
+        let manager = connect().await;
+        for (extension, called, expected) in [
+            ("local", "Local/answer@acme-internal-", Some("acme")),
+            ("line", "PJSIP/shared-line-", None),
+        ] {
+            let mut updates = manager.messages_stream().await;
+            let id = &unique_id();
+            let channel = format!("Local/{extension}@acme-internal/n");
+            let call = Originate::to_application(channel, "Wait", "1").channel_id(id);
+            manager.send(call).await.unwrap();
+            let ours = |channel: &Channel| channel.linkedid.as_ref() == Some(id);
+            let is_called = |channel: &Channel| {
+                let name = channel.name.as_str();
+                ours(channel) && name.starts_with(called)
+            };
+            let channel = ended(&mut updates, is_called).await;
+            assert_eq!(channel.tenant_id.as_deref(), expected, "{channel:?}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs an Asterisk server"]
+    async fn joined_channels_keep_their_tenants() {
+        let manager = connect().await;
+        let mut updates = manager.messages_stream().await;
+        // The first one has it from the endpoint, and the other one from the action.
+        let ids = [unique_id(), unique_id()];
+        let calls = ["PJSIP/acme-100", "PJSIP/shared-line"]
+            .map(|phone| Originate::to_application(phone, "Wait", "20").wait_for_answer());
+        let [first, second] = calls;
+        manager.send(first.channel_id(&ids[0])).await.unwrap();
+        let second = second.channel_id(&ids[1]).tenant("beta");
+        manager.send(second).await.unwrap();
+        let join = ActionRequest::new("Bridge").header("Channel1", &ids[0]);
+        manager
+            .send(join.header("Channel2", &ids[1]))
+            .await
+            .unwrap();
+        manager.send(Hangup::new(&ids[1])).await.unwrap();
+
+        let channel = ended(&mut updates, |channel| channel.uniqueid == ids[1]).await;
+        assert_eq!(channel.linkedid.as_ref(), Some(&ids[0]));
+        assert_eq!(channel.tenant_id.as_deref(), Some("beta"));
     }
 }
 

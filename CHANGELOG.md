@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 -   Types in `actions` for the calls: `CoreShowChannels`, `MixMonitor` and `StopMixMonitor`, and `Originate::to_spy` for a supervisor to hear, whisper or join a call. ([#81](https://github.com/gabriellramos/rust-asterisk-manager/issues/81))
 -   Types in `actions` for the dialplan: `DialplanReload`, `Reload`, `ShowDialPlan`, `DialplanExtensionAdd`, `DialplanExtensionRemove`, `ExtensionState` and `ExtensionStateList`. ([#81](https://github.com/gabriellramos/rust-asterisk-manager/issues/81))
 -   Filters by what an event has, and not only by its name: `EventFilter::queues`, `every_queue`, `tenants` and `with_value`. `or` adds the events of another filter, and `without` takes names away. ([#82](https://github.com/gabriellramos/rust-asterisk-manager/issues/82))
+-   `Tenant`, for the customers that share a server. It tells whether an event is of one of them, filters its events, and refuses an action on something of another one. `Originate::tenant` sets the tenant of a call. All of it is optional. ([#85](https://github.com/gabriellramos/rust-asterisk-manager/issues/85))
 
 ### Changed
 

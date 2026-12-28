@@ -443,6 +443,25 @@ The tenant is the `tenantid` of the PJSIP endpoint, or `CHANNEL(tenantid)` in th
 
 The user in `manager.conf` needs the `system` class in its `write` option for all of them but `none`. Otherwise the connection fails with the response of the server. See the documentation of `EventFilter` for other details, such as how it combines with the `eventfilter` option.
 
+### Customers that Share a Server
+
+Optional, for several customers in one Asterisk server. `Tenant` tells them apart by the `tenantid` of the channels, and by a prefix in the names of the endpoints, queues and contexts:
+
+```rust,ignore
+let acme = Tenant::new("acme"); // PJSIP/acme-100, acme-sales, acme-internal
+
+// Its calls, queues, registrations and pauses
+let builder = ResilientBuilder::new(options).event_filter(acme.filter());
+
+// Or all the events in one connection, and whose each one is
+if acme.owns(&message) == Some(true) { /* ... */ }
+
+// Refused before it is sent, if it is of another customer
+manager.send(acme.restrict(QueuePause::pause("PJSIP/acme-100").queue("acme-sales"))).await?;
+```
+
+It avoids mistakes, but is not a security limit. See the documentation of `Tenant` for the configuration that the server needs.
+
 ## 🔌 Reconnection Strategy
 
 ### Traditional Approach

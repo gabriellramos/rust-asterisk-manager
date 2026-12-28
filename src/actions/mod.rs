@@ -217,6 +217,15 @@ impl Originate {
         self
     }
 
+    /// Sets the tenant of the channel, for a server that several customers share.
+    ///
+    /// The first events, such as `Newchannel`, and the `OriginateResponse` still do not have
+    /// it. A PJSIP endpoint can have its own, in the `tenantid` option, which they do have.
+    /// The server needs the module `func_channel`, and Asterisk 20.10, 21.5 or 22.
+    pub fn tenant(self, id: impl AsRef<str>) -> Self {
+        self.variable("CHANNEL(tenantid)", id)
+    }
+
     /// How long the channel rings: 30 seconds by default.
     pub fn ring_timeout(self, timeout: Duration) -> Self {
         let milliseconds = timeout.as_millis().min(i32::MAX as u128);
