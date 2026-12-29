@@ -137,7 +137,7 @@ fn steps(call: &Call) -> Vec<String> {
             Activity::Hold { .. } => "hold".to_string(),
             Activity::Recording { .. } => "recording".to_string(),
         };
-        format!("{} {activity} {took}", step.channel)
+        format!("{} {activity} {took}", step.uniqueid)
     };
     call.steps.iter().map(step).collect()
 }
@@ -1084,4 +1084,14 @@ async fn test_caller_that_waited_for_the_login_is_not_joined_to_the_next_one() {
     assert_eq!(calls.end().await.id, "9.1");
     calls.read(&["Unhold|C 9.2<9.0", "Unhold|C 9.0"]);
     assert_eq!(calls.tracer.calls().count(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_channel_alone_in_a_bridge_does_not_talk() {
+    let mut calls = Calls::new();
+    let shown = "CoreShowChannel|C 1.1|BridgeId: b";
+    // The second one is after a `refresh`.
+    calls.read(&["Newchannel|C 1.1", shown, shown]);
+    calls.read(&["BridgeLeave|C 1.1|BridgeUniqueid: b", "Hangup|C 1.1"]);
+    assert_eq!(steps(&calls.end().await), [""; 0]);
 }

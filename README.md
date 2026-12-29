@@ -50,7 +50,7 @@ Add `asterisk-manager` to your `Cargo.toml`.
 
 ```toml
 [dependencies]
-asterisk-manager = "2.5.0" # Or the latest version
+asterisk-manager = "2.6.0" # Or the latest version
 tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
 ```
@@ -59,7 +59,7 @@ To enable automatic API documentation support for frameworks like Actix-web or A
 
 ```toml
 [dependencies]
-asterisk-manager = { version = "2.5.0", features = ["docs"] }
+asterisk-manager = { version = "2.6.0", features = ["docs"] }
 ```
 
 ### 2. Usage Example
@@ -122,6 +122,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | Send a common action | `Manager::send` with a type of `actions`, such as `Originate` |
 | Send any other action | `Manager::send` with an `ActionRequest` |
 | Read events of queues, calls, bridges and transfers | `events::Event::from(&message)` |
+| Know the queues, the channels, the phones and the trunks at any time | `live::Live` |
+| Follow each call through menus, queues, trunks and transfers | `live::Live::calls` |
+| Read the records of the calls | `events::Event::Cdr` and `events::Event::CEL` |
 | Read any event, with every header | `AmiMessage`, from a stream of messages |
 
 `send_action`, `AmiAction`, `AmiEvent`, `all_events_stream` and `infinite_events_stream` came first and keep working. For new code, prefer the ones above: they have repeated headers, tell a refused action from a lost one, and report lost events.
@@ -135,7 +138,7 @@ The `Manager` struct is the main entry point. You first create an empty `Manager
 AMI sends the password and everything else in plain text. If the connection leaves a trusted network, turn on `tlsenable` in `manager.conf`, and use the `tls` feature:
 
 ```toml
-asterisk-manager = { version = "2.5.0", features = ["tls"] }
+asterisk-manager = { version = "2.6.0", features = ["tls"] }
 ```
 
 ```rust,ignore
@@ -228,7 +231,7 @@ This feature is available starting from version `2.0.0`.
 
 To enable it, add the `docs` feature in your `Cargo.toml`:
 ```toml
-asterisk-manager = { version = "2.5.0", features = ["docs"] }
+asterisk-manager = { version = "2.6.0", features = ["docs"] }
 ```
 With this feature enabled, `AmiResponse`, `AmiAction`, `AmiEvent` with its data, and `AmiMessage` implement `utoipa::ToSchema`. You can then reference them directly in your Actix-web or Axum controller documentation.
 

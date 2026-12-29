@@ -162,16 +162,16 @@ impl Tracer {
     pub(super) fn hurry(&mut self) {
         let now = Instant::now();
         let calls = &mut self.calls;
-        self.to_finish.retain_mut(|(at, id)| {
-            let tracked = calls.get_mut(id);
-            let tracked = tracked.filter(|tracked| tracked.finish_at == Some(*at));
-            // Otherwise, the call went on.
-            let is_over = tracked
-                .map(|tracked| tracked.finish_at = Some(now))
-                .is_some();
-            *at = now;
-            is_over
-        });
+        self.to_finish
+            .retain_mut(|(at, id)| match calls.get_mut(id) {
+                Some(tracked) if tracked.finish_at == Some(*at) => {
+                    tracked.finish_at = Some(now);
+                    *at = now;
+                    true
+                }
+                // The call went on.
+                _ => false,
+            });
     }
 
     /// When to call [`finish`](Self::finish).
@@ -207,7 +207,11 @@ impl Tracer {
         }
         // The end of a talk may not have come.
         for step in &tracked.call.steps {
-            if let Activity::Talk { bridge, .. } = &step.activity {
+            if let Activity::Talk {
+                bridge_uniqueid: bridge,
+                ..
+            } = &step.activity
+            {
                 if let Some(inside) = self.bridges.get_mut(bridge) {
                     inside.retain(|uniqueid| tracked.call.channel(uniqueid).is_none());
                     if inside.is_empty() {
@@ -443,8 +447,9 @@ impl Tracer {
             tracked.is_login = true;
             None
         });
-        // Its `linkedid` is shared from now on.
-        self.change(channel, at, |_, _| None).or(id)
+        // Its `linkedid` is shared from now on, and this keeps it.
+        self.find(channel, at);
+        id
     }
 
     /// Joins two calls to the one that started before. Returns its ID.
@@ -518,14 +523,15 @@ impl Tracer {
         // It does not say the type of the bridge. The channels of one call talk, but the ones of
         // others may only be parked in the same place.
         let call_of = &self.call_of;
-        let talks = inside.iter().any(|other| call_of.get(other) == Some(&call));
-        let others = inside.clone();
-        push_new(inside, &show.channel.uniqueid);
+        let uniqueid = &show.channel.uniqueid;
+        let mut others = inside.iter().filter(|other| *other != uniqueid);
+        let talks = others.any(|other| call_of.get(other) == Some(&call));
+        push_new(inside, uniqueid);
         if !talks {
             return id;
         }
         let tracked = self.calls.get_mut(&call)?;
-        for other in others.iter().chain([&show.channel.uniqueid]) {
+        for other in inside.iter() {
             if call_of.get(other) == Some(&call) {
                 tracked.talk(bridge, other, at);
             }
@@ -658,7 +664,7 @@ impl Tracer {
         is_it: impl Fn(&Activity) -> bool,
     ) -> Option<String> {
         self.change(channel, at, |tracked, uniqueid| {
-            let is_it = |step: &Step| step.channel == uniqueid && is_it(&step.activity);
+            let is_it = |step: &Step| step.uniqueid == uniqueid && is_it(&step.activity);
             tracked.open(is_it)?.ended = Some(at);
             Some(())
         })
@@ -820,7 +826,7 @@ impl Tracked {
     /// Both calls have the same talk, if the server said late that they are one.
     fn add_joined(&mut self, step: Step) {
         if let Activity::Talk {
-            bridge,
+            bridge_uniqueid: bridge,
             participants,
         } = &step.activity
         {
@@ -852,7 +858,7 @@ impl Tracked {
         self.call.steps.push(Step {
             started: at,
             ended: None,
-            channel: channel.to_string(),
+            uniqueid: channel.to_string(),
             activity,
         });
         if self.call.steps.len() > LIMIT {
@@ -932,7 +938,7 @@ impl Tracked {
             return self.start(
                 channel,
                 Activity::Talk {
-                    bridge,
+                    bridge_uniqueid: bridge,
                     participants,
                 },
                 at,
@@ -976,7 +982,7 @@ impl Tracked {
             .filter(|step| step.ended.is_none())
         {
             if let Activity::Talk {
-                bridge,
+                bridge_uniqueid: bridge,
                 participants,
             } = &mut step.activity
             {
@@ -1005,7 +1011,7 @@ impl Tracked {
         for step in steps.filter(|step| step.ended.is_none()) {
             match &step.activity {
                 Activity::Talk {
-                    bridge,
+                    bridge_uniqueid: bridge,
                     participants,
                 } => {
                     if participants.iter().any(|inside| inside.uniqueid == channel) {
@@ -1013,7 +1019,7 @@ impl Tracked {
                     }
                 }
                 Activity::Ring { to, .. } if to == channel => step.ended = Some(at),
-                _ if step.channel == channel => step.ended = Some(at),
+                _ if step.uniqueid == channel => step.ended = Some(at),
                 _ => {}
             }
         }
@@ -1022,8 +1028,9 @@ impl Tracked {
 
     fn last_queue(&mut self, channel: &str) -> Option<&mut Step> {
         let mut steps = self.call.steps.iter_mut().rev();
-        steps
-            .find(|step| step.channel == channel && matches!(step.activity, Activity::Queue { .. }))
+        steps.find(|step| {
+            step.uniqueid == channel && matches!(step.activity, Activity::Queue { .. })
+        })
     }
 
     /// The first outcome is the one that counts.
@@ -1048,9 +1055,15 @@ impl Tracked {
         let (here, extension) = (channel.context.as_ref()?, channel.extension.as_ref()?);
         let mut changed = None;
 
-        let mut steps = self.call.steps.iter_mut().rev();
-        let menu = steps.find(|step| step.is_menu_of(uniqueid));
-        if let Some(menu) = menu.filter(|_| self.choosing.contains(uniqueid)) {
+        // Most channels are in none, and a long call has many steps.
+        let menu = match self.choosing.contains(uniqueid) {
+            true => {
+                let mut steps = self.call.steps.iter_mut().rev();
+                steps.find(|step| step.is_menu_of(uniqueid))
+            }
+            false => None,
+        };
+        if let Some(menu) = menu {
             let Activity::Menu {
                 context,
                 extension: from,

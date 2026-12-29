@@ -1,4 +1,5 @@
-//! The state of the queues, the channels and the phones, kept from the events.
+//! The state of the queues, the channels, the calls, the phones and the trunks, kept from the
+//! events.
 //!
 //! [`Live`] reads the updates of a connection. It asks the server for the state after each
 //! connection, and when it loses events, and tells what changes.
@@ -244,8 +245,8 @@ pub enum Change {
 
 /// Keeps a [`State`] from the updates of a connection. See the [module](self).
 ///
-/// Choose at least one part: [`queues`](Self::queues), [`channels`](Self::channels) or
-/// [`phones`](Self::phones).
+/// Choose at least one part: [`queues`](Self::queues), [`channels`](Self::channels),
+/// [`calls`](Self::calls), [`phones`](Self::phones) or [`registrations`](Self::registrations).
 #[must_use = "it only works while you call `next`"]
 pub struct Live<S> {
     manager: Manager,
@@ -267,7 +268,8 @@ impl<S: Stream<Item = Update> + Unpin> Live<S> {
     /// With others, the answers never arrive.
     ///
     /// It keeps nothing until it is told what: see [`queues`](Self::queues),
-    /// [`channels`](Self::channels) and [`phones`](Self::phones).
+    /// [`channels`](Self::channels), [`calls`](Self::calls), [`phones`](Self::phones) and
+    /// [`registrations`](Self::registrations).
     pub fn new(manager: Manager, updates: S) -> Self {
         Self {
             manager,
