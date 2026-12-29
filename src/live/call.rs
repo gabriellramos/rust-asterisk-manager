@@ -92,8 +92,8 @@ pub struct Step {
     pub started: SystemTime,
     /// When it ended. `None` if it goes on, or if it is not known.
     pub ended: Option<SystemTime>,
-    /// The `uniqueid` of the channel that does it.
-    pub channel: String,
+    /// The unique ID of the channel that does it. See [`Call::channel`].
+    pub uniqueid: String,
     /// What it does.
     pub activity: Activity,
 }
@@ -142,8 +142,8 @@ pub enum Activity {
     /// Is connected to other channels.
     #[non_exhaustive]
     Talk {
-        /// The ID of the bridge.
-        bridge: String,
+        /// The unique ID of the bridge.
+        bridge_uniqueid: String,
         /// The channels of this call that were in it. The ones of other calls, as in a
         /// conference, are not here.
         participants: Vec<Participant>,
@@ -310,11 +310,11 @@ impl Step {
     }
 
     pub(super) fn is_talk_of(&self, of: &str) -> bool {
-        matches!(&self.activity, Activity::Talk { bridge, .. } if bridge == of)
+        matches!(&self.activity, Activity::Talk { bridge_uniqueid, .. } if bridge_uniqueid == of)
     }
 
     pub(super) fn is_menu_of(&self, channel: &str) -> bool {
-        self.channel == channel && matches!(self.activity, Activity::Menu { .. })
+        self.uniqueid == channel && matches!(self.activity, Activity::Menu { .. })
     }
 
     /// The first status is the one that counts: an agent that did not answer in time also gets

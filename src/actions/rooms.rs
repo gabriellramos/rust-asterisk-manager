@@ -254,7 +254,7 @@ impl Park {
     fn with_one(mut self, header: &str, value: String, separators: &[char]) -> Self {
         if value.contains(separators) {
             self.0
-                .refuse(format!("header '{header}' has ',', '&' or '$'"));
+                .refuse(format!("header '{header}' has one of {separators:?}"));
         }
         self.with_required(header, value)
     }

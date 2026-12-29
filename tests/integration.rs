@@ -3210,7 +3210,7 @@ mod calls {
         let mut lines = Vec::new();
         for step in &call.steps {
             let activity = match &step.activity {
-                Activity::Ring { to, .. } if *to == call.id && to == &step.channel => continue,
+                Activity::Ring { to, .. } if *to == call.id && to == &step.uniqueid => continue,
                 Activity::Ring {
                     to, queue, status, ..
                 } => {
@@ -3267,7 +3267,7 @@ mod calls {
                 Activity::Spied { by, .. } => format!("spied by {by}"),
                 other => panic!("{other:?}"),
             };
-            lines.push(format!("{} {activity}", who(&step.channel)));
+            lines.push(format!("{} {activity}", who(&step.uniqueid)));
         }
         lines
     }

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.6.0] - 2026-12-29
+
 ### Added
 
 -   The `live` module, which keeps the state of the queues, the channels and the phones from the events. It asks the server for it after each connection and after a loss, and tells what changes. `Live::tenant` keeps only what is of one customer. ([#93](https://github.com/gabriellramos/rust-asterisk-manager/issues/93))
@@ -16,7 +18,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 -   Types for the events of the conferences, and the actions to list, mute, kick, lock and record them, such as `ConfbridgeMute`. ([#94](https://github.com/gabriellramos/rust-asterisk-manager/issues/94))
 -   Types for the events of the parked calls, and the actions `Park`, `ParkedCalls` and `Parkinglots`. ([#94](https://github.com/gabriellramos/rust-asterisk-manager/issues/94))
 -   `Live::registrations` keeps whether each PJSIP trunk is registered in its provider. Also the types `Event::Registry` and `Event::OutboundRegistrationDetail`, and the actions `PJSIPShowRegistrationsOutbound`, `PJSIPRegister` and `PJSIPUnregister`. ([#101](https://github.com/gabriellramos/rust-asterisk-manager/issues/101))
--   `Tenant::restrict` accepts the actions on a conference or on a parking lot of the customer. ([#94](https://github.com/gabriellramos/rust-asterisk-manager/issues/94))
+-   `Tenant::restrict` accepts the actions on a conference, a parking lot or the registration of a trunk of the customer. ([#94](https://github.com/gabriellramos/rust-asterisk-manager/issues/94), [#101](https://github.com/gabriellramos/rust-asterisk-manager/issues/101))
+
+### Changed
+
+-   The events of the new types were `Event::Other` before. If you find one of them by its name in `Other`, use its variant.
+-   `Tenant::owns` and `Tenant::filter` also use the names of the conferences and of the parking lots, so more events are of a customer. ([#94](https://github.com/gabriellramos/rust-asterisk-manager/issues/94))
 
 ### Fixed
 

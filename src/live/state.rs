@@ -211,7 +211,7 @@ struct Known {
     refused: Option<String>,
 }
 
-/// The queues, the channels and the phones, as the last events say. See
+/// The queues, the channels, the calls, the phones and the trunks, as the last events say. See
 /// [`Live`](super::Live).
 #[derive(Debug, Default)]
 pub struct State {
