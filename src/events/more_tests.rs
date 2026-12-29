@@ -718,7 +718,7 @@ fn test_user_event_has_the_fields_of_who_sent_it() {
             .collect::<Vec<_>>()
     };
     let of_call = format!(
-        "Privilege: user,all\n{}UserEvent: Ticket\nNumber: 7\nNote: a: b\nEmpty: \nnumber: 8\n",
+        "Privilege: user,all\n{}UserEvent: Ticket\nNumber: 7\n Note: a: b\nEmpty: \nnumber: 8\n",
         channel("", "1.1")
     );
     let event = parse!(UserEvent, of_call);
@@ -728,7 +728,7 @@ fn test_user_event_has_the_fields_of_who_sent_it() {
     );
     assert_eq!(
         (event.field("NUMBER"), event.field("Other")),
-        (Some("7"), None)
+        (Some("8"), None)
     );
 
     // The server sends back the `ActionID` of the action too.

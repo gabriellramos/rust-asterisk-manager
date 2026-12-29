@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+-   The documentation of `OriginateResponse::reason` said that 5 is busy. A busy PJSIP phone has 0, as one that does not exist: the cause of its `Hangup` tells them apart. ([#105](https://github.com/gabriellramos/rust-asterisk-manager/issues/105))
 -   The channel of an `events::UserEvent` could be a field that its sender chose, if it had the name `Uniqueid`. ([#104](https://github.com/gabriellramos/rust-asterisk-manager/issues/104))
 
 ## [2.6.0] - 2026-12-29

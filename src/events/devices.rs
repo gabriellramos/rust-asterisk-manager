@@ -213,7 +213,10 @@ pub struct UserEvent {
     pub name: String,
     /// The channel, if the dialplan sent it.
     pub channel: Option<Channel>,
-    /// The names and the values that who sent it chose, in order.
+    /// The names and the values that who sent it chose, in order. `ActionID` is not here.
+    ///
+    /// From the dialplan, the server leaves out what has no `:`, and keeps only the last value
+    /// of a repeated name.
     pub fields: Vec<(String, String)>,
 }
 
@@ -352,17 +355,18 @@ impl UserEvent {
             channel: Channel::parse(&message.until("UserEvent"), ""),
             fields: message
                 .after("UserEvent")
+                // The dialplan can have a space after each comma.
+                .map(|(name, value)| (name.trim().to_string(), value.to_string()))
                 // The server sends back the one of the action too.
                 .filter(|(name, _)| !name.eq_ignore_ascii_case("ActionID"))
-                .map(|(name, value)| (name.to_string(), value.to_string()))
                 .collect(),
         })
     }
 
-    /// The value of a field, or the first one if it is repeated. The name is not
-    /// case-sensitive.
+    /// The value of a field, or the last one if it is repeated, as in
+    /// [`AmiMessage::get`](crate::AmiMessage::get). The name is not case-sensitive.
     pub fn field(&self, name: &str) -> Option<&str> {
-        let mut fields = self.fields.iter();
+        let mut fields = self.fields.iter().rev();
         let found = fields.find(|(field, _)| field.eq_ignore_ascii_case(name));
         found.map(|(_, value)| value.as_str())
     }

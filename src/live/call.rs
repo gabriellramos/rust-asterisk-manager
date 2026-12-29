@@ -190,7 +190,8 @@ pub enum Activity {
     UserEvent {
         /// The name of the event.
         name: String,
-        /// The names and the values that the dialplan chose, in order.
+        /// The names and the values that the dialplan chose. See
+        /// [`UserEvent::fields`](crate::events::UserEvent::fields).
         fields: Vec<(String, String)>,
     },
 }

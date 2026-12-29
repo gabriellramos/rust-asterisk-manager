@@ -3152,7 +3152,7 @@ mod calls {
     use super::live::until as until_change;
     use super::*;
     use asterisk_manager::actions::*;
-    use asterisk_manager::events::HangupCause;
+    use asterisk_manager::events::{Event, HangupCause, OriginateReason};
     use asterisk_manager::live::{Activity, Call, Change, Direction, Live, RingStatus};
     use asterisk_manager::Tenant;
     use std::pin::Pin;
@@ -3785,6 +3785,32 @@ mod calls {
             }
         };
         timeout(EVENT_TIMEOUT, read).await.expect("no end");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn busy_phone_is_only_known_by_its_hangup() {
+        let manager = connect().await;
+        let mut updates = manager.messages_stream().await;
+        let id = unique_id();
+        let call = Originate::to_application("PJSIP/sipp-busy", "Wait", "1");
+        manager.send(call.channel_id(&id)).await.unwrap();
+        let (mut cause, mut reason) = (None, None);
+        wait_for_message(&mut updates, |message| {
+            match Event::from(message) {
+                Event::Hangup(event) if event.channel.uniqueid == id => cause = event.cause,
+                Event::OriginateResponse(event) if event.uniqueid.as_ref() == Some(&id) => {
+                    reason = event.reason;
+                }
+                _ => {}
+            }
+            cause.and(reason).map(|_| ())
+        })
+        .await;
+        let cause = cause.map(HangupCause::from_number);
+        assert_eq!(cause, Some(HangupCause::UserBusy));
+        let reason = reason.map(OriginateReason::from_number);
+        assert_eq!(reason, Some(OriginateReason::Failed));
     }
 
     #[tokio::test]

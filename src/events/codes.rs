@@ -8,7 +8,8 @@ macro_rules! codes {
         #[non_exhaustive]
         pub enum $name {
             $($(#[$about])* $code,)*
-            /// A number without a name here.
+            /// A number without a name here. A later version can give it one, so to find a number
+            /// compare [`number`](Self::number).
             Other(u32),
         }
 
@@ -76,7 +77,8 @@ codes! {
         NoUserResponse = 18,
         /// It rang, and nobody answered.
         NoAnswer = 19,
-        /// The device is not reachable, for example because it is not registered.
+        /// The device is not reachable. For a PJSIP phone that is not registered, the server uses
+        /// `NoRouteDestination` instead.
         SubscriberAbsent = 20,
         /// The call was refused.
         CallRejected = 21,
@@ -116,10 +118,10 @@ codes! {
         IncomingCallBarred = 54,
         /// The type of the call is not authorized.
         BearerCapabilityNotAuthorized = 57,
-        /// The type of the call is not available now.
-        BearerCapabilityNotAvailable = 58,
-        /// The type of the call is not implemented. The server also uses it when both sides have
+        /// The type of the call is not available now. The server also uses it when both sides have
         /// no codec in common.
+        BearerCapabilityNotAvailable = 58,
+        /// The type of the call is not implemented.
         BearerCapabilityNotImplemented = 65,
         /// The type of the channel is not implemented.
         ChannelNotImplemented = 66,
@@ -183,19 +185,23 @@ codes! {
 codes! {
     /// How an `Originate` ended, for the number of
     /// [`OriginateResponse::reason`](super::OriginateResponse::reason).
+    ///
+    /// **It does not tell a busy phone from one that does not exist**: with PJSIP, both are
+    /// `Failed`. To know why, use the [`HangupCause`] of the [`Hangup`](super::Event::Hangup) of
+    /// the channel, if there was one.
     OriginateReason {
-        /// It could not be called, for another reason than the ones below. For example, the
-        /// number does not exist, or the phone is not registered.
+        /// It was not answered, for a reason that the server does not say here. For example, the
+        /// phone is busy, refused the call or is not registered, or the number does not exist.
         Failed = 0,
-        /// It ended before an answer.
+        /// The caller hung up. An `Originate` has no caller, so do not expect it.
         HungUp = 1,
-        /// It rang, and nobody answered.
+        /// Nobody answered before the `Timeout` of the action, also if it did not ring.
         NoAnswer = 3,
         /// It was answered.
         Answered = 4,
-        /// It is busy.
+        /// The channel said that it is busy. A PJSIP phone is `Failed` instead.
         Busy = 5,
-        /// It refused the call, or there are no free lines.
+        /// The channel said that there are no free lines. A PJSIP trunk is `Failed` instead.
         Congestion = 8,
     }
 }
