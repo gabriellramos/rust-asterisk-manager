@@ -125,8 +125,8 @@ pub use dialplan::{
 pub use modules::{Module, ModuleCheck, ModuleLoad, ModuleShow};
 pub(crate) use phones::{is_digit, is_empty_list};
 pub use phones::{
-    Atxfer, BlindTransfer, CancelAtxfer, MuteAudio, MutedAudio, PJSIPShowContacts,
-    PJSIPShowEndpoints, PlayDTMF,
+    Atxfer, BlindTransfer, CancelAtxfer, MuteAudio, MutedAudio, PJSIPRegister, PJSIPShowContacts,
+    PJSIPShowEndpoints, PJSIPShowRegistrationsOutbound, PJSIPUnregister, PlayDTMF,
 };
 pub use queues::{
     QueueChangePriorityCaller, QueueMemberRingInUse, QueuePenalty, QueueReset, QueueStatus,
@@ -984,6 +984,26 @@ x.so                                                                    1       
             (PJSIPShowEndpoints::new().into(), "PJSIPShowEndpoints"),
             (PJSIPShowContacts::new().into(), "PJSIPShowContacts"),
             (
+                PJSIPShowRegistrationsOutbound::new().into(),
+                "PJSIPShowRegistrationsOutbound",
+            ),
+            (
+                PJSIPRegister::new("a").into(),
+                "PJSIPRegister|Registration: a",
+            ),
+            (
+                PJSIPUnregister::new("a").into(),
+                "PJSIPUnregister|Registration: a",
+            ),
+            (
+                PJSIPRegister::every_registration().into(),
+                "PJSIPRegister|Registration: *all",
+            ),
+            (
+                PJSIPUnregister::every_registration().into(),
+                "PJSIPUnregister|Registration: *all",
+            ),
+            (
                 BlindTransfer::new("a", "x1").context("c").into(),
                 "BlindTransfer|Channel: a|Exten: x1|Context: c",
             ),
@@ -1021,6 +1041,9 @@ x.so                                                                    1       
         }
         for action in [
             Atxfer::new("a", "sales").into(),
+            PJSIPRegister::new("*all").into(),
+            PJSIPUnregister::new("*all").into(),
+            PJSIPUnregister::new("").into(),
             Atxfer::new("a", "1 2").into(),
             BlindTransfer::new("a", "9@b").into(),
             BlindTransfer::new("a", "9/n").into(),

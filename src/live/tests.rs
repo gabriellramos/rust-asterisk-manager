@@ -688,3 +688,86 @@ async fn test_slow_reader_does_not_lose_the_answer() {
     live.read_answer(answer);
     assert!(!live.state.expects(Part::Queues, "id") && live.ask_at.is_some());
 }
+
+#[test]
+fn test_registration_follows_its_events() {
+    let mut state = asked(&[Part::Registrations]);
+    let detail = |name: &str, user: &str, status: &str| {
+        format!(
+            "OutboundRegistrationDetail|ObjectName: {name}|ClientUri: sip:{user}@p|ServerUri: sip:p\
+             |Endpoint: line|Status: {status}"
+        )
+    };
+    let registry = |user: &str, status: &str| {
+        format!("Registry|ChannelType: PJSIP|Username: sip:{user}@p|Domain: sip:p|Status: {status}")
+    };
+    let changed = |name: &str| {
+        let name = name.to_string();
+        Change::Registration { name }
+    };
+    let end = "OutboundRegistrationDetailComplete|ActionID: Registrations";
+    let list = [detail("a", "1", "Registered"), detail("b", "2", "Rejected")];
+    let changes = apply(&mut state, &[&list[0], &list[1], end]);
+    assert_eq!(changes, [changed("a"), changed("b"), Change::Ready]);
+    let trunk = state.registration("a").unwrap();
+    assert_eq!(trunk.status, RegistrationStatus::Registered);
+    assert_eq!(
+        (trunk.endpoint.as_deref(), trunk.client_uri.as_deref()),
+        (Some("line"), Some("sip:1@p"))
+    );
+
+    // It comes with each renewal, and does not have the name.
+    let events = [
+        registry("1", "Registered"),
+        registry("2", "Registered"),
+        registry("3", "Rejected"),
+    ];
+    let events: Vec<&str> = events.iter().map(String::as_str).collect();
+    assert_eq!(apply(&mut state, &events), [changed("b")]);
+    let statuses = |state: &State| {
+        let trunks = state.registrations();
+        trunks
+            .map(|trunk| (trunk.name.clone(), trunk.status.clone()))
+            .collect::<Vec<_>>()
+    };
+    let registered = |name: &str| (name.to_string(), RegistrationStatus::Registered);
+    assert_eq!(statuses(&state), [registered("a"), registered("b")]);
+    let lost = RegistrationStatus::Other("New".to_string());
+    assert_eq!(apply(&mut state, &[&registry("1", "New")]), [changed("a")]);
+    assert_eq!(state.registration("a").unwrap().status, lost);
+
+    // With the same addresses, the event does not say which one changed, so it asks.
+    let mut both = asked(&[Part::Registrations]);
+    let list_of_both = [detail("a", "1", "Registered"), detail("b", "1", "Rejected")];
+    apply(&mut both, &[&list_of_both[0], &list_of_both[1], end]);
+    assert_eq!(both.to_ask(), []);
+    let event = registry("1", "Rejected");
+    let event = event.split_once('|').unwrap();
+    let mut changes = VecDeque::new();
+    assert!(both.apply(
+        &message(&format!("Event: {}|{}", event.0, event.1)),
+        &mut changes
+    ));
+    assert_eq!(
+        (changes.len(), both.to_ask()),
+        (0, vec![Part::Registrations])
+    );
+    assert_eq!(statuses(&both)[0], registered("a"));
+
+    // The same user in another provider.
+    let other = registry("1", "Rejected").replace("Domain: sip:p", "Domain: sip:q");
+    assert_eq!(apply(&mut state, &[&other]), []);
+
+    // It is not in the configuration anymore.
+    state.expect(Part::Registrations, "Registrations".to_string());
+    assert_eq!(
+        apply(&mut state, &[&list[1], end]),
+        [changed("b"), changed("a"), Change::Ready]
+    );
+    assert_eq!(statuses(&state).len(), 1);
+
+    let mut state = asked(&[Part::Registrations]);
+    state.restrict_to(Tenant::new("b"));
+    apply(&mut state, &[&detail("b-1", "1", "Registered"), &list[0]]);
+    assert_eq!(statuses(&state), [registered("b-1")]);
+}

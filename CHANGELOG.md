@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 -   Types for the records of the calls: `Event::Cdr` and `Event::CEL`. Their times are `LocalTime`, because the server does not say its time zone. ([#94](https://github.com/gabriellramos/rust-asterisk-manager/issues/94))
 -   Types for the events of the conferences, and the actions to list, mute, kick, lock and record them, such as `ConfbridgeMute`. ([#94](https://github.com/gabriellramos/rust-asterisk-manager/issues/94))
 -   Types for the events of the parked calls, and the actions `Park`, `ParkedCalls` and `Parkinglots`. ([#94](https://github.com/gabriellramos/rust-asterisk-manager/issues/94))
+-   `Live::registrations` keeps whether each PJSIP trunk is registered in its provider. Also the types `Event::Registry` and `Event::OutboundRegistrationDetail`, and the actions `PJSIPShowRegistrationsOutbound`, `PJSIPRegister` and `PJSIPUnregister`. ([#101](https://github.com/gabriellramos/rust-asterisk-manager/issues/101))
 -   `Tenant::restrict` accepts the actions on a conference or on a parking lot of the customer. ([#94](https://github.com/gabriellramos/rust-asterisk-manager/issues/94))
 
 ### Fixed

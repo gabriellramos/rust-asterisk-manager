@@ -1,7 +1,9 @@
 use super::call::Call;
 use super::calls::Tracer;
 use super::{Change, Part};
-use crate::events::{Channel, ContactStatus, Event, QueueEntry, QueueMember, QueueParams};
+use crate::events::{
+    Channel, ContactStatus, Event, OutboundRegistrationDetail, QueueEntry, QueueMember, QueueParams,
+};
 use crate::{AmiMessage, Tenant};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant, SystemTime};
@@ -139,6 +141,59 @@ pub struct Contact {
     pub round_trip: Option<Duration>,
 }
 
+/// The registration of a PJSIP trunk in its provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Registration {
+    /// The name of the registration in `pjsip.conf`.
+    pub name: String,
+    /// Whether it is registered.
+    pub status: RegistrationStatus,
+    /// Who registers, such as `sip:me@provider.example`.
+    pub client_uri: Option<String>,
+    /// Where, such as `sip:provider.example`.
+    pub server_uri: Option<String>,
+    /// The endpoint of the calls that come in by it, if the registration uses `line`.
+    pub endpoint: Option<String>,
+}
+
+/// Whether a trunk is registered.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum RegistrationStatus {
+    /// The provider accepted it.
+    Registered,
+    /// It is not registered, for example because it has not started, or by an action.
+    Unregistered,
+    /// The provider refused it, or did not answer. The server may try again.
+    Rejected,
+    /// Another one, as the server says it. It is empty if the server does not say it.
+    Other(String),
+}
+
+impl RegistrationStatus {
+    fn from_text(text: Option<&str>) -> Self {
+        match text.unwrap_or_default() {
+            "Registered" => Self::Registered,
+            "Unregistered" => Self::Unregistered,
+            "Rejected" => Self::Rejected,
+            other => Self::Other(other.to_string()),
+        }
+    }
+}
+
+impl From<OutboundRegistrationDetail> for Registration {
+    fn from(detail: OutboundRegistrationDetail) -> Self {
+        Self {
+            status: RegistrationStatus::from_text(detail.status.as_deref()),
+            name: detail.name,
+            client_uri: detail.client_uri,
+            server_uri: detail.server_uri,
+            endpoint: detail.endpoint,
+        }
+    }
+}
+
 /// What is known of a part.
 #[derive(Debug, Default)]
 struct Known {
@@ -163,6 +218,7 @@ pub struct State {
     queues: BTreeMap<String, Queue>,
     channels: HashMap<String, LiveChannel>,
     phones: BTreeMap<String, Phone>,
+    registrations: BTreeMap<String, Registration>,
     ended: Ended,
     tenant: Option<Tenant>,
     tracer: Option<Tracer>,
@@ -261,6 +317,17 @@ impl State {
         }
     }
 
+    /// The registrations of the trunks, by name. See
+    /// [`Live::registrations`](super::Live::registrations).
+    pub fn registrations(&self) -> impl Iterator<Item = &Registration> {
+        self.registrations.values()
+    }
+
+    /// The registration of a trunk, by its name.
+    pub fn registration(&self, name: &str) -> Option<&Registration> {
+        self.registrations.get(name)
+    }
+
     /// The calls that go on, in no order. See [`Live::calls`](super::Live::calls).
     pub fn calls(&self) -> impl Iterator<Item = &Call> {
         let calls = self.tracer.iter().flat_map(Tracer::calls);
@@ -271,6 +338,11 @@ impl State {
     pub fn call(&self, id: &str) -> Option<&Call> {
         let call = self.tracer.as_ref()?.call(id)?;
         self.owns_call(call).then_some(call)
+    }
+
+    fn owns_name(&self, name: &str) -> bool {
+        let tenant = self.tenant.as_ref();
+        tenant.map_or(true, |tenant| tenant.owns_name(name))
     }
 
     /// A call is of a customer if one of its channels is.
@@ -453,6 +525,9 @@ impl State {
             Part::Phones => self
                 .phones
                 .retain(|endpoint, _| keep(endpoint, false, |endpoint| Change::Phone { endpoint })),
+            Part::Registrations => self
+                .registrations
+                .retain(|name, _| keep(name, false, |name| Change::Registration { name })),
         }
         let is_over = |(_, known): &(Part, Known)| known.asked.is_none() && !known.is_wanted;
         if self.is_ready() && (!was_ready || self.parts.iter().all(is_over)) {
@@ -514,6 +589,11 @@ impl State {
                     self.apply_to_phones(event, changes);
                 }
             }
+            Event::OutboundRegistrationDetail(_) | Event::Registry(_) => {
+                if self.known(Part::Registrations).is_some() {
+                    return self.apply_to_registrations(event, changes);
+                }
+            }
             Event::Other => {}
             _ => {
                 if self.known(Part::Channels).is_some() {
@@ -532,11 +612,7 @@ impl State {
         changes: &mut VecDeque<Change>,
         change: impl FnOnce(&mut Queue) -> bool,
     ) {
-        if !self
-            .tenant
-            .as_ref()
-            .map_or(true, |tenant| tenant.owns_name(name))
-        {
+        if !self.owns_name(name) {
             return;
         }
         self.see(Part::Queues, name, "");
@@ -748,17 +824,57 @@ impl State {
         }
     }
 
+    /// Returns whether to ask again.
+    fn apply_to_registrations(&mut self, event: Event, changes: &mut VecDeque<Change>) -> bool {
+        match event {
+            Event::OutboundRegistrationDetail(detail) => {
+                if !self.owns_name(&detail.name) {
+                    return false;
+                }
+                self.see(Part::Registrations, &detail.name, "");
+                let registration = Registration::from(detail);
+                let name = registration.name.clone();
+                if self.registrations.get(&name) != Some(&registration) {
+                    self.registrations.insert(name.clone(), registration);
+                    changes.push_back(Change::Registration { name });
+                }
+            }
+            // It does not have the name, only the addresses.
+            Event::Registry(event) if event.channel_type.as_deref() == Some("PJSIP") => {
+                let status = RegistrationStatus::from_text(event.status.as_deref());
+                let registrations = self.registrations.values_mut();
+                let mut same: Vec<_> = registrations
+                    .filter(|known| {
+                        known.client_uri == event.username && known.server_uri == event.domain
+                    })
+                    .collect();
+                if same.iter().all(|known| known.status == status) {
+                    return false;
+                }
+                if let [known] = &mut same[..] {
+                    known.status = status;
+                    let name = known.name.clone();
+                    changes.push_back(Change::Registration { name });
+                    return false;
+                }
+                // It does not say which one of them changed.
+                if let Some(known) = self.known(Part::Registrations) {
+                    known.is_wanted = true;
+                }
+                return true;
+            }
+            _ => {}
+        }
+        false
+    }
+
     fn change_phone(
         &mut self,
         endpoint: &str,
         changes: &mut VecDeque<Change>,
         change: impl FnOnce(&mut Phone),
     ) {
-        if !self
-            .tenant
-            .as_ref()
-            .map_or(true, |tenant| tenant.owns_name(endpoint))
-        {
+        if !self.owns_name(endpoint) {
             return;
         }
         self.see(Part::Phones, endpoint, "");
