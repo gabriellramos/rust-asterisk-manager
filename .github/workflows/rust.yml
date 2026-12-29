@@ -50,6 +50,8 @@ jobs:
           RUSTDOCFLAGS: -D warnings
       - name: Package
         run: cargo package
+      - name: Tests of the scripts
+        run: python3 -m unittest discover scripts
 
   integration:
     name: integration (Asterisk ${{ matrix.asterisk }})

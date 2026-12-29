@@ -102,6 +102,26 @@ A test that puts callers in a queue needs its own queue in
 `tests/asterisk/queues.conf`, and only one run of the suite can use a server at a
 time: callers of another run would be ahead in the same queues.
 
+## What has no type
+
+[`scripts/coverage.py`](scripts/coverage.py) compares the events and the actions that Asterisk
+documents with the types of this crate. It needs Python 3.9 and the whole source of Asterisk:
+
+```sh
+git clone --depth 1 --branch 22 https://github.com/asterisk/asterisk.git ../asterisk
+scripts/coverage.py list ../asterisk               # which ones have no type
+scripts/coverage.py headers ../asterisk            # the headers that a type leaves out
+scripts/coverage.py diff ../asterisk-20 ../asterisk # what changed between two versions
+scripts/coverage.py skeleton ../asterisk MCID      # the start of a type
+```
+
+- What is left out on purpose is in [`scripts/left_out.txt`](scripts/left_out.txt), with the
+  reason.
+- The skeleton only has the names. The documentation does not say the type of a header, nor
+  when it is missing, and it can be wrong: read the C source, and confirm it with a test.
+- Do not copy the texts of the documentation, which has another license.
+- Its tests are `python3 -m unittest discover scripts`.
+
 ## Fuzzing
 
 `fuzz/` feeds random input to the message parser and to the action serializer. It
