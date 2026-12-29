@@ -83,7 +83,7 @@
 //! |---|---|---|
 //! | [`queues`](Live::queues) | `agent` | |
 //! | [`channels`](Live::channels) | `call`, and `dialplan` for the applications | `system` or `reporting` |
-//! | [`calls`](Live::calls) | `call`, `agent` for the queues, and `dialplan` and `dtmf` for the menus | as `channels` |
+//! | [`calls`](Live::calls) | `call`, `agent` for the queues, `dialplan` and `dtmf` for the menus, and `user` for `UserEvent` | as `channels` |
 //! | [`phones`](Live::phones) | `system`, and `call` for the states | `system` |
 //! | [`registrations`](Live::registrations) | `system` | `system` or `reporting` |
 //!

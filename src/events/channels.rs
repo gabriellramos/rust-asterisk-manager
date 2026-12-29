@@ -53,7 +53,8 @@ pub struct HangupRequest {
     /// The channel that will end.
     pub channel: Channel,
     /// The Q.850 cause, if the request has one. A `SoftHangupRequest` never has it: the
-    /// server sends an internal flag there.
+    /// server sends an internal flag there. [`HangupCause::from_number`](super::HangupCause::from_number)
+    /// has its name.
     pub cause: Option<u32>,
 }
 

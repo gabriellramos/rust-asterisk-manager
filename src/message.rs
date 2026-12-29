@@ -61,6 +61,19 @@ impl AmiMessage {
             .map(|(_, value)| value)
     }
 
+    /// The headers after the first one with this name.
+    pub(crate) fn after<'a>(&'a self, name: &'a str) -> impl Iterator<Item = (&'a str, &'a str)> {
+        let is_other = move |(header, _): &(&str, &str)| !header.eq_ignore_ascii_case(name);
+        self.headers().skip_while(is_other).skip(1)
+    }
+
+    /// The same message, only with the headers before the first one with this name.
+    pub(crate) fn until(&self, name: &str) -> Self {
+        let headers = self.0.iter();
+        let headers = headers.take_while(|(header, _)| !header.eq_ignore_ascii_case(name));
+        Self(headers.cloned().collect())
+    }
+
     /// Every header and its value, in order.
     pub fn headers(&self) -> impl Iterator<Item = (&str, &str)> {
         self.0.iter().map(|(name, value)| (&**name, &**value))

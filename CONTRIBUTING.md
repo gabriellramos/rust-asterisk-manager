@@ -10,6 +10,11 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-features
 ```
 
+## Language
+
+The repository is public, so everything in it is in technical English: code, comments,
+tests, documentation, commits, issues and pull requests.
+
 ## Designing a change
 
 Each rule here comes from a defect that a review or a real server found.

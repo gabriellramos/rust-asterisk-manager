@@ -15,7 +15,7 @@
 //!
 //! let call = Originate::to_extension("PJSIP/100", "default", "200")
 //!     .caller_id("Sales <200>")
-//!     .variable("CUSTOMER", "Silva, João")
+//!     .variable("CUSTOMER", "Doe, Zoë")
 //!     .ring_timeout(Duration::from_secs(20));
 //! manager.send(call).await?;
 //!
@@ -123,6 +123,7 @@ mod modules;
 mod phones;
 mod queues;
 mod rooms;
+mod user;
 
 pub(crate) use calls::RECORDING_ID;
 pub use calls::{CoreShowChannels, MixMonitor, SpyMode, StopMixMonitor};
@@ -145,6 +146,7 @@ pub use rooms::{
     ConfbridgeStartRecord, ConfbridgeStopRecord, ConfbridgeUnlock, ConfbridgeUnmute, Park,
     ParkedCalls, Parkinglots,
 };
+pub use user::UserEvent;
 
 into_request!(
     Hangup,
@@ -988,6 +990,13 @@ x.so                                                                    1       
             (PJSIPShowEndpoints::new().into(), "PJSIPShowEndpoints"),
             (PJSIPShowContacts::new().into(), "PJSIPShowContacts"),
             (
+                UserEvent::new("Ticket")
+                    .field("Number", "7")
+                    .field("Number", "8")
+                    .into(),
+                "UserEvent|UserEvent: Ticket|Number: 7|Number: 8",
+            ),
+            (
                 PJSIPShowRegistrationsOutbound::new().into(),
                 "PJSIPShowRegistrationsOutbound",
             ),
@@ -1051,6 +1060,13 @@ x.so                                                                    1       
             ConfbridgeKick::new("a", " all").into(),
             ConfbridgeMute::new("a", "\tParticipants").into(),
             PJSIPUnregister::new("").into(),
+            UserEvent::new(" ").into(),
+            UserEvent::new("a").field("action", "Logoff").into(),
+            UserEvent::new("a").field("UserEvent", "b").into(),
+            UserEvent::new("a").field("ActionID", "b").into(),
+            UserEvent::new("a").field("Event", "Hangup").into(),
+            UserEvent::new("a").field("", "b").into(),
+            UserEvent::new("a").field("a:b", "c").into(),
             Atxfer::new("a", "1 2").into(),
             BlindTransfer::new("a", "9@b").into(),
             BlindTransfer::new("a", "9/n").into(),

@@ -1865,7 +1865,7 @@ mod actions {
         let id = &unique_id();
         let values = [
             ("PLAIN", "42"),
-            ("COMMA", "Silva, João"),
+            ("COMMA", "Doe, Zoë"),
             ("INJECTED", "x,ADMIN=1"),
             ("QUOTES", r#""Ana" said "a,b""#),
             ("BACKSLASH", r"C:\calls\, \\"),
@@ -3152,6 +3152,7 @@ mod calls {
     use super::live::until as until_change;
     use super::*;
     use asterisk_manager::actions::*;
+    use asterisk_manager::events::HangupCause;
     use asterisk_manager::live::{Activity, Call, Change, Direction, Live, RingStatus};
     use asterisk_manager::Tenant;
     use std::pin::Pin;
@@ -3257,6 +3258,10 @@ mod calls {
                         text(&transferee),
                         text(result)
                     )
+                }
+                Activity::UserEvent { name, fields, .. } => {
+                    let fields = fields.iter().map(|(name, value)| format!("{name}={value}"));
+                    format!("event {name} [{}]", fields.collect::<Vec<_>>().join(", "))
                 }
                 Activity::Pickup { target, .. } => {
                     let target = target.as_ref().map(|id| who(id));
@@ -3784,6 +3789,24 @@ mod calls {
 
     #[tokio::test]
     #[ignore = "requires a running Asterisk server"]
+    async fn dialplan_marks_the_call_with_its_events() {
+        let manager = connect().await;
+        let mut live = follow(&manager).await;
+        let id = unique_id();
+        let call = Originate::to_extension("PJSIP/sipp-answer", "trace", "marked");
+        manager.send(call.channel_id(&id)).await.unwrap();
+        let call = ended(&mut live, |call| call.id == id).await;
+        assert_eq!(
+            steps(&call),
+            ["PJSIP/sipp-answer event Menu [Option=2, Customer=a b]"]
+        );
+        let cause = call.channels[0].cause.map(HangupCause::from_number);
+        // Nobody hung up: the dialplan had nothing else to do.
+        assert_eq!(cause, Some(HangupCause::NotDefined));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
     async fn originated_call_is_recorded_and_spied() {
         let manager = connect().await;
         let mut live = follow(&manager).await;
@@ -3963,6 +3986,7 @@ mod typed_events {
     use super::*;
     use asterisk_manager::actions::{
         Atxfer, BlindTransfer, Hangup, Originate, QueueAdd, QueuePause, QueueRemove, Setvar,
+        UserEvent,
     };
     use asterisk_manager::events::{Channel, Event};
     use std::time::SystemTime;
@@ -4623,9 +4647,9 @@ mod typed_events {
         assert!(ready.uptime.is_some() && ready.last_reload.is_some());
 
         let name = &unique_id();
-        let request = ActionRequest::new("UserEvent")
-            .header("UserEvent", name)
-            .header("Ticket", "7");
+        let request = UserEvent::new(name).field("Ticket", "7");
+        // A field with this name is not the channel.
+        let request = request.field("Uniqueid", "1.1").field("Ticket", "8");
         manager.send(request).await.unwrap();
         let sent = wait_for_event(&mut updates, |event| match event {
             Event::UserEvent(event) if event.name == *name => Some(event),
@@ -4633,6 +4657,10 @@ mod typed_events {
         })
         .await;
         assert_eq!(sent.channel, None);
+        let fields = sent.fields.iter();
+        let fields = fields.map(|(name, value)| format!("{name}={value}"));
+        let fields: Vec<_> = fields.collect();
+        assert_eq!(fields, ["Ticket=7", "Uniqueid=1.1", "Ticket=8"]);
     }
 }
 
