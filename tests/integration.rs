@@ -2677,10 +2677,15 @@ mod live {
     #[tokio::test]
     #[ignore = "needs an Asterisk server"]
     async fn registrations_of_the_trunks_are_followed() {
-        let manager = connect().await;
+        // The filter of the customer leaves out the event, which has no name.
+        let tenant = Tenant::new("trunk");
+        let filter = tenant.filter().or(EventFilter::only(["Registry"]));
+        let mut manager = Manager::new().with_event_filter(filter);
+        manager.connect_and_login(options()).await.unwrap();
         let mut updates = manager.messages_stream().await;
         let stream = Box::pin(manager.messages_stream().await);
-        let mut live = Live::new(manager.clone(), stream).registrations();
+        let live = Live::new(manager.clone(), stream).registrations();
+        let mut live = live.tenant(tenant);
         until(&mut live, &Change::Ready).await;
         // The server may still be starting them.
         for (name, expected) in [

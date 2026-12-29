@@ -315,6 +315,17 @@ impl<S: Stream<Item = Update> + Unpin> Live<S> {
     /// **The answer of the server has the passwords of the trunks**, in messages that anybody
     /// with [`messages_stream`](crate::Manager::messages_stream) of the same manager also
     /// receives.
+    ///
+    /// For one customer, [`Tenant::filter`] leaves out the event that says that a registration
+    /// changed, because it has no name. Without it, the state only changes with
+    /// [`refresh`](Self::refresh). To receive it, which also has the addresses of the trunks of
+    /// the other ones:
+    ///
+    /// ```rust
+    /// use asterisk_manager::{EventFilter, Tenant};
+    ///
+    /// let filter = Tenant::new("acme").filter().or(EventFilter::only(["Registry"]));
+    /// ```
     pub fn registrations(self) -> Self {
         self.with(Part::Registrations)
     }

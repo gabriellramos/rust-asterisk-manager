@@ -50,9 +50,7 @@ impl OutboundRegistrationDetail {
     /// Whether an event is about this registration. The event does not have its name, only its
     /// addresses, so it is of every registration with the same ones.
     pub fn is_of(&self, event: &Registry) -> bool {
-        event.channel_type.as_deref() == Some("PJSIP")
-            && event.username == self.client_uri
-            && event.domain == self.server_uri
+        event.has_addresses(&self.client_uri, &self.server_uri)
     }
 
     pub(super) fn parse(message: &AmiMessage) -> Option<Self> {
@@ -71,6 +69,12 @@ impl OutboundRegistrationDetail {
 }
 
 impl Registry {
+    pub(crate) fn has_addresses(&self, client: &Option<String>, server: &Option<String>) -> bool {
+        self.channel_type.as_deref() == Some("PJSIP")
+            && self.username == *client
+            && self.domain == *server
+    }
+
     pub(super) fn parse(message: &AmiMessage) -> Self {
         Self {
             channel_type: text(message, "ChannelType"),

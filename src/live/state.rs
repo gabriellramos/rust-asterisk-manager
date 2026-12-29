@@ -840,18 +840,17 @@ impl State {
                 }
             }
             // It does not have the name, only the addresses.
-            Event::Registry(event) if event.channel_type.as_deref() == Some("PJSIP") => {
+            Event::Registry(event) => {
                 let status = RegistrationStatus::from_text(event.status.as_deref());
                 let registrations = self.registrations.values_mut();
                 let mut same: Vec<_> = registrations
-                    .filter(|known| {
-                        known.client_uri == event.username && known.server_uri == event.domain
-                    })
+                    .filter(|known| event.has_addresses(&known.client_uri, &known.server_uri))
                     .collect();
                 if same.iter().all(|known| known.status == status) {
                     return false;
                 }
-                if let [known] = &mut same[..] {
+                // Another customer may have one with the same addresses, which is not here.
+                if let ([known], None) = (&mut same[..], &self.tenant) {
                     known.status = status;
                     let name = known.name.clone();
                     changes.push_back(Change::Registration { name });

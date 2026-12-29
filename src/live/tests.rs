@@ -741,13 +741,9 @@ fn test_registration_follows_its_events() {
     let list_of_both = [detail("a", "1", "Registered"), detail("b", "1", "Rejected")];
     apply(&mut both, &[&list_of_both[0], &list_of_both[1], end]);
     assert_eq!(both.to_ask(), []);
-    let event = registry("1", "Rejected");
-    let event = event.split_once('|').unwrap();
+    let event = format!("Event: {}", registry("1", "Rejected"));
     let mut changes = VecDeque::new();
-    assert!(both.apply(
-        &message(&format!("Event: {}|{}", event.0, event.1)),
-        &mut changes
-    ));
+    assert!(both.apply(&message(&event), &mut changes));
     assert_eq!(
         (changes.len(), both.to_ask()),
         (0, vec![Part::Registrations])
@@ -769,5 +765,15 @@ fn test_registration_follows_its_events() {
     let mut state = asked(&[Part::Registrations]);
     state.restrict_to(Tenant::new("b"));
     apply(&mut state, &[&detail("b-1", "1", "Registered"), &list[0]]);
+    assert_eq!(statuses(&state), [registered("b-1")]);
+    // Another customer may have one with the same addresses, which is not here.
+    apply(&mut state, &[end]);
+    let event = format!("Event: {}", registry("1", "Rejected"));
+    let mut changes = VecDeque::new();
+    assert!(state.apply(&message(&event), &mut changes));
+    assert_eq!(
+        (changes.len(), state.to_ask()),
+        (0, vec![Part::Registrations])
+    );
     assert_eq!(statuses(&state), [registered("b-1")]);
 }
