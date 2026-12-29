@@ -41,8 +41,10 @@ fn options() -> ManagerOptions {
     }
 }
 
+/// Every connection receives the events of all the tests, and a slow machine reads behind the
+/// server for a moment. The tests of a loss have their own buffer.
 async fn connect() -> Manager {
-    let mut manager = Manager::new();
+    let mut manager = Manager::new_with_buffer(16_384);
     manager
         .connect_and_login(options())
         .await
@@ -3503,6 +3505,149 @@ mod calls {
         assert_eq!(abandoned.len(), 3, "{abandoned:?}");
     }
 
+    /// The agents that rang in a queue, in order, and how it ended.
+    fn agents_of(call: &Call) -> Vec<(&str, &RingStatus)> {
+        let rings = call.steps.iter().filter_map(|step| match &step.activity {
+            Activity::Ring {
+                queue: Some(_),
+                member_name,
+                status,
+                ..
+            } => Some((member_name.as_deref()?, status.as_ref()?)),
+            _ => None,
+        });
+        rings.collect()
+    }
+
+    /// Who answered each of these calls. Each one starts when the previous one ends, or
+    /// `every` so often.
+    async fn who_answers(queue: &str, calls: usize, every: Option<Duration>) -> Vec<String> {
+        let manager = connect().await;
+        let mut live = follow(&manager).await;
+        let ids: Vec<_> = (0..calls).map(|_| unique_id()).collect();
+        let place = format!("queue-{queue}@trace");
+        let mut answered = HashMap::new();
+        let originate = async |id: &String| {
+            manager.send(call_to(id, &place)).await.unwrap();
+        };
+        if let Some(every) = every {
+            let start = async {
+                for id in &ids {
+                    originate(id).await;
+                    sleep(every).await;
+                }
+            };
+            // At the same time, because the events do not wait.
+            let read = async {
+                while answered.len() < calls {
+                    let call = ended(&mut live, |call| ids.contains(&call.id)).await;
+                    answered.insert(call.id.clone(), call);
+                }
+            };
+            tokio::join!(start, read);
+        } else {
+            for id in &ids {
+                originate(id).await;
+                let call = ended(&mut live, |call| call.id == *id).await;
+                answered.insert(call.id.clone(), call);
+            }
+        }
+        let agents = ids.iter().map(|id| match agents_of(&answered[id])[..] {
+            [(agent, RingStatus::Answered)] => agent.to_string(),
+            ref rings => panic!("{queue}: {rings:?}"),
+        });
+        agents.collect()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn rrordered_queue_takes_turns_in_the_order_of_its_members() {
+        let agents = who_answers("strategy-rrordered", 5, None).await;
+        let order = ["one", "two", "three"];
+        // A previous run can have left any of them as the next one.
+        let first = order.iter().position(|agent| *agent == agents[0]).unwrap();
+        let expected = order.iter().cycle().skip(first).take(5);
+        assert!(expected.eq(agents.iter()), "{agents:?}");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn fewestcalls_queue_calls_who_took_fewer_calls() {
+        let queue = "strategy-fewestcalls";
+        let manager = connect().await;
+        manager.send(QueueReset::queue(queue)).await.unwrap();
+        let others = ["Local/two@agents/n", "Local/three@agents/n"];
+        for agent in others {
+            let pause = QueuePause::pause(agent).queue(queue);
+            manager.send(pause).await.unwrap();
+        }
+        assert_eq!(who_answers(queue, 2, None).await, ["one", "one"]);
+        for agent in others {
+            let resume = QueuePause::unpause(agent).queue(queue);
+            manager.send(resume).await.unwrap();
+        }
+        // Until they have as many as the first one.
+        let mut agents = who_answers(queue, 4, None).await;
+        agents.sort();
+        assert_eq!(agents, ["three", "three", "two", "two"]);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn random_queue_has_no_order_but_follows_the_penalty() {
+        let queue = "strategy-random";
+        let manager = connect().await;
+        let others = ["Local/one@agents/n", "Local/two@agents/n"];
+        for agent in others {
+            let pause = QueuePause::pause(agent).queue(queue);
+            manager.send(pause).await.unwrap();
+        }
+        assert_eq!(who_answers(queue, 1, None).await, ["three"]);
+        for agent in others {
+            let resume = QueuePause::unpause(agent).queue(queue);
+            manager.send(resume).await.unwrap();
+        }
+        // The chance of the same agent, or of turns, is one in 500 million.
+        let agents = who_answers(queue, 31, Some(Duration::from_millis(100))).await;
+        assert!(!agents.contains(&"three".to_string()), "{agents:?}");
+        let repeats = agents.windows(2).filter(|pair| pair[0] == pair[1]).count();
+        assert!(repeats > 0 && repeats < 30, "{agents:?}");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn wrandom_queue_also_calls_who_has_a_penalty() {
+        // One in four. The chance of none, or of only that one, is one in 30 million.
+        let every = Some(Duration::from_millis(100));
+        let agents = who_answers("strategy-wrandom", 60, every).await;
+        for agent in ["one", "two"] {
+            assert!(agents.contains(&agent.to_string()), "{agents:?}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn queue_goes_on_with_another_agent_when_one_refuses() {
+        let (fewestcalls, random, rrordered, wrandom) = tokio::join!(
+            trace("queue-refused-fewestcalls@trace"),
+            trace("queue-refused-random@trace"),
+            trace("queue-refused-rrordered@trace"),
+            trace("queue-refused-wrandom@trace")
+        );
+        // A queue says this of a channel that hangs up, also if its cause is that it is busy.
+        let refused = ("refuses", &RingStatus::NoAnswer);
+        let answered = ("one", &RingStatus::Answered);
+        // The penalty says who is the first one.
+        for call in [&fewestcalls, &random, &rrordered] {
+            assert_eq!(agents_of(call), [refused, answered], "{call:#?}");
+        }
+        let agents = agents_of(&wrandom);
+        assert!(
+            agents == [refused, answered] || agents == [answered],
+            "{agents:?}"
+        );
+    }
+
     #[tokio::test]
     #[ignore = "requires a running Asterisk server"]
     async fn blind_transfers_go_on_in_the_same_call() {
@@ -3860,6 +4005,155 @@ mod calls {
         // The server called the first one.
         assert_eq!(call.caller().unwrap().uniqueid, id);
         assert!(call.channel(&supervisor).is_none());
+    }
+}
+
+/// It runs alone, because it takes the whole server. See CONTRIBUTING.md.
+mod volume {
+    use super::live::until;
+    use super::*;
+    use asterisk_manager::actions::{Originate, Setvar};
+    use asterisk_manager::live::{Activity, Call, Change, Live, RingStatus, Step};
+    use std::collections::HashSet;
+    use std::time::Instant;
+    use tokio_stream::StreamExt;
+
+    const CALLS: usize = 300;
+    const KINDS: [&str; 5] = ["phone", "busy", "menu", "queue", "transfer"];
+
+    /// What each kind of call has, besides its mark.
+    fn check(call: &Call, kind: &str) {
+        let count = |is_it: fn(&Activity) -> bool| {
+            let steps = call.steps.iter();
+            steps.filter(|step| is_it(&step.activity)).count()
+        };
+        let found = [
+            count(|activity| matches!(activity, Activity::Menu { .. })),
+            count(|activity| matches!(activity, Activity::Queue { .. })),
+            count(|activity| matches!(activity, Activity::Transfer { .. })),
+            count(|activity| {
+                let busy = Some(RingStatus::Busy);
+                matches!(activity, Activity::Ring { status, .. } if *status == busy)
+            }),
+        ];
+        let expected = match kind {
+            "phone" => [0, 0, 0, 0],
+            "menu" => [1, 0, 0, 0],
+            "queue" => [0, 1, 0, 0],
+            "transfer" => [0, 0, 1, 0],
+            _ => [0, 0, 0, 1],
+        };
+        assert_eq!(found, expected, "{kind}: {call:#?}");
+        let talks = count(|activity| matches!(activity, Activity::Talk { .. }));
+        let answered = ["phone", "queue", "transfer"].contains(&kind);
+        assert_eq!(talks > 0, answered, "{kind}: {call:#?}");
+    }
+
+    /// The channels in a step.
+    fn channels_of(step: &Step) -> Vec<&str> {
+        let mut channels = vec![step.uniqueid.as_str()];
+        match &step.activity {
+            Activity::Ring { to, .. } => channels.push(to),
+            Activity::Talk { participants, .. } => {
+                channels.extend(participants.iter().map(|who| who.uniqueid.as_str()));
+            }
+            Activity::Transfer {
+                transferee, target, ..
+            } => channels.extend(
+                [transferee, target]
+                    .into_iter()
+                    .flatten()
+                    .map(String::as_str),
+            ),
+            _ => {}
+        }
+        channels
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Asterisk server"]
+    async fn many_calls_at_once_have_only_their_own_steps() {
+        let manager = connect().await;
+        let received = Arc::new(AtomicUsize::new(0));
+        let counter = received.clone();
+        let updates = Box::pin(manager.messages_stream().await.map(move |update| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            update
+        }));
+        let mut live = Live::new(manager.clone(), updates).calls();
+        until(&mut live, &Change::Ready).await;
+        let are_ready = |value: &str| Setvar::global("VOLUME_IS_READY", value);
+        manager.send(are_ready("no")).await.unwrap();
+
+        let ids: Vec<_> = (0..CALLS).map(|_| unique_id()).collect();
+        let kinds: HashMap<_, _> = ids.iter().cloned().zip(KINDS.into_iter().cycle()).collect();
+        let started = Instant::now();
+        let originate = async {
+            for id in &ids {
+                let phone = format!("Local/{}@volume/n", kinds[id]);
+                // The other side only waits.
+                let call = Originate::to_application(phone, "Wait", "60").channel_id(id);
+                manager.send(call).await.unwrap();
+            }
+        };
+        let (mut marked, mut calls) = (HashSet::new(), Vec::new());
+        let read = async {
+            while calls.len() < CALLS {
+                match live.next().await.expect("ended") {
+                    Change::NotReady => panic!("events were lost, with {} calls", calls.len()),
+                    Change::CallEnded { call, .. } if kinds.contains_key(&call.id) => {
+                        assert_eq!(marked.len(), CALLS, "one ended before the others started");
+                        calls.push(call);
+                    }
+                    Change::Call { id, .. } if kinds.contains_key(&id) => {
+                        let is_mark =
+                            |step: &Step| matches!(step.activity, Activity::UserEvent { .. });
+                        let call = live.state().call(&id);
+                        let is_marked = call.is_some_and(|call| call.steps.iter().any(is_mark));
+                        if is_marked && marked.insert(id) && marked.len() == CALLS {
+                            manager.send(are_ready("yes")).await.unwrap();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        };
+        let both = async { tokio::join!(originate, read) };
+        let result = timeout(Duration::from_secs(90), both).await;
+        assert!(result.is_ok(), "some calls did not end");
+        println!(
+            "{CALLS} calls at once, over in {:?}: {} events",
+            started.elapsed(),
+            received.load(Ordering::Relaxed)
+        );
+
+        let ended: HashSet<_> = calls.iter().map(|call| call.id.as_str()).collect();
+        assert_eq!(ended.len(), CALLS, "a call ended twice");
+        let mut owners = HashMap::new();
+        for call in &calls {
+            assert!(call.is_complete && call.joined.is_empty(), "{call:#?}");
+            for channel in &call.channels {
+                let owner = owners.insert(channel.uniqueid.as_str(), call.id.as_str());
+                assert_eq!(owner, None, "{} is in two calls", channel.name);
+            }
+            for uniqueid in call.steps.iter().flat_map(channels_of) {
+                assert!(call.channel(uniqueid).is_some(), "{uniqueid}: {call:#?}");
+            }
+            let marks = call.steps.iter().filter_map(|step| match &step.activity {
+                Activity::UserEvent { fields, .. } => Some(fields.clone()),
+                _ => None,
+            });
+            let kind = kinds[&call.id];
+            let mark = [("Call", call.id.as_str()), ("Kind", kind)];
+            let mark = mark.map(|(name, value)| (name.to_string(), value.to_string()));
+            assert_eq!(marks.collect::<Vec<_>>(), [mark.to_vec()]);
+            check(call, kind);
+        }
+        let left = live
+            .state()
+            .calls()
+            .filter(|call| kinds.contains_key(&call.id));
+        assert_eq!(left.count(), 0);
     }
 }
 

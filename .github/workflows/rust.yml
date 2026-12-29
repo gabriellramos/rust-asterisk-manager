@@ -80,6 +80,9 @@ jobs:
             tests.cache-to=type=gha,scope=integration-tests,mode=max
       - name: Run integration tests
         run: docker compose run --rm tests
+      # Alone, because it takes the whole server.
+      - name: Run the test with many calls
+        run: 'docker compose run --rm tests --ignored --nocapture volume::'
       - name: Show Asterisk logs
         if: failure()
         run: docker compose logs --tail 300

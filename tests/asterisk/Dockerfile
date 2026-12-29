@@ -90,4 +90,5 @@ RUN touch src/lib.rs tests/integration.rs \
 FROM gcr.io/distroless/static-debian12:nonroot AS tests
 COPY --from=tests-build /integration /integration
 ENTRYPOINT ["/integration"]
-CMD ["--ignored"]
+# The test with many calls runs alone: see CONTRIBUTING.md.
+CMD ["--ignored", "--skip", "volume::"]
