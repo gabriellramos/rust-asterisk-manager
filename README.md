@@ -184,7 +184,7 @@ let mut events = manager.all_events_stream().await;
 
 let call = Originate::to_extension("PJSIP/100", "default", "200")
     .caller_id("Sales <200>")
-    .variable("CUSTOMER", "Silva, João")
+    .variable("CUSTOMER", "Doe, Zoë")
     .ring_timeout(Duration::from_secs(20));
 
 match manager.send(call).await {
@@ -412,6 +412,12 @@ while let Some(change) = live.next().await {
         }
     }
 }
+```
+
+The dialplan can mark the call with what the server does not tell. This is a step too, `Activity::UserEvent`:
+
+```text
+same => n,UserEvent(Menu,Option: 2)
 ```
 
 `call.is_complete` is `false` if events were lost during the call, or if it started before the connection.

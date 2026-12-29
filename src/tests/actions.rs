@@ -192,7 +192,7 @@ fn test_invalid_header_names_are_rejected() {
 
 #[test]
 fn test_values_with_other_special_characters_are_kept() {
-    let value = "CDR(a)=1,b: c;d&e|f\t\"ação\"";
+    let value = "CDR(a)=1,b: c;d&e|f\t\"naïve\"";
     let serialized = serialize_ami_action(&AmiAction::Custom {
         action: "Setvar".to_string(),
         params: HashMap::from([("Variable".to_string(), value.to_string())]),

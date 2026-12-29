@@ -27,6 +27,7 @@
 #![warn(missing_docs)]
 
 mod channels;
+mod codes;
 mod devices;
 #[cfg(test)]
 mod more_tests;
@@ -39,6 +40,7 @@ pub use channels::{
     ChanSpy, ChannelTalkingStop, CoreShowChannel, Dtmf, HangupRequest, MusicOnHoldStart,
     NewAccountCode, NewCallerid, Newexten, Pickup, Rename, VarSet,
 };
+pub use codes::{ChannelState, HangupCause, OriginateReason};
 pub use devices::{
     ContactList, ContactStatus, DeviceStateChange, EndpointList, ExtensionStatus, FullyBooted,
     ListDialplan, ModuleChange, PeerStatus, Shutdown, UserEvent,
@@ -274,8 +276,7 @@ pub struct Channel {
     pub uniqueid: String,
     /// The `uniqueid` of the first channel of the call.
     pub linkedid: Option<String>,
-    /// The number of the state: 5 is ringing, 6 is up. In 4, the other end rings, or
-    /// the channel is new.
+    /// The number of the state. [`ChannelState::from_number`] has its name.
     pub state: Option<u32>,
     /// Such as `Ringing` or `Up`.
     pub state_description: Option<String>,
@@ -337,7 +338,7 @@ pub struct ChannelEvent {
 pub struct ChannelHangup {
     /// The channel of the event.
     pub channel: Channel,
-    /// The Q.850 cause: 16 is a normal clearing, 17 is busy.
+    /// The Q.850 cause. [`HangupCause::from_number`] has its name.
     pub cause: Option<u32>,
     /// Such as `Normal Clearing`.
     pub cause_description: Option<String>,
@@ -373,7 +374,7 @@ pub struct OriginateResponse {
     pub channel: String,
     /// The ID of the channel.
     pub uniqueid: Option<String>,
-    /// Why it ended: 4 is answered, 5 is busy, 3 is not answered.
+    /// How it ended. [`OriginateReason::from_number`] has its name.
     pub reason: Option<u32>,
 }
 
@@ -584,8 +585,8 @@ pub struct QueueMember {
     pub login_time: Option<SystemTime>,
     /// Whether the member is in a call of the queue.
     pub in_call: Option<bool>,
-    /// The state of the device: 1 is not in use, 2 is in use, 5 is unavailable, 6 is
-    /// ringing.
+    /// The number of the state of the device.
+    /// [`DeviceState::from_number`](crate::live::DeviceState::from_number) has its name.
     pub status: Option<u32>,
     /// Whether the queue does not call the member.
     pub paused: Option<bool>,

@@ -132,6 +132,10 @@ fn steps(call: &Call) -> Vec<String> {
                 let who = text(transferee);
                 format!("{how} {who} to {} {}", text(extension), text(result))
             }
+            Activity::UserEvent { name, fields, .. } => {
+                let fields = fields.iter().map(|(name, value)| format!("{name}={value}"));
+                format!("event {name} [{}]", fields.collect::<Vec<_>>().join(","))
+            }
             Activity::Pickup { target, .. } => format!("pickup {}", text(target)),
             Activity::Spied { by, .. } => format!("spied {by}"),
             Activity::Hold { .. } => "hold".to_string(),
@@ -1094,4 +1098,19 @@ async fn test_channel_alone_in_a_bridge_does_not_talk() {
     calls.read(&["Newchannel|C 1.1", shown, shown]);
     calls.read(&["BridgeLeave|C 1.1|BridgeUniqueid: b", "Hangup|C 1.1"]);
     assert_eq!(steps(&calls.end().await), [""; 0]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_event_of_the_dialplan_is_a_step() {
+    let mut calls = Calls::new();
+    calls.read(&[
+        "Newchannel|C 1.1",
+        "UserEvent|C 1.1|UserEvent: Menu|Option: 2",
+        // It has no channel, only a field with this name.
+        "UserEvent|UserEvent: Ticket|C 9.1",
+        "Hangup|C 1.1",
+    ]);
+    let call = calls.end().await;
+    assert_eq!(steps(&call), ["1.1 event Menu [Option=2] 0"]);
+    assert_eq!(calls.tracer.calls().count(), 0);
 }

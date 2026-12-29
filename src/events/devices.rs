@@ -56,8 +56,8 @@ pub struct ExtensionStatus {
     pub context: Option<String>,
     /// The devices that it depends on, such as `PJSIP/100`.
     pub hint: Option<String>,
-    /// The number of the state: 0 is idle, 1 is in use, 8 is ringing. It is
-    /// negative if the extension or its hint was removed.
+    /// The number of the state, which is several flags together. See
+    /// [`is_ringing`](Self::is_ringing) and the other methods.
     pub status: Option<i32>,
     /// Such as `Idle`, `InUse` or `Ringing`.
     pub status_description: Option<String>,
@@ -204,8 +204,8 @@ pub struct Shutdown {
     pub restart: Option<bool>,
 }
 
-/// An event of an application or of the dialplan. Its own headers are in the
-/// [`AmiMessage`](crate::AmiMessage).
+/// An event of an application, with [`actions::UserEvent`](crate::actions::UserEvent), or of
+/// the dialplan, such as `UserEvent(Ticket,Number: 7)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct UserEvent {
@@ -213,6 +213,11 @@ pub struct UserEvent {
     pub name: String,
     /// The channel, if the dialplan sent it.
     pub channel: Option<Channel>,
+    /// The names and the values that who sent it chose, in order. `ActionID` is not here.
+    ///
+    /// From the dialplan, the server leaves out what has no `:`, and keeps only the last value
+    /// of a repeated name.
+    pub fields: Vec<(String, String)>,
 }
 
 impl PeerStatus {
@@ -299,11 +304,70 @@ impl Shutdown {
     }
 }
 
+/// All of them are `false` without a [`status`](Self::status).
+impl ExtensionStatus {
+    /// Nobody uses it, and it can be called.
+    pub fn is_idle(&self) -> bool {
+        self.status == Some(0)
+    }
+
+    /// It is in a call. It can be [`is_ringing`](Self::is_ringing) too.
+    pub fn is_in_use(&self) -> bool {
+        self.has_flag(1)
+    }
+
+    /// Every device is busy.
+    pub fn is_busy(&self) -> bool {
+        self.has_flag(2)
+    }
+
+    /// No device is available, for example because none is registered.
+    pub fn is_unavailable(&self) -> bool {
+        self.has_flag(4)
+    }
+
+    /// It rings.
+    pub fn is_ringing(&self) -> bool {
+        self.has_flag(8)
+    }
+
+    /// Its call is on hold.
+    pub fn is_on_hold(&self) -> bool {
+        self.has_flag(16)
+    }
+
+    /// The extension or its hint does not exist anymore.
+    pub fn is_removed(&self) -> bool {
+        self.status.is_some_and(|status| status < 0)
+    }
+
+    fn has_flag(&self, flag: i32) -> bool {
+        // The negative ones are not flags.
+        self.status
+            .is_some_and(|status| status > 0 && status & flag != 0)
+    }
+}
+
 impl UserEvent {
     pub(super) fn parse(message: &AmiMessage) -> Option<Self> {
         Some(Self {
             name: text(message, "UserEvent")?,
-            channel: Channel::parse(message, ""),
+            channel: Channel::parse(&message.until("UserEvent"), ""),
+            fields: message
+                .after("UserEvent")
+                // The dialplan can have a space after each comma.
+                .map(|(name, value)| (name.trim().to_string(), value.to_string()))
+                // The server sends back the one of the action too.
+                .filter(|(name, _)| !name.eq_ignore_ascii_case("ActionID"))
+                .collect(),
         })
+    }
+
+    /// The value of a field, or the last one if it is repeated, as in
+    /// [`AmiMessage::get`](crate::AmiMessage::get). The name is not case-sensitive.
+    pub fn field(&self, name: &str) -> Option<&str> {
+        let mut fields = self.fields.iter().rev();
+        let found = fields.find(|(field, _)| field.eq_ignore_ascii_case(name));
+        found.map(|(_, value)| value.as_str())
     }
 }

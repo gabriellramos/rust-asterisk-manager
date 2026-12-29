@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+-   `actions::UserEvent` sends an event of the application, and `events::UserEvent` has the fields that its sender chose. ([#104](https://github.com/gabriellramos/rust-asterisk-manager/issues/104))
+-   `Activity::UserEvent`: an event that the dialplan sends with `UserEvent` is a step in the trace of its call, to mark what the server does not tell. ([#104](https://github.com/gabriellramos/rust-asterisk-manager/issues/104))
+-   `HangupCause`, `ChannelState` and `OriginateReason`, with names for the numbers of the server, and methods in `ExtensionStatus` for its flags, such as `is_ringing`. The fields keep their types. ([#105](https://github.com/gabriellramos/rust-asterisk-manager/issues/105))
+
+### Fixed
+
+-   The documentation of `OriginateResponse::reason` said that 5 is busy. A busy PJSIP phone has 0, as one that does not exist: the cause of its `Hangup` tells them apart. ([#105](https://github.com/gabriellramos/rust-asterisk-manager/issues/105))
+-   The channel of an `events::UserEvent` could be a field that its sender chose, if it had the name `Uniqueid`. ([#104](https://github.com/gabriellramos/rust-asterisk-manager/issues/104))
+
 ## [2.6.0] - 2026-12-29
 
 ### Added

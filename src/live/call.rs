@@ -55,7 +55,8 @@ pub struct CallChannel {
     pub answered: Option<SystemTime>,
     /// When it ended.
     pub ended: Option<SystemTime>,
-    /// The Q.850 cause of its end. 16 is a normal end, 17 busy, and 19 no answer.
+    /// The Q.850 cause of its end.
+    /// [`HangupCause::from_number`](crate::events::HangupCause::from_number) has its name.
     pub cause: Option<u32>,
 }
 
@@ -182,6 +183,16 @@ pub enum Activity {
     Spied {
         /// The channel of the supervisor, which is in another call.
         by: String,
+    },
+    /// The dialplan sent an event with `UserEvent`, to tell what the server does not, such as
+    /// the option of a menu. The call keeps the fields, so do not put passwords there.
+    #[non_exhaustive]
+    UserEvent {
+        /// The name of the event.
+        name: String,
+        /// The names and the values that the dialplan chose. See
+        /// [`UserEvent::fields`](crate::events::UserEvent::fields).
+        fields: Vec<(String, String)>,
     },
 }
 

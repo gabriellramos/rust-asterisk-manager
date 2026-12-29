@@ -4,7 +4,7 @@ use super::call::*;
 use super::state::Ended;
 use super::Change;
 use crate::events::{
-    Bridge, Channel, ChannelHangup, CoreShowChannel, Dial, Event, Newexten, Rename,
+    Bridge, Channel, ChannelHangup, ChannelState, CoreShowChannel, Dial, Event, Newexten, Rename,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, SystemTime};
@@ -231,7 +231,7 @@ impl Tracer {
         self.now = Some(at);
         let id = match event {
             Event::Newchannel(event) => self.create(&event.channel, at),
-            Event::Newstate(event) if event.channel.state == Some(6) => {
+            Event::Newstate(event) if event.channel.state == Some(ChannelState::Up.number()) => {
                 self.change(&event.channel, at, |tracked, uniqueid| {
                     let answered = &mut tracked.channel(uniqueid)?.answered;
                     answered.is_none().then(|| *answered = Some(at))
@@ -337,6 +337,12 @@ impl Tracer {
                     )
                 })
             }
+            Event::UserEvent(event) => event.channel.as_ref().and_then(|channel| {
+                self.change(channel, at, |tracked, uniqueid| {
+                    let (name, fields) = (event.name.clone(), event.fields.clone());
+                    tracked.happen(uniqueid, Activity::UserEvent { name, fields }, at)
+                })
+            }),
             Event::Pickup(pickup) => self.change(&pickup.channel, at, |tracked, uniqueid| {
                 let target = pickup.target.as_ref().map(|target| target.uniqueid.clone());
                 tracked.happen(uniqueid, Activity::Pickup { target }, at)

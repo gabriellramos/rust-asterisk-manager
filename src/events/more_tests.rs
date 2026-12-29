@@ -708,3 +708,115 @@ fn test_registration_of_a_trunk_is_found_by_its_addresses() {
     let detail = parse!(OutboundRegistrationDetail, "ObjectName: provider\n");
     assert_eq!(detail.status, None);
 }
+
+#[test]
+fn test_user_event_has_the_fields_of_who_sent_it() {
+    let pairs = |event: &UserEvent| {
+        let fields = event.fields.iter();
+        fields
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect::<Vec<_>>()
+    };
+    let of_call = format!(
+        "Privilege: user,all\n{}UserEvent: Ticket\nNumber: 7\n Note: a: b\nEmpty: \nnumber: 8\n",
+        channel("", "1.1")
+    );
+    let event = parse!(UserEvent, of_call);
+    assert_eq!(
+        pairs(&event),
+        ["Number=7", "Note=a: b", "Empty=", "number=8"]
+    );
+    assert_eq!(
+        (event.field("NUMBER"), event.field("Other")),
+        (Some("8"), None)
+    );
+
+    // The server sends back the `ActionID` of the action too.
+    let event = parse!(UserEvent, "UserEvent: Ticket\nActionID: x\nNumber: 7\n");
+    assert_eq!(pairs(&event), ["Number=7"]);
+
+    // A field is not the channel of the event.
+    let of_action = format!("UserEvent: Ticket\n{}", channel("", "1.1"));
+    assert_eq!(parse!(UserEvent, of_action).channel, None);
+    let both = format!("{}UserEvent: Ticket\nUniqueid: 2.2\n", channel("", "1.1"));
+    let event = parse!(UserEvent, both);
+    assert_eq!(event.channel.unwrap().uniqueid, "1.1");
+}
+
+#[test]
+fn test_codes_have_names_and_keep_their_numbers() {
+    for number in 0..200 {
+        assert_eq!(HangupCause::from_number(number).number(), number);
+        assert_eq!(ChannelState::from_number(number).number(), number);
+        assert_eq!(OriginateReason::from_number(number).number(), number);
+    }
+    for (number, cause) in [
+        (0, HangupCause::NotDefined),
+        (16, HangupCause::NormalClearing),
+        (17, HangupCause::UserBusy),
+        (19, HangupCause::NoAnswer),
+        (20, HangupCause::SubscriberAbsent),
+        (34, HangupCause::NormalCircuitCongestion),
+        (127, HangupCause::Interworking),
+        (4, HangupCause::Other(4)),
+    ] {
+        assert_eq!(HangupCause::from_number(number), cause);
+    }
+    // The ones of `causes.h`.
+    let named = (0..200).filter(|number| {
+        let cause = HangupCause::from_number(*number);
+        !matches!(cause, HangupCause::Other(_))
+    });
+    let causes = [
+        0, 1, 2, 3, 5, 6, 7, 8, 14, 16, 17, 18, 19, 20, 21, 22, 23, 26, 27, 28, 29, 30, 31, 34, 38,
+        41, 42, 43, 44, 50, 52, 54, 57, 58, 65, 66, 69, 81, 88, 95, 96, 97, 98, 99, 100, 101, 102,
+        103, 111, 127,
+    ];
+    assert_eq!(named.collect::<Vec<u32>>(), causes);
+    assert_eq!(ChannelState::from_number(5), ChannelState::Ringing);
+    assert_eq!(ChannelState::from_number(6), ChannelState::Up);
+    assert_eq!(ChannelState::from_number(10), ChannelState::Other(10));
+    let reasons = [0, 1, 3, 4, 5, 8, 2].map(OriginateReason::from_number);
+    let expected = [
+        OriginateReason::Failed,
+        OriginateReason::HungUp,
+        OriginateReason::NoAnswer,
+        OriginateReason::Answered,
+        OriginateReason::Busy,
+        OriginateReason::Congestion,
+        OriginateReason::Other(2),
+    ];
+    assert_eq!(reasons, expected);
+}
+
+#[test]
+fn test_status_of_an_extension_is_several_flags() {
+    let status = |status: &str| {
+        let event = parse!(ExtensionStatus, format!("Exten: 100\nStatus: {status}\n"));
+        let flags = [
+            ("idle", event.is_idle()),
+            ("in use", event.is_in_use()),
+            ("busy", event.is_busy()),
+            ("unavailable", event.is_unavailable()),
+            ("ringing", event.is_ringing()),
+            ("on hold", event.is_on_hold()),
+            ("removed", event.is_removed()),
+        ];
+        let set = flags.into_iter().filter(|(_, is_set)| *is_set);
+        set.map(|(name, _)| name).collect::<Vec<_>>().join("+")
+    };
+    for (number, expected) in [
+        ("0", "idle"),
+        ("1", "in use"),
+        ("2", "busy"),
+        ("4", "unavailable"),
+        ("8", "ringing"),
+        ("9", "in use+ringing"),
+        ("17", "in use+on hold"),
+        ("-1", "removed"),
+        ("-2", "removed"),
+        ("", ""),
+    ] {
+        assert_eq!(status(number), expected, "{number}");
+    }
+}
