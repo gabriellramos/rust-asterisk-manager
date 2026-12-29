@@ -116,7 +116,7 @@ type Rule = (
 /// The actions that [`Tenant::restrict`] accepts. Everything that is not here is refused,
 /// also what a later version of the server adds.
 #[rustfmt::skip]
-const RULES: [Rule; 34] = [
+const RULES: [Rule; 36] = [
     ("QueueStatus", &[("Queue", Name)], &[("Member", Anything)]),
     ("QueueSummary", &[("Queue", Name)], &[]),
     ("QueueAdd", &[("Queue", Name), ("Interface", Member)], &[
@@ -178,6 +178,8 @@ const RULES: [Rule; 34] = [
     ("ConfbridgeStartRecord", &[("Conference", Name)], &[("RecordFile", Argument)]),
     ("ConfbridgeStopRecord", &[("Conference", Name)], &[]),
     ("ParkedCalls", &[("ParkingLot", Lot)], &[]),
+    ("PJSIPRegister", &[("Registration", Name)], &[]),
+    ("PJSIPUnregister", &[("Registration", Name)], &[]),
     // Without a parking lot, the server would choose one.
     ("Park", &[("Channel", Channel), ("Parkinglot", Lot)], &[
         ("Timeout", Anything), ("ParkingSpace", Digits), ("TimeoutChannel", WholeChannel),
@@ -286,9 +288,9 @@ impl Tenant {
     /// [`QueueReset::every_queue`](crate::actions::QueueReset::every_queue), and what
     /// it does not know:
     ///
-    /// - It accepts the actions on queues, members, channels, conferences and parking lots of
-    ///   [`actions`](crate::actions), and the ones that read a context, with the headers that
-    ///   those types have.
+    /// - It accepts the actions on queues, members, channels, conferences, parking lots and
+    ///   registrations of [`actions`](crate::actions), and the ones that read a context, with
+    ///   the headers that those types have.
     /// - The channels and the members have to be `PJSIP` or `Local`, with less than 80 bytes.
     /// - The name of a member and the reason of a pause cannot have a comma, `|` or `;`,
     ///   which the server uses to keep the members of a queue.
@@ -746,6 +748,9 @@ mod tests {
                 .header("Conference", "acme-a")
                 .header("RecordFile", "a.wav,,touch /tmp/x"),
             Parkinglots::new().into(),
+            PJSIPShowRegistrationsOutbound::new().into(),
+            PJSIPUnregister::every_registration().into(),
+            PJSIPUnregister::new("beta-a").into(),
             ParkedCalls::new().into(),
             ParkedCalls::new().parking_lot("beta-a").into(),
             Park::new("PJSIP/acme-1-01").into(),
@@ -897,6 +902,8 @@ mod tests {
             ConfbridgeStartRecord::new("acme-a").file("a, b.wav").into(),
             ConfbridgeStopRecord::new("acme-a").into(),
             ParkedCalls::new().parking_lot("acme-a").into(),
+            PJSIPRegister::new("acme-a").into(),
+            PJSIPUnregister::new("acme-a").into(),
             Park::new(channel)
                 .parking_lot("acme-a")
                 .space(701)

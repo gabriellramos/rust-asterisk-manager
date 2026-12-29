@@ -212,11 +212,94 @@ pub(crate) fn is_digit(c: char) -> bool {
     matches!(c, '0'..='9' | '*' | '#' | 'A'..='D' | 'a'..='d')
 }
 
-default_is_new!(PJSIPShowEndpoints, PJSIPShowContacts);
+action! {
+    /// Asks for the registrations of the trunks in their providers, with their status. Send it
+    /// with [`Manager::list`](crate::Manager::list): the answer has
+    /// [`OutboundRegistrationDetail`](crate::events::Event::OutboundRegistrationDetail). The
+    /// user needs the `system` or the `reporting` class in the `write` option of
+    /// `manager.conf`.
+    ///
+    /// **The answer also has the passwords of the trunks**, in the messages `AuthDetail`.
+    /// Everything that reads the events of the same manager receives them too, such as
+    /// [`messages_stream`](crate::Manager::messages_stream). Do not write them to a log.
+    PJSIPShowRegistrationsOutbound
+}
+
+impl PJSIPShowRegistrationsOutbound {
+    /// Every registration.
+    pub fn new() -> Self {
+        Self::action()
+    }
+}
+
+/// The server takes it for all of them, instead of the name of one.
+const EVERY_REGISTRATION: &str = "*all";
+
+action! {
+    /// Registers a trunk again in its provider: it unregisters first, so for a moment the
+    /// provider has nowhere to send the calls. The user needs the `system` or the `reporting`
+    /// class in the `write` option of `manager.conf`.
+    ///
+    /// The result comes later, in the [`Registry`](crate::events::Event::Registry) event.
+    PJSIPRegister
+}
+
+impl PJSIPRegister {
+    /// The registration with this name in `pjsip.conf`.
+    pub fn new(registration: impl Into<String>) -> Self {
+        Self(one_registration(Self::action().0, registration.into()))
+    }
+
+    /// Every registration.
+    pub fn every_registration() -> Self {
+        Self::action().with("Registration", EVERY_REGISTRATION)
+    }
+}
+
+action! {
+    /// Unregisters a trunk from its provider, which does not send it more calls. It stays like
+    /// that until a [`PJSIPRegister`], and a reload is not enough. If the provider does not
+    /// answer, the server may register it again by itself. The user needs the `system` or the
+    /// `reporting` class in the `write` option of `manager.conf`.
+    ///
+    /// The result comes later, in the [`Registry`](crate::events::Event::Registry) event.
+    PJSIPUnregister
+}
+
+impl PJSIPUnregister {
+    /// The registration with this name in `pjsip.conf`.
+    pub fn new(registration: impl Into<String>) -> Self {
+        Self(one_registration(Self::action().0, registration.into()))
+    }
+
+    /// Every registration. The server forgets them, so only
+    /// [`PJSIPRegister::every_registration`] starts them again: it refuses the one of a single
+    /// trunk. There is no event for the ones that were not registered.
+    pub fn every_registration() -> Self {
+        Self::action().with("Registration", EVERY_REGISTRATION)
+    }
+}
+
+fn one_registration(mut action: ActionRequest, name: String) -> ActionRequest {
+    if super::is_empty(&name) || super::is_word(&name, EVERY_REGISTRATION) {
+        action.refuse("the name is not of one registration".to_string());
+    }
+    action.set_header("Registration", name);
+    action
+}
+
+default_is_new!(
+    PJSIPShowEndpoints,
+    PJSIPShowContacts,
+    PJSIPShowRegistrationsOutbound
+);
 
 into_request!(
     PJSIPShowEndpoints,
     PJSIPShowContacts,
+    PJSIPShowRegistrationsOutbound,
+    PJSIPRegister,
+    PJSIPUnregister,
     BlindTransfer,
     Atxfer,
     CancelAtxfer,

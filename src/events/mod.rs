@@ -33,6 +33,7 @@ mod more_tests;
 mod queues;
 mod records;
 mod rooms;
+mod trunks;
 
 pub use channels::{
     ChanSpy, ChannelTalkingStop, CoreShowChannel, Dtmf, HangupRequest, MusicOnHoldStart,
@@ -47,6 +48,7 @@ pub use records::{Cdr, Cel, LocalTime};
 pub use rooms::{
     ConfbridgeEvent, ConfbridgeList, ConfbridgeListRooms, ConfbridgeUser, ParkedCall, Parkinglot,
 };
+pub use trunks::{OutboundRegistrationDetail, Registry};
 
 use crate::AmiMessage;
 use std::str::FromStr;
@@ -249,6 +251,13 @@ pub enum Event {
     ParkedCallSwap(Box<ParkedCall>),
     /// A parking lot, in the answer of `Parkinglots`.
     Parkinglot(Parkinglot),
+    /// The answer of a provider to the registration of a trunk. It comes with each renewal, also
+    /// when nothing changes, and does not have the name of the registration: see
+    /// [`OutboundRegistrationDetail::is_of`], or
+    /// [`Live::registrations`](crate::live::Live::registrations), which does it.
+    Registry(Registry),
+    /// The registration of a trunk, in the answer of `PJSIPShowRegistrationsOutbound`.
+    OutboundRegistrationDetail(OutboundRegistrationDetail),
     /// An event without a type in this version, or without a header that its type
     /// needs. Later versions can add types, so do not depend on an event being here:
     /// use [`AmiMessage::name`].
@@ -750,6 +759,10 @@ impl Event {
             "ParkedCallGiveUp" => Self::ParkedCallGiveUp(Box::new(ParkedCall::parse(message)?)),
             "ParkedCallSwap" => Self::ParkedCallSwap(Box::new(ParkedCall::parse(message)?)),
             "Parkinglot" => Self::Parkinglot(Parkinglot::parse(message)?),
+            "Registry" => Self::Registry(Registry::parse(message)),
+            "OutboundRegistrationDetail" => {
+                Self::OutboundRegistrationDetail(OutboundRegistrationDetail::parse(message)?)
+            }
             "UserEvent" => Self::UserEvent(UserEvent::parse(message)?),
             "NewCallerid" => Self::NewCallerid(NewCallerid::parse(message)?),
             "MusicOnHoldStop" => Self::MusicOnHoldStop(ChannelEvent::parse(message)?),
@@ -1242,7 +1255,7 @@ ChanVariable: FOO={\"a\":\"b\\c\"}
              ConfbridgeStart ConfbridgeEnd ConfbridgeJoin ConfbridgeLeave ConfbridgeMute \
              ConfbridgeUnmute ConfbridgeTalking ConfbridgeRecord ConfbridgeStopRecord \
              ConfbridgeList ConfbridgeListRooms ParkedCall UnParkedCall ParkedCallTimeOut \
-             ParkedCallGiveUp ParkedCallSwap Parkinglot";
+             ParkedCallGiveUp ParkedCallSwap Parkinglot Registry OutboundRegistrationDetail";
         for name in names.split_whitespace() {
             let debug = format!("{:?}", event(&format!("Event: {name}\n{text}")));
             assert_eq!(debug.split('(').next(), Some(name));

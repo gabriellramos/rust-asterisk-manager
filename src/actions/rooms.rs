@@ -52,7 +52,7 @@ macro_rules! on_users {
                 let channel = channel.into();
                 let is_several = [EVERYONE, PARTICIPANTS]
                     .iter()
-                    .any(|several| channel.eq_ignore_ascii_case(several));
+                    .any(|several| super::is_word(&channel, several));
                 let mut action = Self::on(conference, channel);
                 if is_several {
                     action

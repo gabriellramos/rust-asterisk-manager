@@ -571,6 +571,7 @@ async fn pjsip_show_endpoints_lists_every_endpoint() {
         [
             "acme-100",
             "beta-100",
+            "provider",
             "shared-line",
             "sipp-answer",
             "sipp-busy",
@@ -2329,18 +2330,24 @@ mod actions {
         // One phone registers, and unregisters a moment later, over and over.
         let search = async {
             loop {
-                match manager.list(PJSIPShowContacts::new()).await {
-                    Ok(messages) => return Event::from(&messages[0]),
-                    Err(SendError::Refused(_)) => sleep(Duration::from_millis(20)).await,
+                let messages = match manager.list(PJSIPShowContacts::new()).await {
+                    Ok(messages) => messages,
+                    Err(SendError::Refused(_)) => Vec::new(),
                     Err(error) => panic!("{error}"),
+                };
+                for message in &messages {
+                    let Event::ContactList(contact) = Event::from(message) else {
+                        panic!("no type: {message:?}");
+                    };
+                    if contact.endpoint.as_deref() == Some("sipp-register") {
+                        return contact;
+                    }
                 }
+                sleep(Duration::from_millis(20)).await;
             }
         };
         let contact = timeout(EVENT_TIMEOUT, search).await;
-        let Event::ContactList(contact) = contact.expect("nobody registered") else {
-            panic!("no type");
-        };
-        assert_eq!(contact.endpoint.as_deref(), Some("sipp-register"));
+        let contact = contact.expect("nobody registered");
         assert!(contact.uri.starts_with("sip:sipp-register@"), "{contact:?}");
         assert!(contact.expiration > Some(std::time::SystemTime::now()));
         assert!(contact.status.is_some() && contact.via_address.is_some());
@@ -2432,7 +2439,8 @@ mod actions {
 mod live {
     use super::*;
     use asterisk_manager::actions::*;
-    use asterisk_manager::live::{Change, Live, State};
+    use asterisk_manager::events::Event;
+    use asterisk_manager::live::{Change, Live, RegistrationStatus, State};
 
     pub(super) async fn until<S: Stream<Item = Update> + Unpin>(
         live: &mut Live<S>,
@@ -2649,6 +2657,101 @@ mod live {
         for id in ids {
             server.send(Hangup::new(id)).await.unwrap();
         }
+    }
+
+    /// Waits until a trunk has this status.
+    async fn registration_is<S: Stream<Item = Update> + Unpin>(
+        live: &mut Live<S>,
+        name: &str,
+        expected: RegistrationStatus,
+    ) {
+        let search = async {
+            while live.state().registration(name).unwrap().status != expected {
+                live.next().await.expect("ended");
+            }
+        };
+        let result = timeout(RECOVERY_TIMEOUT, search).await;
+        assert!(result.is_ok(), "{name} is not {expected:?}");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs an Asterisk server"]
+    async fn registrations_of_the_trunks_are_followed() {
+        // The filter of the customer leaves out the event, which has no name.
+        let tenant = Tenant::new("trunk");
+        let filter = tenant.filter().or(EventFilter::only(["Registry"]));
+        let mut manager = Manager::new().with_event_filter(filter);
+        manager.connect_and_login(options()).await.unwrap();
+        let mut updates = manager.messages_stream().await;
+        let stream = Box::pin(manager.messages_stream().await);
+        let live = Live::new(manager.clone(), stream).registrations();
+        let mut live = live.tenant(tenant);
+        until(&mut live, &Change::Ready).await;
+        // The server may still be starting them.
+        for (name, expected) in [
+            ("trunk-registered", RegistrationStatus::Registered),
+            ("trunk-rejected", RegistrationStatus::Rejected),
+            ("trunk-changed", RegistrationStatus::Registered),
+        ] {
+            registration_is(&mut live, name, expected).await;
+        }
+        let trunk = live.state().registration("trunk-registered").unwrap();
+        assert_eq!(trunk.client_uri.as_deref(), Some("sip:provider@127.0.0.1"));
+        assert_eq!(trunk.server_uri.as_deref(), Some("sip:127.0.0.1:5060"));
+
+        let name = "trunk-changed";
+        manager.send(PJSIPUnregister::new(name)).await.unwrap();
+        registration_is(&mut live, name, RegistrationStatus::Unregistered).await;
+        registration_is(
+            &mut live,
+            "trunk-registered",
+            RegistrationStatus::Registered,
+        )
+        .await;
+        manager.send(PJSIPRegister::new(name)).await.unwrap();
+        registration_is(&mut live, name, RegistrationStatus::Registered).await;
+        // The state is the one of a new answer.
+        let list = manager
+            .list(PJSIPShowRegistrationsOutbound::new())
+            .await
+            .unwrap();
+        let details = list
+            .iter()
+            .filter_map(|message| match Event::from(message) {
+                Event::OutboundRegistrationDetail(detail) => Some(detail),
+                _ => None,
+            });
+        let details: Vec<_> = details.collect();
+        assert_eq!(details.len(), 3, "{details:?}");
+        for detail in &details {
+            let expected = format!(
+                "{:?}",
+                live.state().registration(&detail.name).unwrap().status
+            );
+            assert_eq!(detail.status.as_ref(), Some(&expected));
+        }
+        assert_eq!(details[0].expiration, Some(Duration::from_secs(120)));
+        // The documentation says that this answer has the passwords.
+        assert!(list
+            .iter()
+            .any(|message| message.get("Password") == Some("provider-secret")));
+
+        // It comes also when nothing changes.
+        manager
+            .send(PJSIPRegister::new("trunk-rejected"))
+            .await
+            .unwrap();
+        let rejected = details
+            .iter()
+            .find(|detail| detail.name == "trunk-rejected")
+            .unwrap();
+        let event = wait_for_message(&mut updates, |message| match message.into() {
+            Event::Registry(event) if rejected.is_of(&event) => Some(event),
+            _ => None,
+        });
+        assert_eq!(event.await.status.as_deref(), Some("Rejected"));
+        let unknown = manager.send(PJSIPRegister::new("trunk-unknown")).await;
+        assert_refused(unknown);
     }
 
     #[tokio::test]
@@ -3738,7 +3841,10 @@ mod tenants {
         let mut names = Vec::new();
         wait_for_message(&mut updates, |message| {
             assert_eq!(acme.owns(message), Some(true), "{message:?}");
-            assert_ne!(Tenant::new("beta").owns(message), Some(true), "{message:?}");
+            // Another test joins a channel of each customer, and this event names both.
+            if message.get("Peer").is_none() {
+                assert_ne!(Tenant::new("beta").owns(message), Some(true), "{message:?}");
+            }
             names.push(message.name().to_string());
             let has = |name: &str| names.iter().any(|seen| seen == name);
             let last = [

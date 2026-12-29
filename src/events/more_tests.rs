@@ -667,3 +667,44 @@ fn test_parked_call_has_its_place_and_its_time_limit() {
     let lot = parse!(Parkinglot, "Name: default\nTimeout: 0\n");
     assert_eq!(lot.time_limit, None);
 }
+
+#[test]
+fn test_registration_of_a_trunk_is_found_by_its_addresses() {
+    let text = "ObjectType: registration\nObjectName: provider\nClientUri: sip:me@a\n\
+                ServerUri: sip:a\nEndpoint: line\nContactUser: 5550100\nTransport: udp\n\
+                Expiration: 3600\nStatus: Registered\nNextReg: 0\n";
+    let detail = parse!(OutboundRegistrationDetail, text);
+    assert_eq!(
+        (detail.name.as_str(), detail.status.as_ref()),
+        ("provider", some("Registered").as_ref())
+    );
+    assert_eq!(
+        (&detail.client_uri, &detail.server_uri),
+        (&some("sip:me@a"), &some("sip:a"))
+    );
+    assert_eq!(
+        (&detail.endpoint, &detail.contact_user),
+        (&some("line"), &some("5550100"))
+    );
+    assert_eq!(detail.transport, some("udp"));
+    assert_eq!(detail.expiration, Some(Duration::from_secs(3600)));
+    for (headers, expected) in [
+        ("Username: sip:me@a\nDomain: sip:a\n", true),
+        ("Username: sip:me@a\nDomain: sip:b\n", false),
+        ("Username: sip:you@a\nDomain: sip:a\n", false),
+    ] {
+        let headers = format!("ChannelType: PJSIP\n{headers}Status: Rejected\nCause: \n");
+        let registry = parse!(Registry, headers);
+        assert_eq!(
+            (registry.status.as_deref(), &registry.cause),
+            (Some("Rejected"), &None)
+        );
+        assert_eq!(detail.is_of(&registry), expected, "{headers}");
+    }
+    // The one of IAX2 has another meaning.
+    let iax = "ChannelType: IAX2\nUsername: sip:me@a\nDomain: sip:a\nStatus: Registered\n";
+    assert!(!detail.is_of(&parse!(Registry, iax)));
+    // It is not known without the state of the registration.
+    let detail = parse!(OutboundRegistrationDetail, "ObjectName: provider\n");
+    assert_eq!(detail.status, None);
+}

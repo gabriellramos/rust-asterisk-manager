@@ -413,6 +413,14 @@ while let Some(change) = live.next().await {
 
 `call.is_complete` is `false` if events were lost during the call, or if it started before the connection.
 
+With `.registrations()`, it also keeps whether each trunk is registered in its provider:
+
+```rust,ignore
+for trunk in live.state().registrations() {
+    println!("{}: {:?}", trunk.name, trunk.status);
+}
+```
+
 For one customer of a shared server, add `.tenant(tenant)`. The classes that the user of AMI needs, and what the server does not tell, are in the documentation of the `live` module.
 
 The example [`queue_panel`](examples/queue_panel.rs) shows the queues in the terminal: who waits, and what each agent does.

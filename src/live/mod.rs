@@ -84,12 +84,14 @@
 //! | [`channels`](Live::channels) | `call`, and `dialplan` for the applications | `system` or `reporting` |
 //! | [`calls`](Live::calls) | `call`, `agent` for the queues, and `dialplan` and `dtmf` for the menus | as `channels` |
 //! | [`phones`](Live::phones) | `system`, and `call` for the states | `system` |
+//! | [`registrations`](Live::registrations) | `system` | `system` or `reporting` |
 //!
 //! # What it cannot know
 //!
 //! The server has no event for these. Use [`Live::refresh`] after a change that you know of:
 //!
-//! - A reload that adds, changes or removes a queue, its static members or an endpoint, and
+//! - A reload that adds, changes or removes a queue, its static members, an endpoint or the
+//!   registration of a trunk, and
 //!   the realtime members that are added to or removed from the database.
 //! - `QueueChangePriorityCaller`.
 //! - The application that `Originate` connects a channel to. It has only the steps of the
@@ -119,9 +121,15 @@ pub use call::{
     Activity, Call, CallChannel, ChannelKind, Direction, Participant, QueueOutcome, RingStatus,
     Step,
 };
-pub use state::{Caller, Contact, DeviceState, LiveChannel, Phone, Queue, State};
+pub use state::{
+    Caller, Contact, DeviceState, LiveChannel, Phone, Queue, Registration, RegistrationStatus,
+    State,
+};
 
-use crate::actions::{is_empty_list, CoreShowChannels, PJSIPShowEndpoints, QueueStatus};
+use crate::actions::{
+    is_empty_list, CoreShowChannels, PJSIPShowEndpoints, PJSIPShowRegistrationsOutbound,
+    QueueStatus,
+};
 use crate::{ActionRequest, AmiError, Manager, SendError, Tenant, Update, LOG_TARGET};
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -154,6 +162,8 @@ pub enum Part {
     Channels,
     /// The PJSIP endpoints, with their contacts.
     Phones,
+    /// The registrations of the PJSIP trunks in their providers.
+    Registrations,
 }
 
 impl Part {
@@ -162,6 +172,7 @@ impl Part {
             Self::Queues => QueueStatus::new().into(),
             Self::Channels => CoreShowChannels::new().into(),
             Self::Phones => PJSIPShowEndpoints::new().into(),
+            Self::Registrations => PJSIPShowRegistrationsOutbound::new().into(),
         }
     }
 }
@@ -192,6 +203,12 @@ pub enum Change {
     Phone {
         /// The name of the endpoint.
         endpoint: String,
+    },
+    /// The registration of a trunk. It may not exist anymore.
+    #[non_exhaustive]
+    Registration {
+        /// The name of the registration.
+        name: String,
     },
     /// A call: a step started or ended, or a channel. It may not exist anymore, if it was
     /// joined to another one.
@@ -290,6 +307,31 @@ impl<S: Stream<Item = Update> + Unpin> Live<S> {
     pub fn calls(mut self) -> Self {
         self.state.trace();
         self.with(Part::Channels)
+    }
+
+    /// Keeps the registrations of the PJSIP trunks in their providers. A trunk without a
+    /// registration, which the provider knows by its address, is not here.
+    ///
+    /// **The answer of the server has the passwords of the trunks**, in messages that anybody
+    /// with [`messages_stream`](crate::Manager::messages_stream) of the same manager also
+    /// receives.
+    ///
+    /// After
+    /// [`PJSIPUnregister::every_registration`](crate::actions::PJSIPUnregister::every_registration),
+    /// use [`refresh`](Self::refresh): not every one has an event.
+    ///
+    /// For one customer, [`Tenant::filter`] leaves out the event that says that a registration
+    /// changed, because it has no name. Without it, the state only changes with
+    /// [`refresh`](Self::refresh). To receive it, which also has the addresses of the trunks of
+    /// the other ones:
+    ///
+    /// ```rust
+    /// use asterisk_manager::{EventFilter, Tenant};
+    ///
+    /// let filter = Tenant::new("acme").filter().or(EventFilter::only(["Registry"]));
+    /// ```
+    pub fn registrations(self) -> Self {
+        self.with(Part::Registrations)
     }
 
     /// The names of the devices that are trunks, such as `PJSIP/provider`, for the
