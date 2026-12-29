@@ -258,7 +258,8 @@ impl PJSIPRegister {
 
 action! {
     /// Unregisters a trunk from its provider, which does not send it more calls. It stays like
-    /// that until a [`PJSIPRegister`] or a reload. The user needs the `system` or the
+    /// that until a [`PJSIPRegister`], and a reload is not enough. If the provider does not
+    /// answer, the server may register it again by itself. The user needs the `system` or the
     /// `reporting` class in the `write` option of `manager.conf`.
     ///
     /// The result comes later, in the [`Registry`](crate::events::Event::Registry) event.
@@ -271,14 +272,16 @@ impl PJSIPUnregister {
         Self(one_registration(Self::action().0, registration.into()))
     }
 
-    /// Every registration.
+    /// Every registration. The server forgets them, so only
+    /// [`PJSIPRegister::every_registration`] starts them again: it refuses the one of a single
+    /// trunk. There is no event for the ones that were not registered.
     pub fn every_registration() -> Self {
         Self::action().with("Registration", EVERY_REGISTRATION)
     }
 }
 
 fn one_registration(mut action: ActionRequest, name: String) -> ActionRequest {
-    if super::is_empty(&name) || name == EVERY_REGISTRATION {
+    if super::is_empty(&name) || super::is_word(&name, EVERY_REGISTRATION) {
         action.refuse("the name is not of one registration".to_string());
     }
     action.set_header("Registration", name);

@@ -316,6 +316,10 @@ impl<S: Stream<Item = Update> + Unpin> Live<S> {
     /// with [`messages_stream`](crate::Manager::messages_stream) of the same manager also
     /// receives.
     ///
+    /// After
+    /// [`PJSIPUnregister::every_registration`](crate::actions::PJSIPUnregister::every_registration),
+    /// use [`refresh`](Self::refresh): not every one has an event.
+    ///
     /// For one customer, [`Tenant::filter`] leaves out the event that says that a registration
     /// changed, because it has no name. Without it, the state only changes with
     /// [`refresh`](Self::refresh). To receive it, which also has the addresses of the trunks of

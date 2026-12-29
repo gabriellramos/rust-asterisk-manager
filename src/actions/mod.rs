@@ -37,6 +37,14 @@ fn is_empty(value: &str) -> bool {
     value.chars().all(|c| c <= ' ' || c.is_whitespace())
 }
 
+/// Whether the server reads a value as this word, which has a meaning for it. It ignores what is
+/// empty before a value.
+fn is_word(value: &str, word: &str) -> bool {
+    value
+        .trim_matches(|c: char| c <= ' ')
+        .eq_ignore_ascii_case(word)
+}
+
 /// Escapes what separates or groups the arguments of the server.
 pub(crate) fn escape(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
@@ -194,11 +202,7 @@ impl Originate {
         let spied = spied.as_ref();
         let mut call = Self::to_application(supervisor, "ChanSpy", mode.arguments(spied));
         // Without a channel, or with this name, the supervisor would hear every call.
-        if is_empty(spied)
-            || spied
-                .trim_matches(|c: char| c <= ' ')
-                .eq_ignore_ascii_case("all")
-        {
+        if is_empty(spied) || is_word(spied, "all") {
             call.0
                 .refuse("channel to spy on is empty or 'all'".to_string());
         }
@@ -1043,6 +1047,9 @@ x.so                                                                    1       
             Atxfer::new("a", "sales").into(),
             PJSIPRegister::new("*all").into(),
             PJSIPUnregister::new("*all").into(),
+            PJSIPUnregister::new(" \t*all").into(),
+            ConfbridgeKick::new("a", " all").into(),
+            ConfbridgeMute::new("a", "\tParticipants").into(),
             PJSIPUnregister::new("").into(),
             Atxfer::new("a", "1 2").into(),
             BlindTransfer::new("a", "9@b").into(),

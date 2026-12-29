@@ -167,13 +167,14 @@ pub enum RegistrationStatus {
     Unregistered,
     /// The provider refused it, or did not answer. The server may try again.
     Rejected,
-    /// Another one, as the server says it. It is empty if the server does not say it.
+    /// Another one, as the server says it.
     Other(String),
 }
 
 impl RegistrationStatus {
     fn from_text(text: Option<&str>) -> Self {
-        match text.unwrap_or_default() {
+        // The server does not say it of the ones that it forgot, after an action on every one.
+        match text.unwrap_or("Unregistered") {
             "Registered" => Self::Registered,
             "Unregistered" => Self::Unregistered,
             "Rejected" => Self::Rejected,

@@ -736,6 +736,13 @@ fn test_registration_follows_its_events() {
     assert_eq!(apply(&mut state, &[&registry("1", "New")]), [changed("a")]);
     assert_eq!(state.registration("a").unwrap().status, lost);
 
+    // The server forgot it, after every registration was unregistered.
+    let mut forgotten = asked(&[Part::Registrations]);
+    let without_status = list[0].replace("|Status: Registered", "");
+    apply(&mut forgotten, &[&without_status, end]);
+    let unregistered = ("a".to_string(), RegistrationStatus::Unregistered);
+    assert_eq!(statuses(&forgotten), [unregistered]);
+
     // With the same addresses, the event does not say which one changed, so it asks.
     let mut both = asked(&[Part::Registrations]);
     let list_of_both = [detail("a", "1", "Registered"), detail("b", "1", "Rejected")];

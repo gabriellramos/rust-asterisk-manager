@@ -8,7 +8,7 @@ use std::time::Duration;
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Registry {
-    /// `PJSIP` or `IAX2`.
+    /// `PJSIP`, `IAX2`, or `SIP` for the old `chan_sip`.
     pub channel_type: Option<String>,
     /// The user. For `PJSIP`, it is the `client_uri` of the registration, such as
     /// `sip:me@provider.example`.
@@ -30,7 +30,8 @@ pub struct Registry {
 pub struct OutboundRegistrationDetail {
     /// The name of the registration.
     pub name: String,
-    /// `Registered`, `Unregistered`, or `Rejected`, also if the provider did not answer.
+    /// `Registered`, `Unregistered`, or `Rejected`, also if the provider did not answer. `None`
+    /// after [`PJSIPUnregister::every_registration`](crate::actions::PJSIPUnregister::every_registration).
     pub status: Option<String>,
     /// Who registers, such as `sip:me@provider.example`.
     pub client_uri: Option<String>,
@@ -63,7 +64,7 @@ impl OutboundRegistrationDetail {
             contact_user: text(message, "ContactUser"),
             transport: text(message, "Transport"),
             expiration: seconds(message, "Expiration"),
-            // The server also sends `NextReg`, but it is always 0.
+            // The server also sends `NextReg`, but it was 0 in every test, also when registered.
         })
     }
 }
