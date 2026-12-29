@@ -82,7 +82,7 @@ jobs:
         run: docker compose run --rm tests
       # Alone, because it takes the whole server.
       - name: Run the test with many calls
-        run: docker compose run --rm tests --ignored --nocapture volume::
+        run: 'docker compose run --rm tests --ignored --nocapture volume::'
       - name: Show Asterisk logs
         if: failure()
         run: docker compose logs --tail 300

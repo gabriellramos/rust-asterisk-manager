@@ -120,12 +120,15 @@ give the dispatcher all the messages that have arrived at once. This was not tri
 
 ## Many calls at the same time
 
-The test in `volume` of `tests/integration.rs` has 300 calls at once, which start in one
-second, in a server of its own: direct, busy, with a menu, with a queue, and transferred by
-the phone. In a container with 4 CPUs, with a build without optimizations, `Live::calls`
-read 26,200 to 26,900 events in 20 seconds, 8 of which are a wait of the calls. No event was
-lost with the default buffer of 1,024 events, and each call had only its own steps, on
-Asterisk 20, 22 and 24.
+The test in `volume` of `tests/integration.rs` has 300 calls at once: direct, busy, with a
+menu, with a queue, and transferred by the phone. They wait until the test sees all of them,
+and go on together. In a machine with 4 CPUs, with a build without optimizations, it reads
+about 25,000 events, and is over in 21 to 24 seconds. No event was lost, and each call had
+only its own steps, on Asterisk 20, 22 and 24.
+
+The buffer of the test has 16,384 events. In a machine that is busy with other work, the
+default one of 1,024 was too small once for a test with fewer calls: its trace said that it
+was not complete.
 
 It checks that nothing is lost or mixed, and does not look for a limit.
 
