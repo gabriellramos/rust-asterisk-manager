@@ -118,6 +118,17 @@ they were not measured, and could give more, because the work is most of the tim
 With many threads, fewer handovers would probably give more. For example, the reader could
 give the dispatcher all the messages that have arrived at once. This was not tried.
 
+## Many calls at the same time
+
+The test in `volume` of `tests/integration.rs` has 300 calls at once, which start in one
+second, in a server of its own: direct, busy, with a menu, with a queue, and transferred by
+the phone. In a container with 4 CPUs, with a build without optimizations, `Live::calls`
+read 26,200 to 26,900 events in 20 seconds, 8 of which are a wait of the calls. No event was
+lost with the default buffer of 1,024 events, and each call had only its own steps, on
+Asterisk 20, 22 and 24.
+
+It checks that nothing is lost or mixed, and does not look for a limit.
+
 ## For applications
 
 - **If events are most of what the application does,** try Tokio with one thread:

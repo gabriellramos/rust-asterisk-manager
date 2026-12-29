@@ -86,10 +86,13 @@ While changing the code, it is faster to keep the server up and use Cargo:
 
 ```sh
 docker compose -f tests/asterisk/docker-compose.yml up -d --build --wait
-cargo test --features tls --test integration -- --ignored
+cargo test --features tls --test integration -- --ignored --skip volume::
+cargo test --features tls --test integration -- --ignored volume::
 docker compose -f tests/asterisk/docker-compose.yml down
 ```
 
+- The test in `volume` has hundreds of calls at the same time, so it runs alone, after the
+  others. With the container, it is `run --rm tests --ignored volume::`.
 - `ASTERISK_VERSION` selects the Asterisk version (default `22`). CI covers 20, 22 and 24.
 - `AMI_TEST_PORT` and `AMI_TEST_TLS_PORT` change the ports, if 5038 or 5039 are already in
   use. Set them for both commands.
